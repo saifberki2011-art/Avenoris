@@ -141,7 +141,7 @@ const short = (value, length = 80) => {
   const text = String(value || '');
   return text.length > length ? `${text.slice(0, length - 1)}…` : text;
 };
-const statusLabel = (value) => String(value || 'idle').replaceAll('_', ' ');
+const statusLabel = (value) => { const label = String(value || 'idle').replaceAll('_', ' '); return label.charAt(0).toUpperCase() + label.slice(1); };
 const toast = (message) => {
   const element = $('#toast');
   element.textContent = message;
@@ -723,7 +723,7 @@ function renderAgentDetail(agent) {
   return `
     <p class="detail-kicker">${esc(agent.key)} <span>·</span> ${esc(department.name)} <span>·</span> ${esc(statusLabel(agent.status))}</p>
     <div class="detail-head"><span class="agent-glyph">${esc(agent.key.slice(0, 2).toUpperCase())}</span><div><h2 id="inspector-title">${esc(agent.name)}</h2><p>${esc(agent.role)}</p></div></div>
-    <p class="detail-copy" style="margin-top:14px">${esc(agent.role)}. This record is stored in the tenant agent registry and projected through Bot City.</p>
+    <p class="detail-copy" style="margin-top:14px">Stored in the tenant agent registry and projected through Bot City. The panel is read-only.</p>
     <div class="detail-section"><h3>State</h3><div class="detail-grid"><div class="detail-field"><span>Status</span><strong><span class="status-dot ${statusClass(agent.status)}"></span> ${esc(statusLabel(agent.status))}</strong></div><div class="detail-field"><span>Available</span><strong>${agent.available ? 'yes' : 'no'}</strong></div><div class="detail-field"><span>Stored enabled</span><strong>${agent.storedEnabled ? 'yes' : 'no'}</strong></div><div class="detail-field"><span>Policy paused</span><strong>${agent.policyDisabled ? 'yes' : 'no'}</strong></div><div class="detail-field"><span>Tasks in window</span><strong>${number(agent.taskCountInWindow)}</strong></div><div class="detail-field"><span>Failures / rejections</span><strong>${number(agent.recentFailedExecutions)} / ${number(agent.recentRejectedApprovals)}</strong></div></div></div>
     <div class="detail-section"><h3>Current work</h3>${agent.currentTask ? `<button class="list-row" type="button" data-task="${esc(agent.currentTask.id)}"><span class="kind-dot ${agent.currentTask.status === 'needs_approval' ? 'approval' : ''}"></span><span class="list-main"><span class="list-title">${esc(agent.currentTask.title)}</span><span class="list-sub"><span>${esc(statusLabel(agent.currentTask.status))}</span><span class="sep">·</span><span>${esc(date(agent.currentTask.updated_at || agent.currentTask.created_at))}</span></span></span></button>` : `<div class="small-empty">No active task in the current projection.</div>`}</div>
     <div class="detail-section"><h3>Capabilities</h3><div class="tag-list">${(agent.capabilities || []).map((capability) => `<span class="tag">${esc(capability)}</span>`).join('') || '<span class="tag">None declared</span>'}</div></div>
