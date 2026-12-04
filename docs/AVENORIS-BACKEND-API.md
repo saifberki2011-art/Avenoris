@@ -1,0 +1,1226 @@
+# Avenoris Backend API
+
+**Status:** backend-only contract  
+**Audience:** the independent Avenoris frontend and backend maintainers  
+**Base URL:** `APP_ORIGIN` (for example `https://app.avenoris.example`)  
+**API style:** JSON over HTTPS, same-origin session authentication  
+**Last updated:** 3 December 2026
+
+This document is the contract for the Avenoris frontend. The frontend is not
+bundled in this repository. It must communicate only through these authenticated
+HTTP endpoints; it must never connect directly to D1, read Worker secrets, hold
+Cloudflare credentials, or call the AI provider.
+
+The backend is the source of truth for authentication, roles, tenant resolution,
+permissions, approval gates, AI execution, usage accounting and audit records.
+
+---
+
+## 1. Architecture boundaries
+
+```
+New frontend (separate repo)
+        |
+        | HTTPS, credentials: include, CSRF header
+        v
+Avenoris Worker (deploy/worker.js)
+        |
+        +-- tenant/auth.js     sessions, PBKDF2, CSRF, origin checks
+        +-- tenant/routes.js   API contract and authorization
+        +-- tenant/store.js    tenant-scoped D1 queries
+        +-- AI engine          Cloudflare Workers AI adapter + allowlist
+        |
+        v
+Cloudflare D1 (binding: DB)
+```
+
+The Worker is API-first. It does **not** serve the old React application and
+returns JSON `404` for non-API paths.
+
+### Never expose
+
+- `CLOUDFLARE_AI_TOKEN`
+- `CLOUDFLARE_ACCOUNT_ID` in client code (it is server configuration)
+- `AVENORIS_AI_TOKEN`
+- D1 credentials, bindings or raw SQL access
+- Session cookies to JavaScript (`HttpOnly`)
+- System prompts or provider request bodies
+
+---
+
+## 2. Authentication and request rules
+
+### Session cookie
+
+| Property | Value |
+| --- | --- |
+| Name | `__Host-avenoris_session` |
+| Storage | HttpOnly cookie, host-only |
+| Lifetime | 7 days |
+| SameSite | `Lax` |
+| Secure | Required |
+| Token storage | Only a SHA-256 hash is stored in D1 |
+
+The frontend must send `credentials: "include"` on every request. The cookie is
+not readable from browser JavaScript and must never be copied into local storage.
+
+### CSRF
+
+Every **state-changing** request (`POST`, `PATCH`, `DELETE`) requires:
+
+```http
+x-csrf-token: <csrfToken from GET /api/auth/me>
+```
+
+`/api/auth/register` and `/api/auth/login` are the only mutations that do not
+need an existing CSRF token. They issue the session and the token is available
+in the response.
+
+### Origin
+
+Mutations must carry an `Origin` header exactly equal to the server's
+`APP_ORIGIN`. Browser requests from another origin are rejected with
+`ORIGIN_REJECTED` (403).
+
+The current backend does not advertise CORS. The new frontend should be served
+from the same site/origin as the API, or behind a reverse proxy that preserves
+one public origin. A separate origin requires a deliberate, reviewed auth/CORS
+change; do not weaken origin checks to make integration easier.
+
+### Content type and limits
+
+- Mutations use `Content-Type: application/json`.
+- Auth and tenant JSON bodies are limited to 16 KiB.
+- AI execution bodies are limited to 12 KiB.
+- Prompts: 4,000 characters.
+- Additional AI context: 2,000 characters.
+- Output: 512 tokens by default, hard cap 1,024.
+- Provider timeout: 25 seconds.
+
+### Error envelope
+
+All API errors have this shape:
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "FORBIDDEN",
+    "message": "The agents.read permission is required."
+  }
+}
+```
+
+Common codes:
+
+| HTTP | Code | Meaning |
+| --- | --- | --- |
+| 400 | `INVALID_JSON` | Body is not valid JSON |
+| 400 | `INVALID_EMAIL` / `INVALID_PASSWORD` / `INVALID_NAME` | Validation failed |
+| 400 | `INVALID_BUSINESS_NAME` / `INVALID_INDUSTRY` | Business validation failed |
+| 401 | `UNAUTHENTICATED` | No valid session |
+| 401 | `INVALID_CREDENTIALS` | Wrong email or password |
+| 403 | `ORIGIN_REJECTED` | Mutation came from a foreign origin |
+| 403 | `CSRF_REQUIRED` / `CSRF_REJECTED` | Missing or wrong CSRF token |
+| 403 | `FORBIDDEN` | Role or permission denied |
+| 403 | `TENANT_ACCESS_DENIED` | No active membership for that tenant |
+| 403 | `BUSINESS_INACTIVE` | Business is not active |
+| 404 | `TASK_NOT_FOUND` / `AGENT_NOT_FOUND` | Record not in this tenant |
+| 405 | `METHOD_NOT_ALLOWED` | Unsupported method; see `Allow` header |
+| 409 | `ALREADY_MEMBER` / `ALREADY_ONBOARDED` | Conflict |
+| 413 | `REQUEST_TOO_LARGE` | Body limit exceeded |
+| 429 | `RATE_LIMITED` | Auth or AI rate limit reached |
+| 500 | `DATABASE_ERROR` / `AI_ENGINE_ERROR` | Sanitized server failure |
+| 503 | `DATABASE_NOT_CONFIGURED` / `AI_NOT_CONFIGURED` | Missing server binding/config |
+
+No error response includes prompts, provider tokens, SQL or stack traces.
+
+---
+
+## 3. Roles and permissions
+
+### Platform role
+
+- `user` — normal account.
+- `platform_owner` — platform-wide aggregate administration. It does **not**
+  grant automatic access to tenant content.
+
+There is no public platform-owner registration. Promotion is an audited
+database/admin procedure.
+
+### Business roles
+
+- `owner`
+- `member`
+
+### Permission sets
+
+Owner permissions:
+
+```json
+[
+  "overview.read",
+  "agents.read",
+  "agents.manage",
+  "tasks.read",
+  "workflows.read",
+  "activity.read",
+  "team.manage",
+  "settings.manage",
+  "usage.read",
+  "ai.execute"
+]
+```
+
+Member permissions:
+
+```json
+["overview.read", "agents.read", "tasks.read", "workflows.read", "activity.read", "usage.read"]
+```
+
+Permissions are stored server-side on `business_memberships.permissions_json`
+and checked by the Worker. The frontend must not invent permissions from UI
+state. Treat `GET /api/auth/me` as the current role/permission display source.
+
+### Tenant isolation
+
+The server resolves the active tenant from the **session**. Business IDs in a
+query string or body are never trusted for tenant selection. `POST
+/api/auth/switch-business` only accepts a business ID after checking an active
+membership. All tenant queries include the server-derived `business_id`.
+
+---
+
+## 4. Endpoint index
+
+| Method | Path | Auth | Minimum permission |
+| --- | --- | --- | --- |
+| GET | `/` | public | — |
+| GET | `/api/health` | public | — |
+| POST | `/api/auth/register` | public | — |
+| POST | `/api/auth/login` | public | — |
+| POST | `/api/auth/logout` | session | — |
+| GET | `/api/auth/me` | session | — |
+| POST | `/api/auth/switch-business` | session + CSRF | active membership |
+| POST | `/api/business/onboard` | session + CSRF | — |
+| GET | `/api/business/overview` | session | `overview.read` |
+| GET | `/api/business/team` | session | business owner |
+| POST | `/api/business/team` | session + CSRF | `team.manage` / owner |
+| PATCH | `/api/business/settings` | session + CSRF | `settings.manage` / owner |
+| GET | `/api/business/agents` | session | `agents.read` |
+| GET | `/api/business/bot-city` | session | `agents.read` |
+| GET | `/api/business/tasks` | session | `tasks.read` |
+| POST | `/api/business/tasks/:id/decision` | session + CSRF | business owner |
+| GET | `/api/business/activity` | session | `activity.read` |
+| GET | `/api/business/ai/status` | session | `usage.read` |
+| POST | `/api/business/ai/execute` | session + CSRF | `ai.execute` |
+| GET | `/api/business/ai-usage` | session | `usage.read` |
+| GET | `/api/owner/overview` | session | `platform_owner` |
+| GET | `/api/owner/audit` | session | `platform_owner` |
+| PATCH | `/api/owner/businesses/:id` | session + CSRF | `platform_owner` |
+| GET | `/api/ai/status` | public | — |
+| POST | `/api/ai/execute` | operator bearer | legacy, opt-in only |
+
+`/api/ai/*` is the legacy server-to-server surface. A new browser frontend must
+not use it.
+
+---
+
+## 5. Service endpoints
+
+### `GET /` and `GET /api/health`
+
+Public, secret-free service descriptor. Useful for local inspection and
+liveness checks.
+
+```json
+{
+  "ok": true,
+  "service": "avenoris-backend",
+  "mode": "backend-only",
+  "version": "1.0.0",
+  "endpoints": {
+    "health": "/api/health",
+    "aiStatus": "/api/ai/status",
+    "auth": "/api/auth",
+    "business": "/api/business",
+    "owner": "/api/owner",
+    "docs": "docs/AVENORIS-BACKEND-API.md"
+  },
+  "message": "Avenoris is API-first. The product frontend is intentionally not bundled in this Worker.",
+  "checkedAt": "2026-12-03T20:00:00.000Z",
+  "runtime": {
+    "ai": {
+      "configured": false,
+      "provider": "cloudflare-workers-ai",
+      "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "providerConfigured": false,
+      "modelAllowed": true,
+      "executionMode": "disabled",
+      "reason": "Server-side provider credentials and an allowlisted model are required."
+    },
+    "database": "configured",
+    "frontend": "external"
+  }
+}
+```
+
+`database` is `configured` or `missing`. It never returns a binding object.
+
+---
+
+## 6. Authentication endpoints
+
+### `POST /api/auth/register`
+
+Creates an account. If `businessName` or `industry` is supplied, it creates the
+first business and its seven specialist agents, and makes the account the owner.
+
+**No CSRF token is required** because this creates the first session.
+
+Request:
+
+```json
+{
+  "email": "owner@example.com",
+  "password": "a-long-passphrase-2026",
+  "name": "Ada Owner",
+  "businessName": "Padra Barbershop",
+  "industry": "Barbershops & Salons"
+}
+```
+
+Business fields are optional. Account-only registration is documented here so
+the frontend can implement an onboarding flow:
+
+```json
+{
+  "email": "owner@example.com",
+  "password": "a-long-passphrase-2026",
+  "name": "Ada Owner"
+}
+```
+
+Response `201`:
+
+```json
+{
+  "ok": true,
+  "user": {
+    "id": "uuid",
+    "email": "owner@example.com",
+    "name": "Ada Owner",
+    "platformRole": "user"
+  },
+  "memberships": [
+    {
+      "id": "business-uuid",
+      "name": "Padra Barbershop",
+      "slug": "padra-barbershop-355492c7",
+      "industry": "Barbershops & Salons",
+      "status": "active",
+      "role": "owner",
+      "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
+    }
+  ],
+  "activeBusiness": {
+    "id": "business-uuid",
+    "name": "Padra Barbershop",
+    "slug": "padra-barbershop-355492c7",
+    "industry": "Barbershops & Salons",
+    "status": "active",
+    "role": "owner",
+    "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
+  },
+  "activeBusinessId": "business-uuid",
+  "csrfToken": "opaque-csrf-token",
+  "authMode": "session"
+}
+```
+
+`Set-Cookie` is the `__Host-avenoris_session` cookie. Password rules are 12–128
+characters. Email addresses are normalized to lowercase.
+
+Errors include `EMAIL_IN_USE` (409), `INVALID_EMAIL`, `INVALID_PASSWORD`,
+`INVALID_NAME`, `INVALID_BUSINESS_NAME`, `INVALID_INDUSTRY` and
+`RATE_LIMITED`.
+
+### `POST /api/auth/login`
+
+```json
+{
+  "email": "owner@example.com",
+  "password": "a-long-passphrase-2026"
+}
+```
+
+Response `200` has the same shape as the registration response. The first active
+membership is selected as the active business.
+
+Errors: `INVALID_CREDENTIALS` (401), `RATE_LIMITED` (429), `ORIGIN_REJECTED`.
+
+### `GET /api/auth/me`
+
+Requires the session cookie. This is the frontend's bootstrap endpoint.
+
+```json
+{
+  "ok": true,
+  "user": {
+    "id": "uuid",
+    "email": "owner@example.com",
+    "name": "Ada Owner",
+    "platformRole": "user"
+  },
+  "memberships": [],
+  "activeBusiness": null,
+  "activeBusinessId": null,
+  "csrfToken": "opaque-csrf-token",
+  "authMode": "session"
+}
+```
+
+`csrfToken` is returned so the frontend can send the `x-csrf-token` header. It is
+not a replacement for authentication and must not be placed in localStorage.
+
+### `POST /api/auth/switch-business`
+
+Requires session, CSRF and an active membership for the requested business.
+
+```json
+{ "businessId": "business-uuid" }
+```
+
+Returns the updated `me` payload. Cross-tenant IDs return
+`TENANT_ACCESS_DENIED` (403). Inactive businesses return `BUSINESS_INACTIVE`.
+
+### `POST /api/auth/logout`
+
+Requires session and CSRF. Deletes the server session and sends a clearing
+cookie. Response:
+
+```json
+{ "ok": true }
+```
+
+---
+
+## 7. Onboarding
+
+### `POST /api/business/onboard`
+
+Requires a session, CSRF and an account with **zero memberships**.
+
+```json
+{
+  "businessName": "Tandartspraktijk Centrum",
+  "industry": "Healthcare",
+  "profile": {
+    "website": "https://example.test",
+    "city": "Utrecht",
+    "teamSize": "6"
+  }
+}
+```
+
+Allowed `industry` values:
+
+- `Barbershops & Salons`
+- `Healthcare`
+- `Construction`
+- `Real Estate`
+- `E-commerce`
+- `Logistics`
+- `Professional Services`
+- `Other`
+
+Response `201`:
+
+```json
+{
+  "ok": true,
+  "user": {
+    "id": "user-uuid",
+    "email": "owner@example.com",
+    "name": "Ada Owner",
+    "platformRole": "user"
+  },
+  "memberships": [
+    {
+      "id": "business-uuid",
+      "name": "Tandartspraktijk Centrum",
+      "slug": "tandartspraktijk-centrum-355492c7",
+      "industry": "Healthcare",
+      "status": "active",
+      "role": "owner",
+      "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
+    }
+  ],
+  "activeBusiness": {
+    "id": "business-uuid",
+    "name": "Tandartspraktijk Centrum",
+    "slug": "tandartspraktijk-centrum-355492c7",
+    "industry": "Healthcare",
+    "status": "active",
+    "role": "owner",
+    "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
+  },
+  "activeBusinessId": "business-uuid",
+  "csrfToken": "opaque-csrf-token",
+  "authMode": "session",
+  "onboardedBusiness": {
+    "id": "business-uuid",
+    "name": "Tandartspraktijk Centrum",
+    "slug": "tandartspraktijk-centrum-355492c7",
+    "industry": "Healthcare",
+    "status": "active",
+    "role": "owner",
+    "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
+  }
+}
+```
+
+Errors: `ALREADY_ONBOARDED` (409), `CSRF_REQUIRED`, validation errors. The
+business and seven agent rows are created in one D1 transaction. An account can
+own only one business (`idx_one_owned_business_per_user`).
+
+---
+
+## 8. Business workspace
+
+All endpoints below use the **session's active business**. A business ID in a
+path, query or body is not accepted for tenant selection.
+
+### `GET /api/business/overview`
+
+Permission: `overview.read`.
+
+```json
+{
+  "ok": true,
+  "business": {
+    "id": "uuid",
+    "name": "Padra Barbershop",
+    "slug": "padra-barbershop-355492c7",
+    "industry": "Barbershops & Salons",
+    "status": "active",
+    "createdAt": "2026-12-03T20:49:00.000Z",
+    "profile": {}
+  },
+  "membership": {
+    "role": "owner",
+    "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
+  },
+  "counts": {
+    "members": 1,
+    "agents": 7,
+    "agentsEnabled": 7,
+    "tasks": 3,
+    "tasksActive": 1,
+    "tasksApproval": 1,
+    "tasksFailed": 0,
+    "workflows": 0,
+    "workflowsActive": 0,
+    "integrations": 0,
+    "integrationsConnected": 0
+  },
+  "usage": {
+    "requests": 1,
+    "inputTokens": 180,
+    "outputTokens": 64,
+    "totalTokens": 244,
+    "avgLatencyMs": 820
+  },
+  "activity": [
+    {
+      "id": "uuid",
+      "kind": "system",
+      "detail": "Workspace initialized.",
+      "createdAt": "2026-12-03T20:49:00.000Z"
+    }
+  ]
+}
+```
+
+`business.profile` is a JSON object (`website`, `city`, `teamSize` are the
+currently supported onboarding keys). Empty profiles are returned as `{}`.
+
+### `GET /api/business/team`
+
+Business owner only.
+
+```json
+{
+  "ok": true,
+  "members": [
+    {
+      "id": "user-uuid",
+      "display_name": "Ada Owner",
+      "email": "owner@example.com",
+      "role": "owner",
+      "status": "active",
+      "created_at": "2026-12-03T20:49:00.000Z"
+    }
+  ]
+}
+```
+
+### `POST /api/business/team`
+
+Business owner + CSRF. Adds an **existing active account** as a member. There is
+no email invitation, consent flow or permission editor yet.
+
+```json
+{ "email": "member@example.com" }
+```
+
+Response `201`:
+
+```json
+{
+  "ok": true,
+  "members": [
+    {
+      "id": "owner-uuid",
+      "display_name": "Ada Owner",
+      "email": "owner@example.com",
+      "role": "owner",
+      "status": "active",
+      "created_at": "2026-12-03T20:49:00.000Z"
+    },
+    {
+      "id": "member-uuid",
+      "display_name": "Bob Member",
+      "email": "member@example.com",
+      "role": "member",
+      "status": "active",
+      "created_at": "2026-12-03T20:55:00.000Z"
+    }
+  ],
+  "added": "member-uuid"
+}
+```
+
+Errors: `MEMBER_ACCOUNT_NOT_FOUND` (404), `ALREADY_MEMBER` (409).
+
+### `PATCH /api/business/settings`
+
+Business owner + CSRF.
+
+```json
+{
+  "name": "Padra Barbershop Updated",
+  "industry": "Barbershops & Salons",
+  "profile": {
+    "website": "https://example.test",
+    "city": "Amsterdam"
+  }
+}
+```
+
+If `profile` is omitted, the existing profile is preserved. Response:
+
+```json
+{
+  "ok": true,
+  "business": {
+    "id": "uuid",
+    "name": "Padra Barbershop Updated",
+    "industry": "Barbershops & Salons",
+    "status": "active"
+  }
+}
+```
+
+---
+
+## 9. Agents and Bot City
+
+### `GET /api/business/agents`
+
+Permission: `agents.read`. This is the raw tenant agent registry. It contains
+stored rows, not a visual simulation.
+
+```json
+{
+  "ok": true,
+  "agents": [
+    {
+      "id": "agent-uuid",
+      "agent_key": "research",
+      "name": "Research Agent",
+      "enabled": 1,
+      "config_json": "{}",
+      "created_at": "2026-12-03T20:49:00.000Z"
+    }
+  ]
+}
+```
+
+Seven rows are provisioned for each business:
+
+| Key | Stored name | Server role |
+| --- | --- | --- |
+| `research` | Research Agent | Market and account intelligence |
+| `assistant` | Assistant Agent | Operator support and intake |
+| `sales` | Sales Agent | Revenue prospecting |
+| `operations` | Operations Agent | Workflow coordination |
+| `developer` | Developer Agent | Software maintenance |
+| `support` | Support Agent | Customer operations |
+| `scheduling` | Scheduling Agent | Calendar operations |
+
+The server-side agent registry in `deploy/worker.js` adds public capabilities and
+permissions. System prompts and approval-trigger internals are never returned.
+This raw registry shows the stored `enabled` value; server policy from
+`AI_DISABLED_AGENTS` is reflected separately by Bot City's effective `enabled`,
+`storedEnabled` and `policyDisabled` fields.
+
+### `GET /api/business/bot-city`
+
+Permission: `agents.read`. A read-only, tenant-scoped projection designed for a
+Bot City/agent-floor frontend. It exposes only stored or measurable information
+and **does not simulate movement, conversations, progress or activity**.
+
+```json
+{
+  "ok": true,
+  "generatedAt": "2026-12-03T21:01:00.000Z",
+  "business": {
+    "id": "uuid",
+    "name": "Padra Barbershop",
+    "slug": "padra-barbershop-355492c7",
+    "industry": "Barbershops & Salons",
+    "status": "active"
+  },
+  "historyWindow": 100,
+  "fieldAvailability": {
+    "agentIdentity": true,
+    "agentNamesAndRoles": true,
+    "agentStatus": "derived from stored enabled state, server policy and task statuses",
+    "currentTask": "the approval task when attention is required, otherwise the newest queued or running task",
+    "taskProgress": false,
+    "capabilities": "from the server-side agent registry",
+    "executionHistory": "recent tasks in the 100-row tenant task window",
+    "agentActivityEvents": false,
+    "availability": "derived from stored enabled state plus server AI policy",
+    "agentManagement": false,
+    "approvalRequiredEvents": "derived from stored needs_approval tasks",
+    "failedExecutions": "provider/engine failures within the 100-row task window; rejected approvals are counted separately",
+    "businessOwnership": true
+  },
+  "agents": [
+    {
+      "id": "agent-uuid",
+      "key": "research",
+      "name": "Research Agent",
+      "role": "Market and account intelligence",
+      "enabled": true,
+      "storedEnabled": true,
+      "policyDisabled": false,
+      "status": "idle",
+      "available": true,
+      "capabilities": [
+        "Account and market research",
+        "Competitor and pricing scans",
+        "Source-backed briefs"
+      ],
+      "permissions": [
+        "Read public sources",
+        "Read supplied context",
+        "Draft research briefs"
+      ],
+      "currentTask": null,
+      "approvalTask": null,
+      "recentTasks": [],
+      "approvalRequired": false,
+      "recentFailedExecutions": 0,
+      "recentRejectedApprovals": 0,
+      "lastActivityAt": null,
+      "taskCountInWindow": 0
+    }
+  ],
+  "recentActivity": [
+    {
+      "id": "activity-uuid",
+      "kind": "system",
+      "detail": "Workspace initialized.",
+      "createdAt": "2026-12-03T20:49:00.000Z",
+      "agentId": null
+    }
+  ]
+}
+```
+
+#### Bot City status semantics
+
+| Status | Derivation |
+| --- | --- |
+| `paused` | Stored agent `enabled` is `0`, **or** the server's `AI_DISABLED_AGENTS` policy disables it |
+| `attention` | Agent has a stored task with `needs_approval` |
+| `working` | Agent has a stored task with `queued` or `running` |
+| `idle` | Effectively enabled, no active or approval task in the current task window |
+
+`enabled` and `available` are the **effective** state (stored enabled and server
+policy). `storedEnabled` is the raw `agents.enabled` value and `policyDisabled`
+identifies a server-policy pause. Availability is **not** a calendar schedule.
+
+When `status` is `attention`, `currentTask` is the newest stored approval task
+and `approvalTask` repeats it. Otherwise `currentTask` is the newest `queued` or
+`running` task, and `approvalTask` is `null`. `recentTasks` contains up to five
+task summaries, newest first. No prompt, output body or system prompt is
+included in this projection.
+
+`lastActivityAt` is the maximum `updated_at` among the agent's tasks in the
+100-task window, so approval/failure updates are reflected even when the task
+was created earlier.
+
+`recentFailedExecutions` counts tasks closed as failed by a provider/engine
+error. `recentRejectedApprovals` counts tasks closed as failed because a human
+rejected them. They are deliberately separate: a rejection is a decision, not
+an execution failure.
+
+#### Known Bot City data gaps
+
+These are real backend limitations. Do not fabricate them in the frontend:
+
+- **Task progress is not measured.** There is no percentage, step count or
+  progress column. `fieldAvailability.taskProgress` is `false`.
+- **Per-agent activity events are not stored.** `activities` has `business_id`
+  and `detail` but no `agent_id`. `recentActivity[].agentId` is always `null`.
+- **No movement, conversations, voice, mood or simulation state exists.** The
+  backend must not fake them.
+- **No availability schedule/shift table exists.** `available` only reflects
+  effective stored/policy enablement.
+- **No agent configuration API exists.** `agents.manage` is reserved but there is
+  no endpoint yet to enable/disable an agent, edit its config or change its
+  role. Bot City is read-only; do not fake an edit.
+- **No manual task-creation or task-detail endpoint exists.** Tasks are created
+  through AI execution; the list and approval decision are the available
+  endpoints.
+- **No live streaming endpoint exists.** Poll the read endpoints or add a
+  reviewed realtime transport later; do not poll aggressively.
+- **History and failure counts use the 100-task window.** They are not all-time
+  analytics. `recentFailedExecutions` excludes human-rejected approvals, which
+  are exposed separately as `recentRejectedApprovals`.
+
+A future Bot City frontend may safely render agent identity and status, current
+task cards, capability panels, approval indicators and recent execution history
+from this endpoint.
+
+---
+
+## 10. Tasks
+
+### `GET /api/business/tasks`
+
+Permission: `tasks.read`. Returns the 30 newest tenant tasks. Prompt text is not
+included in this list; output is included.
+
+```json
+{
+  "ok": true,
+  "tasks": [
+    {
+      "id": "task-uuid",
+      "agent_id": "agent-uuid",
+      "title": "Draft local partnership brief",
+      "status": "needs_approval",
+      "output": "Draft text…",
+      "approval_json": "{\"required\":true,\"reason\":\"…\"}",
+      "created_at": "2026-12-03T20:49:00.000Z",
+      "updated_at": "2026-12-03T20:49:00.000Z"
+    }
+  ]
+}
+```
+
+Task statuses: `queued`, `running`, `completed`, `failed`, `needs_approval`.
+
+There is **no priority column**. Do not present priority as measured data. If a
+priority field is needed, it must be added to the schema, API and types with a
+real source.
+
+### `POST /api/business/tasks/:id/decision`
+
+Business owner + CSRF. Only a task in `needs_approval` can be decided.
+
+```json
+{ "decision": "approve" }
+```
+
+or
+
+```json
+{ "decision": "reject" }
+```
+
+Response:
+
+```json
+{ "ok": true, "task": { "id": "task-uuid", "status": "completed" } }
+```
+
+Rejecting closes the task as `failed`. The decision, actor and timestamp are
+stored in `approval_json` and audited.
+
+Errors: `TASK_NOT_FOUND` (404, including another tenant's task),
+`TASK_NOT_AWAITING_APPROVAL` (409), `INVALID_DECISION` (400).
+
+---
+
+## 11. Activity and usage
+
+### `GET /api/business/activity`
+
+Permission: `activity.read`. Returns the 30 newest business events.
+
+```json
+{
+  "ok": true,
+  "activity": [
+    {
+      "id": "uuid",
+      "kind": "approval",
+      "detail": "Support Agent · Draft customer reply",
+      "created_at": "2026-12-03T20:49:00.000Z"
+    }
+  ]
+}
+```
+
+Activity kinds observed by the backend include `system`, `completed`,
+`approval`, `error` and session/account events in the audit log. Activity is
+business-wide; it does not carry an agent ID.
+
+### `GET /api/business/ai-usage`
+
+Permission: `usage.read`. Returns the 50 newest tenant usage rows.
+
+```json
+{
+  "ok": true,
+  "usage": [
+    {
+      "id": "usage-uuid",
+      "agent_id": "agent-uuid",
+      "provider": "cloudflare-workers-ai",
+      "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "input_tokens": 180,
+      "output_tokens": 64,
+      "total_tokens": 244,
+      "latency_ms": 820,
+      "status": "completed",
+      "created_at": "2026-12-03T20:49:00.000Z"
+    }
+  ]
+}
+```
+
+Usage rows are written only after a provider attempt. Failed executions are
+recorded with `status: "failed"` when provider metadata is available. Token
+values can be `null` if the provider does not return usage.
+
+---
+
+## 12. Business AI execution
+
+### `GET /api/business/ai/status`
+
+Permission: `usage.read`.
+
+```json
+{
+  "ok": true,
+  "ai": {
+    "configured": false,
+    "provider": "cloudflare-workers-ai",
+    "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "providerConfigured": false,
+    "modelAllowed": true,
+    "executionMode": "disabled",
+    "reason": "Server-side provider credentials and an allowlisted model are required."
+  }
+}
+```
+
+When configured, `executionMode` is `session-scoped`. The frontend should show
+`configured: false` as **not connected**, and must not show a fake progress meter
+or imply that execution is available.
+
+### `POST /api/business/ai/execute`
+
+Requires session, `ai.execute` permission, CSRF, an active business, and an
+enabled agent that belongs to that business.
+
+Request:
+
+```json
+{
+  "agentId": "research",
+  "prompt": "Prepare a concise local market brief.",
+  "context": "Optional operator-supplied context, max 2,000 characters."
+}
+```
+
+The server creates a tenant task **before** calling the provider, then writes
+the result, usage, activity and audit records. If the provider fails, the task is
+closed as `failed`.
+
+Success:
+
+```json
+{
+  "ok": true,
+  "taskId": "task-uuid",
+  "requestId": "provider-request-uuid",
+  "agent": {
+    "id": "agent-uuid",
+    "key": "research",
+    "name": "Research Agent"
+  },
+  "status": "needs_approval",
+  "output": "Draft text…",
+  "approval": {
+    "required": true,
+    "reason": "The request contains a sensitive action (\"send\"). Output is a draft; no external action was executed.",
+    "policy": "Sensitive external actions require human approval."
+  },
+  "usage": {
+    "inputTokens": 180,
+    "outputTokens": 64,
+    "totalTokens": 244
+  },
+  "latencyMs": 820
+}
+```
+
+`status` is `completed` or `needs_approval`. Sensitive external actions are
+gated by a server-side keyword policy for every agent. The runtime has no tools
+and cannot actually send, book, deploy, refund or mutate an external system.
+
+Failure while holding a task:
+
+```json
+{
+  "ok": false,
+  "taskId": "task-uuid",
+  "error": {
+    "code": "AI_PROVIDER_AUTH_FAILED",
+    "message": "The AI provider rejected the request.",
+    "retryable": false
+  }
+}
+```
+
+Errors include `AI_NOT_CONFIGURED` (503), `AGENT_NOT_FOUND` (404),
+`AGENT_DISABLED` (403), `PROMPT_TOO_LONG`, `CONTEXT_TOO_LONG`,
+`RATE_LIMITED` (429) and provider failures (502/504).
+
+The client cannot select a provider or model. Do not send keys.
+
+### `GET /api/ai/status` (public, legacy runtime report)
+
+This operation is preserved for operator diagnostics and local checks. It
+reports provider/model readiness, agent summaries, limits and isolate
+telemetry. It never returns secrets. A browser frontend should use
+`/api/business/ai/status` for workspace state.
+
+Current status fields distinguish the surfaces:
+
+- `sessionRuntimeReady` / `browserReady`: the authenticated
+  `/api/business/ai/execute` route has provider/model configuration **and** a
+  D1 binding.
+- `browserEndpoint`: always `/api/business/ai/execute`.
+- `browserExecutionReason`: `authenticated-business-endpoint`,
+  `provider-not-configured` or `database-not-configured`.
+- `browserSessionAuthConfigured`: `true` because the Worker has session auth.
+- `executionMode`: `session-scoped` when ready, otherwise `disabled`.
+- `runtimeReady` / `operatorAuthConfigured` / `authMode`: the legacy
+  server-to-server operator surface, which stays disabled unless explicitly
+  enabled.
+- `configGaps.browserSession` is `false`; browser execution still requires an
+  authenticated member with `ai.execute`, an active business and CSRF.
+
+### `POST /api/ai/execute` (legacy operator surface)
+
+Requires an `Authorization: Bearer <AVENORIS_AI_TOKEN>` header, no browser
+`Origin`, and the explicit server flag `AVENORIS_LEGACY_AI_ENABLED=true`.
+It is tenant-less, disabled by default and **not for the new frontend**.
+
+---
+
+## 13. Platform owner
+
+All platform endpoints require an active `platform_owner` account. They expose
+aggregates, not tenant task content or prompts.
+
+### `GET /api/owner/overview`
+
+```json
+{
+  "ok": true,
+  "totals": {
+    "businesses": 2,
+    "activeBusinesses": 2,
+    "inactiveBusinesses": 0,
+    "users": 3,
+    "agents": 14,
+    "tasks": 5,
+    "requests": 2,
+    "tokens": 488
+  },
+  "businesses": [
+    {
+      "id": "uuid",
+      "name": "Padra Barbershop",
+      "slug": "padra-barbershop-355492c7",
+      "industry": "Barbershops & Salons",
+      "status": "active",
+      "createdAt": "2026-12-03T20:49:00.000Z",
+      "users": 1,
+      "agents": 7,
+      "tasks": 3,
+      "requests": 1,
+      "tokens": 244
+    }
+  ],
+  "usage": [
+    {
+      "businessId": "uuid",
+      "name": "Padra Barbershop",
+      "industry": "Barbershops & Salons",
+      "status": "active",
+      "requests": 1,
+      "tokens": 244
+    }
+  ],
+  "audit": [
+    {
+      "id": "audit-uuid",
+      "action": "business.created",
+      "targetType": "business",
+      "targetId": "uuid",
+      "metadata": { "source": "onboarding", "industry": "Barbershops & Salons" },
+      "createdAt": "2026-12-03T20:49:00.000Z"
+    }
+  ],
+  "ai": {
+    "configured": false,
+    "provider": "cloudflare-workers-ai",
+    "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "providerConfigured": false,
+    "modelAllowed": true,
+    "executionMode": "disabled",
+    "reason": "Server-side provider credentials and an allowlisted model are required."
+  }
+}
+```
+
+`ai` is the safe business AI status from the Worker. No tenant prompts, outputs
+or private profile fields are included.
+
+### `GET /api/owner/audit`
+
+Returns `{ "ok": true, "audit": [] }` with the newest 20 platform audit rows.
+
+### `PATCH /api/owner/businesses/:id`
+
+Platform owner + CSRF. Activates or deactivates a business.
+
+```json
+{ "status": "inactive" }
+```
+
+Allowed values: `active`, `inactive`. Response:
+
+```json
+{ "ok": true, "business": { "id": "uuid", "name": "Padra Barbershop", "status": "inactive" } }
+```
+
+Inactive businesses lose tenant access for all members. Every change is audited
+as `platform.business_status_changed`.
+
+---
+
+## 14. Data structures and D1 ownership
+
+The D1 migration is `deploy/db/migrations/0001_multitenant.sql`. Every
+tenant-owned table carries `business_id`:
+
+| Table | Purpose | Tenant scoped |
+| --- | --- | --- |
+| `users` | account identity, PBKDF2 hash, platform role | no |
+| `businesses` | tenant profile/status | root |
+| `business_memberships` | role, permission JSON, status | yes |
+| `sessions` | hashed session tokens, CSRF, active business | user |
+| `agents` | seven business-owned agent rows | yes |
+| `tasks` | execution records and approvals | yes |
+| `activities` | business activity feed | yes |
+| `workflows` | schema/read surface (not yet exposed as an API) | yes |
+| `integrations` | schema/read surface (not yet exposed as an API) | yes |
+| `ai_usage` | provider request metadata/tokens/latency | yes |
+| `audit_log` | security and admin events | optional business |
+
+The frontend never receives SQL credentials or direct database access. The
+Worker binds D1 as `DB`.
+
+---
+
+## 15. Environment and deployment
+
+Server-only variables:
+
+| Name | Required | Purpose |
+| --- | --- | --- |
+| `DB` | yes | D1 binding |
+| `APP_ORIGIN` | recommended | exact public origin for mutations |
+| `CLOUDFLARE_ACCOUNT_ID` | for AI | Workers AI account |
+| `CLOUDFLARE_AI_TOKEN` | for AI | least-privilege provider token |
+| `AI_PROVIDER` | optional | defaults to `cloudflare-workers-ai` |
+| `AI_MODEL` | optional | must remain allowlisted |
+| `AI_DISABLED_AGENTS` | optional | comma-separated agent keys |
+| `AVENORIS_AI_TOKEN` | legacy only | operator bearer gate |
+| `AVENORIS_LEGACY_AI_ENABLED` | legacy only | must be exactly `true` to enable tenant-less execution |
+
+No frontend may receive these values. The Worker has no frontend asset binding.
+`sites.manifest.json` points `assetsDirectory` at a directory containing only
+a non-frontend sentinel so an authorized Worker-only deployment removes
+previously uploaded frontend assets instead of preserving them. See
+`README.md`.
+
+The currently deployed old site remains online until that authorized deployment
+or an explicit unpublish. This repository task performed neither.
+
+---
+
+## 16. Frontend integration checklist
+
+1. Start with `GET /api/auth/me`; if 401, show sign-in.
+2. Send `credentials: "include"` on every request.
+3. Send `x-csrf-token` from the latest `/me` response on every mutation.
+4. Never send `businessId` to select a tenant; call switch-business explicitly.
+5. Use the server-provided permissions, not hard-coded role assumptions.
+6. Use `/api/business/bot-city` for the agent-floor data and label unavailable
+   measurements as unavailable.
+7. Treat all provider/AI output as a draft; respect `needs_approval`.
+8. Do not expose provider secrets, session cookies or D1 credentials.
+9. Handle 401 by returning to sign-in; handle 403 by showing the required
+   permission, not by retrying with a different tenant ID.
+10. Use same-origin hosting or a reviewed proxy; there is no permissive CORS.
+
+---
+
+## 17. Known limitations
+
+- No email verification, password reset or invitation consent flow.
+- Rate limits are isolate-local and reset on isolate recycling.
+- AI telemetry is isolate-local; durable usage is stored per business in D1.
+- Workflows and integrations have schema tables but no API endpoints yet.
+- There is no agent enable/disable or configuration endpoint yet; `agents.manage`
+  is reserved and Bot City is read-only.
+- There is no generic manual task-creation endpoint and no task-detail endpoint.
+  Tasks are created by AI execution; use the task list and decision route.
+- Tasks have no priority, progress percentage or per-agent activity events.
+- Bot City has no movement/conversation/runtime state by design.
+- Session cookies require HTTPS in production.
+- No remote D1 migration or deployment is performed by this repository task.

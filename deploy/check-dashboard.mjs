@@ -1,0 +1,135 @@
+/*
+ * Local dashboard smoke check. Starts the developer server on an isolated
+ * loopback port, verifies the dashboard route and parses its inline script.
+ * This does not deploy anything and does not call an AI provider.
+ */
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const port = 18000 + Math.floor(Math.random() * 1000);
+const origin = `http://127.0.0.1:${port}`;
+const child = Bun.spawn(["bun", "deploy/dev-server.mjs"], {
+  cwd: root,
+  env: { ...process.env, PORT: String(port), APP_ORIGIN: origin },
+  stdout: "ignore",
+  stderr: "ignore",
+});
+
+let passed = 0;
+function assert(condition, label) {
+  if (!condition) throw new Error(`FAIL: ${label}`);
+  passed += 1;
+  console.log(`ok ${passed} - ${label}`);
+}
+
+try {
+  let ready = false;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    try {
+      const response = await fetch(`${origin}/api/health`);
+      if (response.ok) {
+        ready = true;
+        break;
+      }
+    } catch {
+      // Server is still starting.
+    }
+    await Bun.sleep(150);
+  }
+  assert(ready, "dev server starts on loopback");
+
+  const dashboard = await fetch(`${origin}/dashboard`);
+  const html = await dashboard.text();
+  assert(dashboard.status === 200, "dashboard route returns 200");
+  assert(dashboard.headers.get("content-type")?.includes("text/html"), "dashboard is HTML");
+  assert(html.includes("LOCAL OPERATING SYSTEM"), "dashboard has the local product shell");
+  assert(html.includes("Agent floor") && html.includes("Bot City"), "dashboard includes Bot City");
+  assert(html.includes('id="onboarding-view"'), "dashboard includes the account-only onboarding path");
+  assert(/<section id="activity"/.test(html), "Activity navigation targets the activity panel");
+  assert(html.includes('id="owner-data"') && html.includes('id="export-data"'), "dashboard includes owner data export");
+  const exportBody = html.slice(html.indexOf("function ownerDataExport"), html.indexOf("function dataRow"));
+  assert(exportBody.length > 0 && !/csrfToken|password|api[_-]?key/i.test(exportBody), "owner export excludes session and provider secrets");
+  assert(!/https?:\/\//i.test(html), "dashboard has no external asset URLs");
+  assert(!/<script[^>]+src=/i.test(html), "dashboard has no external scripts");
+
+  const script = html.match(/<script>([\s\S]*)<\/script>/i)?.[1];
+  assert(Boolean(script), "dashboard has an inline script");
+  // Parse only; browser interaction is manually verified.
+  new Function(script);
+  assert(true, "dashboard inline script parses");
+
+  const email = `dashboard-${Date.now()}@local.test`;
+  const password = "local-dashboard-passphrase-2026";
+  const register = await fetch(`${origin}/api/auth/register`, {
+    method: "POST",
+    headers: { origin, "content-type": "application/json" },
+    body: JSON.stringify({
+      email,
+      password,
+      name: "Dashboard Test",
+      businessName: "Dashboard Test Co",
+      industry: "Other",
+    }),
+  });
+  const registered = await register.json();
+  assert(register.status === 201 && registered.ok, "dashboard test can register a workspace");
+  const cookie = register.headers.get("set-cookie")?.split(";")[0] || "";
+  assert(cookie.startsWith("__Host-avenoris_session="), "registration returns a session cookie");
+
+  const botCity = await fetch(`${origin}/api/business/bot-city`, { headers: { cookie } });
+  const botCityPayload = await botCity.json();
+  assert(
+    botCity.status === 200 && botCityPayload.agents?.length === 7,
+    "signed-in Bot City returns seven stored agents",
+  );
+
+  const logout = await fetch(`${origin}/api/auth/logout`, {
+    method: "POST",
+    headers: { origin, cookie, "x-csrf-token": registered.csrfToken },
+  });
+  assert(logout.status === 200, "dashboard test can sign out");
+
+  const login = await fetch(`${origin}/api/auth/login`, {
+    method: "POST",
+    headers: { origin, "content-type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  assert(login.status === 200, "dashboard test can sign back in");
+
+  const accountOnlyEmail = `onboard-${Date.now()}@local.test`;
+  const accountOnly = await fetch(`${origin}/api/auth/register`, {
+    method: "POST",
+    headers: { origin, "content-type": "application/json" },
+    body: JSON.stringify({ email: accountOnlyEmail, password, name: "Onboard Test" }),
+  });
+  const accountOnlyPayload = await accountOnly.json();
+  assert(accountOnly.status === 201 && accountOnlyPayload.activeBusiness === null, "dashboard test can create an account-only session");
+  const accountOnlyCookie = accountOnly.headers.get("set-cookie")?.split(";")[0] || "";
+  const onboard = await fetch(`${origin}/api/business/onboard`, {
+    method: "POST",
+    headers: {
+      origin,
+      cookie: accountOnlyCookie,
+      "content-type": "application/json",
+      "x-csrf-token": accountOnlyPayload.csrfToken,
+    },
+    body: JSON.stringify({ businessName: "Onboard Test Co", industry: "Other" }),
+  });
+  const onboardPayload = await onboard.json();
+  assert(
+    onboard.status === 201 && onboardPayload.activeBusiness?.name === "Onboard Test Co",
+    "dashboard test can complete onboarding",
+  );
+
+  const rootResponse = await fetch(`${origin}/`, { redirect: "manual" });
+  assert(rootResponse.status >= 300 && rootResponse.status < 400, "root redirects");
+  assert(
+    (rootResponse.headers.get("location") || "").endsWith("/dashboard"),
+    "root redirects to the dashboard",
+  );
+} finally {
+  child.kill();
+  await child.exited;
+}
+
+console.log(`\n${passed} dashboard checks passed. No external service was called.`);

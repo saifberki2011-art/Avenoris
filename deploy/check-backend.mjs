@@ -1,0 +1,145 @@
+/*
+ * Backend integrity check for the backend-only repository.
+ *
+ * The old TypeScript frontend was removed, so `bun run typecheck` intentionally
+ * validates the JavaScript backend graph instead of pretending to type-check a
+ * deleted application. It checks required modules, the preserved database
+ * schema, the seven agent profiles and that the Worker graph bundles without
+ * syntax or import errors.
+ */
+import { readFileSync, existsSync, readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const required = [
+  "deploy/worker.js",
+  "deploy/tenant/auth.js",
+  "deploy/tenant/routes.js",
+  "deploy/tenant/store.js",
+  "deploy/tenant/bot-city.js",
+  "deploy/db/migrations/0001_multitenant.sql",
+  "deploy/check-ai.mjs",
+  "deploy/check-tenant.mjs",
+  "deploy/check-dashboard.mjs",
+  "deploy/dev-dashboard.html",
+  "docs/AVENORIS-BACKEND-API.md",
+  "package.json",
+  "sites.manifest.json",
+];
+
+let failed = false;
+function ok(condition, label) {
+  console.log(`${condition ? "PASS" : "FAIL"} ${label}`);
+  if (!condition) failed = true;
+}
+
+for (const file of required) {
+  ok(existsSync(join(root, file)), `required file exists: ${file}`);
+}
+
+const migration = readFileSync(join(root, "deploy/db/migrations/0001_multitenant.sql"), "utf8");
+for (const table of [
+  "users",
+  "businesses",
+  "business_memberships",
+  "sessions",
+  "agents",
+  "tasks",
+  "activities",
+  "workflows",
+  "integrations",
+  "ai_usage",
+  "audit_log",
+]) {
+  ok(migration.includes(`CREATE TABLE IF NOT EXISTS ${table}`), `schema preserves ${table}`);
+}
+
+const store = readFileSync(join(root, "deploy/tenant/store.js"), "utf8");
+for (const key of ["research", "assistant", "sales", "operations", "developer", "support", "scheduling"]) {
+  ok(store.includes(`["${key}",`), `business provisioning includes agent profile: ${key}`);
+}
+
+const routes = readFileSync(join(root, "deploy/tenant/routes.js"), "utf8");
+for (const path of [
+  "/api/auth/register",
+  "/api/auth/login",
+  "/api/auth/logout",
+  "/api/auth/me",
+  "/api/auth/switch-business",
+  "/api/business/onboard",
+  "/api/business/overview",
+  "/api/business/team",
+  "/api/business/settings",
+  "/api/business/agents",
+  "/api/business/bot-city",
+  "/api/business/tasks",
+  "/api/business/activity",
+  "/api/business/ai/status",
+  "/api/business/ai/execute",
+  "/api/business/ai-usage",
+  "/api/owner/overview",
+  "/api/owner/audit",
+  "ownerBusinessMatch",
+  "taskDecisionMatch",
+]) {
+  ok(routes.includes(path), `route handler is present: ${path}`);
+}
+
+const backendSources = [
+  "deploy/worker.js",
+  "deploy/tenant/auth.js",
+  "deploy/tenant/routes.js",
+  "deploy/tenant/store.js",
+].map((file) => readFileSync(join(root, file), "utf8"));
+
+ok(
+  backendSources.every(
+    (source) =>
+      !/(?:from|import)\s*["'][^"']*\/src\//.test(source) &&
+      !/(?:from|import)\s*["'][^"']*vite/.test(source),
+  ),
+  "backend modules do not import the removed React/Vite frontend",
+);
+
+const worker = backendSources[0];
+ok(!worker.includes("env.ASSETS"), "Worker has no frontend asset dependency");
+const dashboard = readFileSync(join(root, "deploy/dev-dashboard.html"), "utf8");
+ok(
+  dashboard.includes("LOCAL OPERATING SYSTEM") &&
+    !/<script[^>]+src=/i.test(dashboard) &&
+    !/https?:\/\//i.test(dashboard),
+  "local dashboard is self-contained and makes no external asset calls",
+);
+ok((worker.match(/systemPrompt:/g) ?? []).length === 7, "Worker defines all seven agent system prompts");
+const manifest = JSON.parse(readFileSync(join(root, "sites.manifest.json"), "utf8"));
+const emptyAssets = manifest.assetsDirectory
+  ? join(root, manifest.assetsDirectory)
+  : null;
+const assetEntries = emptyAssets && existsSync(emptyAssets) ? readdirSync(emptyAssets) : [];
+ok(
+  assetEntries.length === 1 &&
+    assetEntries[0] === "README.txt" &&
+    manifest.spa !== true,
+  "deployment manifest replaces legacy assets with a non-frontend sentinel and has no SPA fallback",
+);
+ok(
+  manifest.modules?.some((module) => module.path === "./deploy/tenant/bot-city.js"),
+  "deployment manifest includes the Bot City module",
+);
+
+const build = await Bun.build({
+  entrypoints: [join(root, "deploy/worker.js")],
+  target: "bun",
+  format: "esm",
+  write: false,
+});
+
+ok(build.success && build.outputs.length === 1, "Worker module graph parses and bundles");
+
+if (failed) {
+  console.error("\nBackend integrity checks failed.");
+  process.exit(1);
+}
+
+console.log("\nBackend integrity checks passed. (No TypeScript source remains in this repository.)");

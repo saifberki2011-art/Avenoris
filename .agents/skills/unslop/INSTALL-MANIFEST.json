@@ -1,0 +1,30 @@
+{
+  "name": "unslop",
+  "source": "https://github.com/heydamir/unslop",
+  "commit": "620163eedb3529d9cd23a3994ed8d287d06f760d",
+  "license": "CC-BY-4.0",
+  "author": "Damir Sokolovsky (@heydamir)",
+  "scope": "project-local design skill",
+  "installedAt": "2026-12-03T22:05:41.199Z",
+  "files": {
+    "ATTRIBUTION.md": "d56c663d2f905aa61b65efe2221ec178931a9142f1222c351090cd6c6f531bbf",
+    "CITATION.cff": "6a48783f469468cac1c018da7382d4e5c9e6a53b1d5fc2d775ee7f5641d96395",
+    "LICENSE": "d07988f4be47912f75a73b44da8a9c0b602bf6c8ced69de858b848f379ecd973",
+    "SKILL.md": "313522e7233030030e0c74e2e6ece42df700bbf2c7625b56f876f05bdce013b8",
+    "agents/openai.yaml": "4e1da5f2a19ef9421ebd7fdc8c8382b6fc68e3df1838d34a0ada2b514ea53ab3",
+    "references/effects.md": "e5631d5612bbbb69b6246db0b81bd9bca9551887b96508b73576a178ef1cc588",
+    "references/refs.md": "348b9cd636ad4ed8d29bae07c71ec0d8d411292855f821c87af4ceffe05ec2dd",
+    "references/refs/beacon-engraving.webp": "44e7680e9c944f03c8fe45df999bdf74077a106925a8189eebf89e751e306e5b",
+    "references/refs/meadow-3d.webp": "84f526b68021a06fc6d32f162406fab6cc8074da1ef76d2ae4530e1b58219b14",
+    "references/refs/story-dashboard-frames.webp": "cfbf837e40b7626d5a5789dbce54f5c197aab303aa350d13a042048310717137",
+    "references/refs/unslop-dashboard-after.webp": "48067794f86b43dab20515b3810f245d67bff05d10bfa83c0f5885bee93cea52",
+    "references/refs/unslop-hero-after.webp": "92b2d796c5b6116a2039f5ca2b0f3edf700c92b41846b11b9501a4e32f72af6e",
+    "references/rtl.md": "48fd690dcb95a1e1da0a408eac705aa8b9397c9f0473f738c08ca061822884ee",
+    "references/signs.md": "4e84040a2967afdc199e52cef652e9777123c641e57ca3c185167266f3908e71",
+    "references/tokens.md": "1a37dd37bf1e20e84f034f6c556947a3018c28c9dfd64380447ab47733297be7",
+    "references/visuals.md": "61da49f6ed02f22b199fe3aec7b819036108c1375991c76649267a30bdcff1ce",
+    "scripts/snapshot.mjs": "9c18bdab59194674e2931297d626faa62a150678f279e0a7e9538ecdfdf67d1c",
+    "scripts/story-path.mjs": "2d650b73c3d42cd8fd38992120470ff5a8ce71cd4449f403a69ba6cb998502f2",
+    "scripts/story.mjs": "a30a9c3580b53e0454e1dc32e70b36c4567f1cf415874bb34b71f4ce0e53ae11"
+  }
+}

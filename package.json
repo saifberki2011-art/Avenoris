@@ -1,0 +1,18 @@
+{
+  "name": "avenoris-backend",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Avenoris backend-only AI Operating System Worker and API",
+  "scripts": {
+    "dev": "bun deploy/dev-server.mjs",
+    "start": "bun deploy/dev-server.mjs",
+    "build": "bun deploy/build-backend.mjs",
+    "typecheck": "bun deploy/check-backend.mjs",
+    "check:tenant": "bun deploy/check-tenant.mjs",
+    "check:ai": "bun deploy/check-ai.mjs",
+    "check:live": "bun deploy/check-live.mjs",
+    "check:dashboard": "bun deploy/check-dashboard.mjs",
+    "check": "bun run typecheck && bun run check:ai && bun run check:tenant && bun run build && bun run check:dashboard"
+  }
+}
