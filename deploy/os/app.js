@@ -181,6 +181,9 @@ function taskAgentName(task) {
 }
 
 function showAuth(mode = 'login') {
+  closeInspector();
+  $('#app').inert = false;
+  $('.app-body').inert = false;
   $('#boot').hidden = true;
   $('#app').hidden = true;
   $('#onboarding-view').hidden = true;
@@ -204,6 +207,9 @@ function setAuthMode(mode) {
   $('#auth-error').hidden = true;
 }
 function showOnboarding() {
+  closeInspector();
+  $('#app').inert = false;
+  $('.app-body').inert = false;
   $('#boot').hidden = true;
   $('#app').hidden = true;
   $('#auth-view').hidden = true;
@@ -305,7 +311,7 @@ function renderNav() {
       <div class="nav-label">${title}</div>
       ${items.map((item) => {
         const count = item.id === 'tasks' ? counts.tasks : item.id === 'approvals' ? counts.tasksApproval : null;
-        return `<button class="nav-item${state.route === item.id ? ' active' : ''}" type="button" data-route="${item.id}">
+        return `<button class="nav-item${state.route === item.id ? ' active' : ''}" type="button" data-route="${item.id}"${state.route === item.id ? ' aria-current="page"' : ''}>
           ${icon(item.icon)}<span>${esc(item.label)}</span>${count ? `<span class="nav-count">${number(count)}</span>` : ''}
         </button>`;
       }).join('')}
@@ -332,11 +338,15 @@ function closeNav() {
   const app = $('#app');
   const wasOpen = app.classList.contains('nav-open');
   app.classList.remove('nav-open');
+  const body = $('.app-body');
+  if (body) body.inert = false;
   if (wasOpen && window.matchMedia('(max-width: 900px)').matches) $('#open-nav').focus();
 }
 function openNav() {
   $('#app').classList.add('nav-open');
-  $('#close-nav').focus();
+  const body = $('.app-body');
+  if (body) body.inert = true;
+  setTimeout(() => { if ($('#app').classList.contains('nav-open')) $('#close-nav').focus(); }, 240);
 }
 
 function renderPage() {
@@ -344,7 +354,12 @@ function renderPage() {
   const route = location.hash.replace(/^#\/?/, '') || 'command';
   state.route = ROUTE_TITLES[route] ? route : 'command';
   $('#page-crumb').textContent = ROUTE_TITLES[state.route];
-  $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.route === state.route));
+  $$('.nav-item').forEach((item) => {
+    const active = item.dataset.route === state.route;
+    item.classList.toggle('active', active);
+    if (active) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
+  });
   const pages = {
     command: renderCommand,
     'bot-city': renderCityPage,
@@ -395,6 +410,15 @@ function agentRow(agent, selected = false) {
     <span class="agent-work${agent.currentTask ? '' : ' empty'}">${esc(agent.currentTask?.title || 'No active task')}</span>
     <span class="agent-meta">${Number(agent.taskCountInWindow || 0)} tasks</span>
     <span class="chevron">${icon('chevron')}</span>
+  </button>`;
+}
+function agentCard(agent) {
+  const status = statusClass(agent.status);
+  const department = agentDepartment(agent.key);
+  return `<button class="agent-card${state.selectedAgent === agent.id ? ' selected' : ''}" type="button" data-agent="${esc(agent.id)}" data-name="${esc(`${agent.name} ${agent.key} ${department.name}`.toLowerCase())}" data-status="${esc(status)}" data-department="${esc(department.id)}">
+    <span class="agent-card-head"><span class="agent-identity"><span class="agent-glyph">${esc(agent.key.slice(0, 2).toUpperCase())}</span><span class="agent-copy"><span class="agent-name">${esc(agent.name)}</span><span class="agent-role">${esc(agent.role)}</span></span></span><span class="status-line ${status}"><span class="status-dot ${status}"></span>${esc(statusLabel(agent.status))}</span></span>
+    <span class="agent-card-work${agent.currentTask ? '' : ' empty'}">${agent.currentTask ? esc(agent.currentTask.title) : 'No active task'}</span>
+    <span class="agent-card-meta">${esc(department.name)} · ${number(agent.taskCountInWindow)} tasks · ${number(agent.recentFailedExecutions)} failures · ${esc(agent.lastActivityAt ? date(agent.lastActivityAt) : 'no activity')}</span>
   </button>`;
 }
 function activityRow(event) {
@@ -517,11 +541,11 @@ function renderAgentsPage() {
       <div class="field"><label for="agent-status">Filter status</label><select id="agent-status"><option value="all">All statuses</option><option value="working"${state.agentStatus === 'working' ? ' selected' : ''}>Working</option><option value="attention"${state.agentStatus === 'attention' ? ' selected' : ''}>Attention</option><option value="idle"${state.agentStatus === 'idle' ? ' selected' : ''}>Idle</option><option value="paused"${state.agentStatus === 'paused' ? ' selected' : ''}>Paused</option></select></div>
       <div class="field"><label for="agent-dept">Filter department</label><select id="agent-dept"><option value="all">All departments</option>${DEPARTMENTS.map((department) => `<option value="${department.id}">${esc(department.name)}</option>`).join('')}<option value="command">Command layer</option></select></div>
     </div>
-    <section class="panel"><div class="panel-head"><h2>Registry</h2><span class="meta">read-only API</span></div><div class="table-wrap"><table class="data"><thead><tr><th>Agent</th><th>Department</th><th>Status</th><th>Current work</th><th class="num">Tasks</th><th class="num">Failures</th><th>Last activity</th></tr></thead><tbody id="agent-table-body">${agents.map((agent) => {
+    <section class="panel agent-registry-panel"><div class="panel-head"><h2>Registry</h2><span class="meta">read-only API</span></div><div class="table-wrap"><table class="data"><thead><tr><th>Agent</th><th>Department</th><th>Status</th><th>Current work</th><th class="num">Tasks</th><th class="num">Failures</th><th>Last activity</th></tr></thead><tbody id="agent-table-body">${agents.map((agent) => {
       const department = agentDepartment(agent.key);
       return `<tr class="clickable" tabindex="0" data-agent="${esc(agent.id)}" data-name="${esc(`${agent.name} ${agent.key} ${department.name}`.toLowerCase())}" data-status="${esc(statusClass(agent.status))}" data-department="${esc(department.id)}"><td class="primary"><span class="agent-identity"><span class="agent-glyph">${esc(agent.key.slice(0, 2).toUpperCase())}</span><span class="agent-copy"><span class="agent-name">${esc(agent.name)}</span><span class="agent-role">${esc(agent.role)}</span></span></span></td><td>${esc(department.name)}</td><td><span class="status-line ${statusClass(agent.status)}"><span class="status-dot ${statusClass(agent.status)}"></span>${esc(statusLabel(agent.status))}</span></td><td class="task-title">${esc(agent.currentTask?.title || '—')}</td><td class="num">${number(agent.taskCountInWindow)}</td><td class="num">${number(agent.recentFailedExecutions)}</td><td class="num">${esc(agent.lastActivityAt ? date(agent.lastActivityAt) : '—')}</td></tr>`;
     }).join('')}</tbody></table></div></section>
-    <p class="section-note" style="margin-top:10px">Department labels are a frontend grouping of the backend's agent roles. The agent registry is read-only; no enable, disable or configuration endpoint exists yet.</p>`;
+    <div class="agent-cards" id="agent-cards">${agents.map((agent) => agentCard(agent)).join('')}</div><p class="section-note" style="margin-top:10px">Department labels are a frontend grouping of the backend's agent roles. The agent registry is read-only; no enable, disable or configuration endpoint exists yet.</p>`;
   applyAgentFilters();
 }
 
@@ -531,7 +555,7 @@ function applyAgentFilters() {
   const department = $('#agent-dept')?.value || 'all';
   state.agentQuery = query;
   state.agentStatus = status;
-  $$('#agent-table-body tr').forEach((row) => {
+  $$('#agent-table-body tr, .agent-card').forEach((row) => {
     const matches = (!query || row.dataset.name.includes(query)) && (status === 'all' || row.dataset.status === status) && (department === 'all' || row.dataset.department === department);
     row.hidden = !matches;
   });
@@ -727,6 +751,7 @@ function renderTaskDetail(task) {
 
 function openInspector(html) {
   lastFocus = document.activeElement;
+  $('#app').inert = true;
   $('#inspector-body').innerHTML = html;
   $('#inspector').hidden = false;
   $('#inspector-backdrop').hidden = false;
@@ -736,6 +761,7 @@ function closeInspector() {
   $('#inspector').hidden = true;
   $('#inspector-backdrop').hidden = true;
   $('#inspector-body').innerHTML = '';
+  $('#app').inert = false;
   if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
 }
 function openAgent(id) {
@@ -934,7 +960,7 @@ function init() {
     if (event.target.id === 'activity-kind') applyActivityFilter();
   });
   window.addEventListener('hashchange', () => { renderPage(); closeNav(); });
-  window.addEventListener('resize', () => { if (state.route === 'bot-city') drawCityLinks(); });
+  window.addEventListener('resize', () => { if (!window.matchMedia('(max-width: 900px)').matches) closeNav(); if (state.route === 'bot-city') drawCityLinks(); });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') { closeInspector(); closeNav(); return; }
     if (event.key === 'Tab' && !$('#inspector').hidden) {
