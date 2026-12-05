@@ -1,31 +1,35 @@
 /*
  * Avenoris OS client.
  *
- * Unslop direction: an instrumented operating environment for a small company's
- * AI workforce. Graphite/ink surfaces, one mint signal accent, dense aligned
- * rows, a persistent control rail, and one rich visual moment: the Bot City
- * topology. No invented agents, progress, movement or activity.
+ * Unslop direction: an operating surface at first light. Warm paper, graphite
+ * ink, one ember signal and a deep control deck. Every status, count, task and
+ * activity row comes from the authenticated backend. The agent network is a
+ * topology of stored state; paths animate only while a stored task is active.
+ *
+ * Unslop by Damir Sokolovsky (@heydamir), CC BY 4.0. See .agents/skills/unslop.
  */
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+const finePointer = window.matchMedia('(pointer: fine)');
 
 const ICONS = {
-  command: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h4M7 13h8M7 17h5"/>',
-  city: '<circle cx="12" cy="5" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M12 7v4M6 16l4-3M18 16l-4-3"/>',
-  departments: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
-  agents: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
+  command: '<circle cx="12" cy="12" r="8"/><path d="M12 12 16 8"/><circle cx="12" cy="12" r="1.4"/>',
+  city: '<circle cx="12" cy="5" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M12 7v3M6.5 16.2 10 12.5M17.5 16.2 14 12.5"/>',
+  departments: '<rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/>',
+  agents: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="3.5"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a3.5 3.5 0 0 1 0 7.75"/>',
   tasks: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
-  approvals: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="m7 12 3 3 7-7"/>',
-  workflows: '<circle cx="6" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="M6 8v5a5 5 0 0 0 5 5h5M18 16V9a3 3 0 0 0-3-3H9"/>',
-  integrations: '<path d="M9 3v6M15 3v6M6 9h12v3a6 6 0 0 1-12 0V9ZM12 18v3"/>',
+  approvals: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="m7.5 12 3 3 6-6"/>',
+  workflows: '<circle cx="6" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="M6 8v4a4 4 0 0 0 4 4h6M18 16v-4a4 4 0 0 0-4-4H8"/>',
+  integrations: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8ZM12 17v4"/>',
   memory: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.66 3.58 3 8 3s8-1.34 8-3V5M4 12v7c0 1.66 3.58 3 8 3s8-1.34 8-3v-7"/>',
   analytics: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
   activity: '<path d="M3 12h4l2-7 4 14 2-7h6"/>',
-  team: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
-  ai: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3M10 10h4v4h-4z"/>',
+  team: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="3.5"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a3.5 3.5 0 0 1 0 7.75"/>',
+  ai: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M20 9h3M20 14h3M1 9h3M1 14h3M10 10h4v4h-4z"/>',
   usage: '<path d="M6 2h12v20l-3-2-3 2-3-2-3 2V2Z"/><path d="M9 7h6M9 11h6M9 15h3"/>',
-  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 8.92 4.6H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.12.37.4.68.76.85.35.16.74.19 1.1.09H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>',
-  businesses: '<path d="M3 21h18M5 21V7l7-4 7 4v14M9 9h.01M9 13h.01M9 17h.01M15 9h.01M15 13h.01M15 17h.01"/>',
+  settings: '<path d="M4 7h9M18 7h2M4 17h3M12 17h8"/><circle cx="15" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/>',
+  businesses: '<path d="M3 21h18M5 21V7l7-4 7 4v14"/><path d="M9 9h.01M9 13h.01M9 17h.01M15 9h.01M15 13h.01M15 17h.01"/>',
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
   refresh: '<path d="M20 11a8 8 0 1 0 2 5M20 4v7h-7"/>',
@@ -36,59 +40,123 @@ const ICONS = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   alert: '<path d="M10.3 3.6 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.6a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/>',
   check: '<path d="m5 12 4 4L19 6"/>',
-  external: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>'
+  external: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  lock: '<rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+  code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 9h18M8 3v4M16 3v4M8 14h2M14 14h2M8 17h2M14 17h2"/>',
+  message: '<path d="M21 15a2 2 0 0 1-2 2H8l-5 3V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10Z"/>',
+  trending: '<path d="m3 17 6-6 4 4 7-7M14 8h7v7"/>',
+  sliders: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.5"/><circle cx="10" cy="17" r="2.5"/>',
+  lifebuoy: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/><path d="m5.6 5.6 3.9 3.9M14.5 14.5l3.9 3.9M18.4 5.6l-3.9 3.9M9.5 14.5l-3.9 3.9"/>',
+  cloud: '<path d="M17.5 19a4.5 4.5 0 0 0 .3-9 6 6 0 0 0-11.7-1.6A4.2 4.2 0 0 0 6.5 19h11Z"/>',
+  starburst: '<path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9 4.9 19.1M12 5.6l1.3 4.1 4.1 1.3-4.1 1.3L12 16.4l-1.3-4.1L6.6 11l4.1-1.3L12 5.6Z"/>',
+  google: '<path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 12h-7"/>',
+  gmail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 7 9-7"/>',
+  slack: '<path d="M10 3 8 21M16 3l-2 18M4 9h17M3 15h17"/>',
+  whatsapp: '<path d="M21 11.5a8.5 8.5 0 0 1-12.6 7.4L3 21l2.1-5.4A8.5 8.5 0 1 1 21 11.5Z"/><path d="M8.5 9.5c0 3 2 5 5 5l1-1.5-2-1-.8.8c-.8-.4-1.4-1-1.8-1.8l.8-.8-1-2-1.2 1.3Z"/>',
+  microsoft: '<rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/>',
+  hubspot: '<circle cx="12" cy="12" r="4"/><path d="M12 2v6M12 16v6M2 12h6M16 12h6M5 5l4 4M15 15l4 4M19 5l-4 4M9 15l-4 4"/>',
+  webhook: '<circle cx="6" cy="17" r="2"/><circle cx="18" cy="17" r="2"/><circle cx="12" cy="6" r="2"/><path d="m7.5 15.2 3-7.2M13.5 8l3 7.2M8 17h8"/>',
+  inbox: '<path d="M4 4h16v16H4z"/><path d="M4 13h4l2 3h4l2-3h4"/>',
+  arrowUp: '<path d="M12 19V5M6 11l6-6 6 6"/>'
 };
-function icon(name) {
-  return `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ICONS.command}</svg>`;
+
+function icon(name, className = '') {
+  return `<svg class="icon ${className}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ICONS.command}</svg>`;
 }
 
-const WORKSPACE_NAV = [
-  { id: 'command', label: 'Command center', icon: 'command' },
-  { id: 'bot-city', label: 'Bot City', icon: 'city' },
-  { id: 'departments', label: 'Departments', icon: 'departments' },
-  { id: 'agents', label: 'AI agents', icon: 'agents' },
-  { id: 'tasks', label: 'Tasks', icon: 'tasks' },
-  { id: 'approvals', label: 'Approvals', icon: 'approvals' },
-  { id: 'workflows', label: 'Workflows', icon: 'workflows' },
-  { id: 'integrations', label: 'Integrations', icon: 'integrations' },
-  { id: 'memory', label: 'Shared memory', icon: 'memory' },
-  { id: 'analytics', label: 'Analytics', icon: 'analytics' },
-  { id: 'activity', label: 'Activity log', icon: 'activity' }
-];
-const MANAGEMENT_NAV = [
-  { id: 'team', label: 'Team', icon: 'team' },
-  { id: 'ai-engine', label: 'AI engine', icon: 'ai' },
-  { id: 'usage', label: 'Usage & costs', icon: 'usage' },
-  { id: 'settings', label: 'Settings', icon: 'settings' }
-];
-const PLATFORM_NAV = [{ id: 'platform', label: 'Businesses', icon: 'businesses' }];
-const ROUTE_TITLES = Object.fromEntries([...WORKSPACE_NAV, ...MANAGEMENT_NAV, ...PLATFORM_NAV].map((item) => [item.id, item.label]));
+const AGENT_ICONS = {
+  research: 'search',
+  assistant: 'message',
+  sales: 'trending',
+  operations: 'sliders',
+  developer: 'code',
+  support: 'lifebuoy',
+  scheduling: 'calendar'
+};
 
 const DEPARTMENTS = [
-  { id: 'intelligence', name: 'Intelligence & research', keys: ['research'], remit: 'Market, account and source-backed research' },
-  { id: 'growth', name: 'Sales & growth', keys: ['sales'], remit: 'Prospecting, qualification and outreach drafts' },
+  { id: 'command', name: 'Command layer', keys: ['assistant'], remit: 'Operator support and intake' },
+  { id: 'intelligence', name: 'Intelligence', keys: ['research'], remit: 'Market, account and source-backed research' },
+  { id: 'growth', name: 'Sales and growth', keys: ['sales'], remit: 'Prospecting, qualification and outreach drafts' },
   { id: 'operations', name: 'Operations', keys: ['operations', 'scheduling'], remit: 'Coordination, handoffs, calendar and intake' },
   { id: 'customer', name: 'Customer success', keys: ['support'], remit: 'Customer questions, triage and escalation drafts' },
-  { id: 'technology', name: 'Technology & development', keys: ['developer'], remit: 'Reproduction, patches and test plans' },
-  { id: 'marketing', name: 'Marketing & content', keys: [], remit: 'No agent is provisioned for this department' },
-  { id: 'finance', name: 'Finance & administration', keys: [], remit: 'No agent is provisioned for this department' }
+  { id: 'technology', name: 'Technology', keys: ['developer'], remit: 'Reproduction, patches and test plans' },
+  { id: 'marketing', name: 'Marketing', keys: [], remit: 'No specialist is provisioned for this department' },
+  { id: 'finance', name: 'Finance', keys: [], remit: 'No specialist is provisioned for this department' }
 ];
+
+const INDUSTRIES = ['Barbershops & Salons', 'Healthcare', 'Construction', 'Real Estate', 'E-commerce', 'Logistics', 'Professional Services', 'Other'];
+
+const NAV_GROUPS = [
+  {
+    label: 'Control',
+    items: [
+      { id: 'command', label: 'Mission control', icon: 'command' },
+      { id: 'agents', label: 'Agent center', icon: 'agents' },
+      { id: 'bot-city', label: 'Bot City', icon: 'city' },
+      { id: 'departments', label: 'Departments', icon: 'departments' }
+    ]
+  },
+  {
+    label: 'Work',
+    items: [
+      { id: 'tasks', label: 'Tasks', icon: 'tasks', count: 'tasks' },
+      { id: 'approvals', label: 'Approvals', icon: 'approvals', count: 'approvals' },
+      { id: 'workflows', label: 'Workflows', icon: 'workflows' }
+    ]
+  },
+  {
+    label: 'Connections',
+    items: [
+      { id: 'ai-engine', label: 'AI engine', icon: 'ai' },
+      { id: 'integrations', label: 'Integrations', icon: 'integrations' }
+    ]
+  },
+  {
+    label: 'Insight',
+    items: [
+      { id: 'activity', label: 'Activity', icon: 'activity' },
+      { id: 'usage', label: 'Usage and costs', icon: 'usage' },
+      { id: 'analytics', label: 'Analytics', icon: 'analytics' }
+    ]
+  },
+  {
+    label: 'Workspace',
+    items: [
+      { id: 'team', label: 'Team', icon: 'team' },
+      { id: 'settings', label: 'Settings', icon: 'settings' },
+      { id: 'memory', label: 'Shared memory', icon: 'memory' }
+    ]
+  },
+  {
+    label: 'Agency',
+    platformOnly: true,
+    items: [{ id: 'platform', label: 'Agency center', icon: 'businesses' }]
+  }
+];
+
+const ROUTE_TITLES = Object.fromEntries(NAV_GROUPS.flatMap((group) => group.items.map((item) => [item.id, item.label])));
+const ROUTES = new Set(Object.keys(ROUTE_TITLES));
 
 const state = {
   me: null,
   data: null,
   route: 'command',
   authMode: 'login',
-  selectedAgent: null,
-  selectedTask: null,
   selectedDepartment: DEPARTMENTS[0].id,
   busy: false,
   agentQuery: '',
   agentStatus: 'all',
+  agentDept: 'all',
   taskQuery: '',
   taskStatus: 'all',
   activityKind: 'all',
-  platformBusiness: null
+  hasRendered: false,
+  counted: new Set(),
+  lastSync: null,
+  inspectorTimer: 0
 };
 let lastFocus = null;
 
@@ -129,86 +197,269 @@ async function optional(path) {
 }
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
+const numberFormat = new Intl.NumberFormat();
+const number = (value) => numberFormat.format(Number(value || 0));
 const initials = (value) => String(value || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0].toUpperCase()).join('') || '?';
-const number = (value) => Number(value || 0).toLocaleString();
-const date = (value) => {
-  if (!value) return '—';
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return '—';
-  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(parsed);
-};
-const short = (value, length = 80) => {
+const short = (value, length = 78) => {
   const text = String(value || '');
   return text.length > length ? `${text.slice(0, length - 1)}…` : text;
 };
-const statusLabel = (value) => String(value || 'idle').replaceAll('_', ' ');
-const toast = (message) => {
-  const element = $('#toast');
-  element.textContent = message;
-  element.hidden = false;
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { element.hidden = true; }, 4200);
+const dateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const shortDateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const timeFormat = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+
+function date(value) {
+  if (!value) return '—';
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? '—' : dateFormat.format(parsed);
+}
+function fullStamp(value) {
+  if (!value) return '';
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? '' : parsed.toLocaleString();
+}
+function relative(value) {
+  if (!value) return '—';
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return '—';
+  const diff = Date.now() - parsed.getTime();
+  if (diff < 0) return shortDateFormat.format(parsed);
+  if (diff < 45_000) return 'just now';
+  if (diff < 3_600_000) return `${Math.max(1, Math.round(diff / 60_000))} min ago`;
+  if (diff < 86_400_000) return `${Math.round(diff / 3_600_000)} h ago`;
+  if (diff < 604_800_000) return `${Math.round(diff / 86_400_000)} d ago`;
+  return shortDateFormat.format(parsed);
+}
+
+const STATUS = {
+  working: { label: 'Running', tone: 'live', pulse: true },
+  running: { label: 'Running', tone: 'live', pulse: true },
+  queued: { label: 'Queued', tone: 'attention', pulse: false },
+  needs_approval: { label: 'Needs approval', tone: 'attention', pulse: true },
+  attention: { label: 'Needs approval', tone: 'attention', pulse: true },
+  completed: { label: 'Completed', tone: 'live', pulse: false },
+  failed: { label: 'Failed', tone: 'failed', pulse: false },
+  idle: { label: 'Idle', tone: 'idle', pulse: false },
+  paused: { label: 'Paused', tone: 'paused', pulse: false },
+  active: { label: 'Active', tone: 'live', pulse: false },
+  inactive: { label: 'Inactive', tone: 'paused', pulse: false },
+  configured: { label: 'Configured', tone: 'live', pulse: false },
+  available: { label: 'Not connected', tone: 'idle', pulse: false },
+  unverified: { label: 'Unverified', tone: 'paused', pulse: false }
 };
 
-function statusClass(value) {
-  if (value === 'needs_approval') return 'attention';
-  return ['working', 'attention', 'paused', 'completed', 'failed', 'running', 'queued'].includes(value) ? value : 'idle';
+function statusMeta(value) {
+  if (STATUS[value]) return STATUS[value];
+  const label = String(value || 'Unknown').replaceAll('_', ' ');
+  return { label: label.charAt(0).toUpperCase() + label.slice(1), tone: 'idle', pulse: false };
+}
+function statusDot(value, extra = '') {
+  const meta = statusMeta(value);
+  return `<span class="status-dot ${meta.tone}${meta.pulse ? ' pulse' : ''} ${extra}" aria-hidden="true"></span>`;
+}
+function statePill(value, labelOverride = '') {
+  const meta = statusMeta(value);
+  return `<span class="state ${meta.tone}">${statusDot(value)}${esc(labelOverride || meta.label)}</span>`;
+}
+function agentIcon(key) {
+  return icon(AGENT_ICONS[key] || 'agents');
+}
+function agentGlyph(agent, extra = '') {
+  return `<span class="glyph ${extra}">${agentIcon(agent.key)}</span>`;
+}
+function departmentFor(key) {
+  if (key === 'assistant') return { id: 'command', name: 'Command layer', remit: 'Operator support and intake' };
+  return DEPARTMENTS.find((department) => department.keys.includes(key)) || { id: 'unassigned', name: 'Unassigned', remit: 'No department mapping' };
 }
 function agentById(id) {
   return state.data?.botCity?.agents?.find((agent) => agent.id === id) || null;
 }
-function memberPermissions() {
+function taskAgentName(task) {
+  return agentById(task.agent_id)?.name || 'Unassigned';
+}
+function permissions() {
   return state.me?.activeBusiness?.permissions || [];
 }
-function canManageSettings() {
-  return memberPermissions().includes('settings.manage');
-}
-function canManageTeam() {
-  return memberPermissions().includes('team.manage');
+function can(permission) {
+  return permissions().includes(permission);
 }
 function isOwner() {
   return state.me?.activeBusiness?.role === 'owner';
 }
-function agentDepartment(key) {
-  if (key === 'assistant') return { id: 'command', name: 'Command layer', remit: 'Operator support and intake' };
-  return DEPARTMENTS.find((department) => department.keys.includes(key)) || { id: 'unassigned', name: 'Unassigned', remit: 'No department mapping' };
+function isPlatformOwner() {
+  return state.me?.user?.platformRole === 'platform_owner';
 }
-function departmentAgents(department) {
-  return (state.data?.botCity?.agents || []).filter((agent) => department.keys.includes(agent.key));
+function providerLabel(provider) {
+  const value = String(provider || '');
+  const known = {
+    'cloudflare-workers-ai': 'Cloudflare Workers AI',
+    anthropic: 'Anthropic',
+    openai: 'OpenAI'
+  };
+  return known[value] || value || 'Not configured';
 }
-function taskAgentName(task) {
-  return agentById(task.agent_id)?.name || 'Unassigned';
+function claudeConfigured() {
+  const ai = state.data?.ai?.ai || {};
+  return String(ai.provider || '').toLowerCase().includes('anthropic') && Boolean(ai.configured);
+}
+function healthStatus() {
+  const health = state.data?.health;
+  if (!health || health.__unavailable) return { available: false, database: null, ai: null };
+  return {
+    available: true,
+    database: health.runtime?.database ?? health.database ?? null,
+    ai: health.runtime?.ai ?? health.ai ?? null
+  };
+}
+
+function toast(message) {
+  const element = $('#toast');
+  element.textContent = message;
+  element.hidden = false;
+  element.style.animation = 'none';
+  void element.offsetWidth;
+  element.style.animation = '';
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { element.hidden = true; }, 4400);
+}
+
+function pageHead(eyebrow, title, subtitle, actions = '') {
+  return `<header class="page-head">
+    <div>
+      <p class="eyebrow">${esc(eyebrow)}</p>
+      <h1 class="page-title">${esc(title)}</h1>
+      ${subtitle ? `<p class="page-sub">${esc(subtitle)}</p>` : ''}
+    </div>
+    ${actions ? `<div class="head-actions">${actions}</div>` : ''}
+  </header>`;
+}
+
+function metrics(items) {
+  return `<section class="metrics" aria-label="Workspace totals">${items.map((item) => `
+    <div class="metric${item.signal ? ' signal' : ''}">
+      <span class="metric-label">${esc(item.label)}</span>
+      <span class="metric-value">${item.count !== undefined ? `<b data-count="${Number(item.count)}">${number(item.count)}</b>` : item.value}${item.suffix ? `<span class="metric-suffix">${esc(item.suffix)}</span>` : ''}</span>
+      <span class="metric-note">${item.note || ''}</span>
+    </div>`).join('')}</section>`;
+}
+
+function panel(title, meta, body, options = {}) {
+  return `<section class="panel ${options.className || ''}">
+    ${title ? `<div class="panel-head"><h2>${esc(title)}</h2><span class="panel-meta">${meta || ''}</span></div>` : ''}
+    ${body}
+  </section>`;
+}
+
+function empty(title, copy, iconName = 'inbox', action = '') {
+  return `<div class="empty">
+    <span class="empty-icon">${icon(iconName)}</span>
+    <strong>${esc(title)}</strong>
+    <p>${esc(copy)}</p>
+    ${action}
+  </div>`;
+}
+
+function notice(message, tone = '', iconName = 'alert') {
+  return `<div class="notice ${tone}">${icon(iconName)}<span>${esc(message)}</span></div>`;
+}
+
+function agentIdentity(agent) {
+  return `<span class="agent-identity">${agentGlyph(agent)}<span class="agent-copy"><span class="agent-name">${esc(agent.name)}</span><span class="agent-role">${esc(agent.role || 'Specialist')}</span></span></span>`;
+}
+
+function agentFloorRow(agent) {
+  const meta = statusMeta(agent.status);
+  return `<button class="floor-row" type="button" data-agent="${esc(agent.id)}">
+    ${agentIdentity(agent)}
+    <span class="status-line">${statusDot(agent.status)}${esc(meta.label)}</span>
+    <span class="floor-task${agent.currentTask ? '' : ' empty'}">${esc(agent.currentTask?.title || 'No active task')}</span>
+    <span class="floor-count">${number(agent.taskCountInWindow)} tasks</span>
+    <span class="list-chevron">${icon('chevron')}</span>
+  </button>`;
+}
+
+function taskListRow(task) {
+  return `<button class="list-row" type="button" data-task="${esc(task.id)}">
+    <span class="kind-dot ${task.status === 'failed' ? 'error' : task.status === 'completed' ? 'completed' : task.status === 'needs_approval' ? 'approval' : ''}"></span>
+    <span class="list-main">
+      <span class="list-title">${esc(task.title || 'Untitled task')}</span>
+      <span class="list-sub"><span>${esc(statusMeta(task.status).label)}</span><span class="sep">·</span><span>${esc(taskAgentName(task))}</span><span class="sep">·</span><span>${esc(relative(task.updated_at || task.created_at))}</span></span>
+    </span>
+    <span class="list-chevron">${icon('chevron')}</span>
+  </button>`;
+}
+
+function activityList(events, limit = 6) {
+  if (!events.length) return empty('No activity recorded', 'Events appear here only after the backend stores real workspace activity.');
+  return events.slice(0, limit).map((event) => `<div class="list-row">
+    <span class="kind-dot ${['approval', 'completed', 'error'].includes(event.kind) ? event.kind : ''}"></span>
+    <span class="list-main">
+      <span class="list-title">${esc(event.detail)}</span>
+      <span class="list-sub"><span>${esc(event.kind || 'system')}</span><span class="sep">·</span><span>${esc(relative(event.created_at))}</span></span>
+    </span>
+  </div>`).join('');
+}
+
+const BOOT_MARKUP = $('#boot').innerHTML;
+
+function showBootError(message) {
+  const boot = $('#boot');
+  boot.innerHTML = `<div class="boot-inner">
+    <span class="brand-mark large" aria-hidden="true">A</span>
+    <p class="boot-word">Avenoris</p>
+    <p class="boot-error">${esc(message || 'The runtime did not respond.')}</p>
+    <button class="button secondary" id="boot-retry" type="button">Retry</button>
+  </div>`;
+  $('#boot-retry').addEventListener('click', () => {
+    $('#boot').innerHTML = BOOT_MARKUP;
+    bootstrap();
+  });
 }
 
 function showAuth(mode = 'login') {
+  clearTimeout(state.inspectorTimer);
+  $('#inspector').hidden = true;
+  $('#inspector-backdrop').hidden = true;
+  closeNav({ restoreFocus: false });
   $('#boot').hidden = true;
   $('#app').hidden = true;
   $('#onboarding-view').hidden = true;
   $('#auth-view').hidden = false;
   setAuthMode(mode);
-  setTimeout(() => $('#auth-password').focus(), 60);
+  document.title = 'Sign in · Avenoris';
+  document.body.classList.remove('locked');
+  setTimeout(() => $('#auth-email')?.focus(), 80);
 }
+
 function setAuthMode(mode) {
   state.authMode = mode;
   const register = mode === 'register';
   $('#auth-password').value = '';
-  $$('.auth-tab').forEach((tab) => { tab.classList.toggle('active', tab.dataset.authMode === mode); tab.setAttribute('aria-selected', String(tab.dataset.authMode === mode)); });
-  $('#auth-title').textContent = register ? 'Create your operating workspace' : 'Sign in to the operating system';
-  $('#auth-sub').textContent = register ? 'One account. Seven agents. A tenant isolated from every other business.' : 'Your session is authenticated against the local Avenoris backend.';
+  $$('.segment').forEach((tab) => {
+    const active = tab.dataset.authMode === mode;
+    tab.classList.toggle('active', active);
+    tab.setAttribute('aria-selected', String(active));
+  });
+  $('#auth-title').textContent = register ? 'Create your workspace' : 'Sign in to Avenoris';
+  $('#auth-sub').textContent = register
+    ? 'One account, one tenant and seven specialists provisioned together. Your workspace stays isolated from every other business.'
+    : 'One operating surface for the agents, the work and the decisions that need a human.';
   $('#name-field').hidden = !register;
   $('#business-field').hidden = !register;
   $('#industry-field').hidden = !register;
   $('#auth-name').required = register;
   $('#auth-business').required = register;
+  $('#auth-password').autocomplete = register ? 'new-password' : 'current-password';
   $('#auth-submit').textContent = register ? 'Create workspace' : 'Sign in';
   $('#auth-error').hidden = true;
 }
+
 function showOnboarding() {
   $('#boot').hidden = true;
   $('#app').hidden = true;
   $('#auth-view').hidden = true;
   $('#onboarding-view').hidden = false;
-  setTimeout(() => $('#onboard-business').focus(), 60);
+  setTimeout(() => $('#onboard-business')?.focus(), 60);
 }
 
 async function bootstrap() {
@@ -216,54 +467,61 @@ async function bootstrap() {
     const me = await api('/api/auth/me');
     state.me = me;
     if (!me.activeBusiness) {
-      if (me.user.platformRole === 'platform_owner') return loadPlatformWorkspace();
+      if (me.user?.platformRole === 'platform_owner') return loadPlatformWorkspace();
       return showOnboarding();
     }
     await loadWorkspace();
   } catch (error) {
     if (error.status === 401) showAuth('login');
-    else {
-      $('#boot').innerHTML = `<span class="boot-mark">A</span><span>Could not reach the Avenoris runtime</span><span class="mono">${esc(error.message)}</span><button class="button primary" id="boot-retry" type="button">Retry</button>`;
-      $('#boot-retry').addEventListener('click', () => $('#boot').innerHTML = '<span class="boot-line"></span><span class="boot-mark">A</span><span>Connecting to the Avenoris runtime</span>', { once: true });
-      $('#boot-retry').addEventListener('click', bootstrap, { once: true });
-    }
+    else showBootError(error.message);
   }
 }
 
 async function loadWorkspace() {
   if (!state.me?.activeBusiness) {
-    if (state.me?.user.platformRole === 'platform_owner') return loadPlatformWorkspace();
+    if (isPlatformOwner()) return loadPlatformWorkspace();
     return showOnboarding();
   }
   try {
-    const [overview, botCity, agentsRaw, tasks, activity, ai] = await Promise.all([
+    const [overview, botCity, agentsRaw, tasks, activity, ai, health] = await Promise.all([
       api('/api/business/overview'),
       api('/api/business/bot-city'),
       api('/api/business/agents'),
       api('/api/business/tasks'),
       api('/api/business/activity'),
-      api('/api/business/ai/status')
+      api('/api/business/ai/status'),
+      optional('/api/health')
     ]);
     const [usage, team, owner, ownerAudit] = await Promise.all([
       optional('/api/business/ai-usage'),
       optional('/api/business/team'),
-      state.me.user.platformRole === 'platform_owner' ? optional('/api/owner/overview') : Promise.resolve(null),
-      state.me.user.platformRole === 'platform_owner' ? optional('/api/owner/audit') : Promise.resolve(null)
+      isPlatformOwner() ? optional('/api/owner/overview') : Promise.resolve(null),
+      isPlatformOwner() ? optional('/api/owner/audit') : Promise.resolve(null)
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, usage, team, owner };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, owner };
+    state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
     renderNav();
     renderPage();
+    return true;
   } catch (error) {
-    if (error.status === 401) return showAuth('login');
+    if (error.status === 401) {
+      showAuth('login');
+      return false;
+    }
     showApp();
     renderNav();
     $('#error-banner').hidden = false;
     $('#error-text').textContent = error.message;
-    $('#view').innerHTML = `${pageHead('Workspace / Connection', 'Workspace unavailable', 'The runtime did not return the required business records. Nothing has been inferred from a partial response.')}<section class="panel"><div class="panel-body"><p class="detail-copy">${esc(error.message)}</p><div class="form-actions"><button class="button primary" id="workspace-retry" type="button">Retry workspace</button></div></div></section>`;
+    $('#view').innerHTML = `${pageHead('Workspace / Connection', 'Workspace unavailable', 'The runtime did not return the required business records. Nothing has been inferred from a partial response.')}
+      <section class="panel"><div class="panel-body">
+        ${notice(error.message, 'bad')}
+        <div class="form-actions"><button class="button primary" id="workspace-retry" type="button">Retry workspace</button></div>
+      </div></section>`;
     $('#workspace-retry').addEventListener('click', loadWorkspace);
+    return false;
   }
 }
 
@@ -272,257 +530,426 @@ function showApp() {
   $('#auth-view').hidden = true;
   $('#onboarding-view').hidden = true;
   $('#app').hidden = false;
-  $('#account-name').textContent = state.me.user.name;
-  $('#account-avatar').textContent = initials(state.me.user.name);
-  $('#account-role').textContent = state.me.activeBusiness?.role || (state.me.user.platformRole === 'platform_owner' ? 'Platform owner' : 'member');
-  $('#tenant-state').innerHTML = `<span class="status-dot ${state.me.activeBusiness?.status === 'active' ? 'active' : 'paused'}"></span><span>${esc(state.me.activeBusiness?.status || 'platform')}</span>`;
+  const user = state.me.user;
+  $('#account-name').textContent = user.name || 'Operator';
+  $('#account-avatar').textContent = initials(user.name);
+  $('#account-role').textContent = state.me.activeBusiness?.role || (isPlatformOwner() ? 'Platform owner' : 'Member');
+  if (!location.hash) history.replaceState(null, '', state.me.activeBusiness ? '#command' : '#platform');
 }
 
 async function loadPlatformWorkspace() {
-  state.route = 'platform';
-  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, usage: null, team: null, owner: null };
+  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, usage: null, team: null, owner: null };
   showApp();
   renderNav();
-  $('#page-crumb').textContent = ROUTE_TITLES.platform;
-  $('#view').innerHTML = `${pageHead('Platform / Businesses', 'Platform administration', 'Platform-wide aggregates from the authenticated owner API.')}<div class="notice warning">${icon('alert')} No active tenant is attached to this account. Loading the platform projection.</div>`;
   try {
-    const owner = await optional('/api/owner/overview');
+    const [owner, audit, health] = await Promise.all([
+      optional('/api/owner/overview'),
+      optional('/api/owner/audit'),
+      optional('/api/health')
+    ]);
     state.data.owner = owner;
-    const audit = await optional('/api/owner/audit');
-    if (owner && audit && !audit.__unavailable) owner.audit = audit.audit || [];
-    renderPlatformPage();
+    state.data.health = health;
+    if (owner && !owner.__unavailable && audit && !audit.__unavailable) owner.audit = audit.audit || [];
+    state.lastSync = new Date();
+    renderPage();
   } catch (error) {
-    $('#view').innerHTML = `${pageHead('Platform / Businesses', 'Platform administration', 'Platform-wide aggregates from the authenticated owner API.')}<div class="notice warning">${icon('alert')} ${esc(error.message)}</div>`;
+    $('#view').innerHTML = `${pageHead('Agency / Platform', 'Agency center', 'Platform-wide aggregates from the authenticated owner API.')}${notice(error.message, 'bad')}`;
   }
 }
 
 function renderNav() {
   const counts = state.data?.overview?.counts || {};
-  $('#workspace-nav').hidden = !state.me?.activeBusiness;
-  $('#management-nav').hidden = !state.me?.activeBusiness;
-  const makeGroup = (title, items, routeList) => `
-    <div class="nav-group">
-      <div class="nav-label">${title}</div>
-      ${items.map((item) => {
-        const count = item.id === 'tasks' ? counts.tasks : item.id === 'approvals' ? counts.tasksApproval : null;
-        return `<button class="nav-item${state.route === item.id ? ' active' : ''}" type="button" data-route="${item.id}">
-          ${icon(item.icon)}<span>${esc(item.label)}</span>${count ? `<span class="nav-count">${number(count)}</span>` : ''}
-        </button>`;
-      }).join('')}
-    </div>`;
-  $('#workspace-nav').innerHTML = makeGroup('Workspace', WORKSPACE_NAV);
-  $('#management-nav').innerHTML = makeGroup('Management', MANAGEMENT_NAV);
-  const platformNav = $('#platform-nav');
-  if (state.me?.user.platformRole === 'platform_owner') {
-    platformNav.hidden = false;
-    platformNav.innerHTML = makeGroup('Platform', PLATFORM_NAV);
-  } else {
-    platformNav.hidden = true;
-    platformNav.innerHTML = '';
-  }
+  let groups = NAV_GROUPS.filter((group) => !group.platformOnly || isPlatformOwner());
+  if (!state.me?.activeBusiness) groups = groups.filter((group) => group.platformOnly);
+  const countFor = (item) => {
+    if (item.count === 'tasks') return Number(counts.tasksActive || 0);
+    if (item.count === 'approvals') return Number(counts.tasksApproval || 0);
+    return 0;
+  };
+  $('#nav-scroll').innerHTML = groups.map((group) => `<div class="nav-group">
+    <div class="nav-label">${esc(group.label)}</div>
+    ${group.items.map((item) => {
+      const active = state.route === item.id;
+      const count = countFor(item);
+      return `<button class="nav-item${active ? ' active' : ''}" type="button" data-route="${item.id}"${active ? ' aria-current="page"' : ''}>
+        ${icon(item.icon)}<span>${esc(item.label)}</span>${count ? `<span class="nav-count">${number(count)}</span>` : ''}
+      </button>`;
+    }).join('')}
+  </div>`).join('');
 }
 
 function navigate(route) {
-  if (!ROUTE_TITLES[route]) route = 'command';
+  if (!ROUTES.has(route)) route = 'command';
+  closeNav();
   if (location.hash === `#${route}`) renderPage();
   else location.hash = route;
-  closeNav();
 }
-function closeNav() {
-  const app = $('#app');
-  const wasOpen = app.classList.contains('nav-open');
-  app.classList.remove('nav-open');
-  if (wasOpen && window.matchMedia('(max-width: 900px)').matches) $('#open-nav').focus();
-}
+
 function openNav() {
-  $('#app').classList.add('nav-open');
+  const shell = $('#app');
+  shell.classList.add('nav-open');
+  const scrim = $('#nav-scrim');
+  scrim.hidden = false;
+  requestAnimationFrame(() => scrim.classList.add('open'));
+  $('#open-nav').setAttribute('aria-expanded', 'true');
+  syncBodyLock();
   $('#close-nav').focus();
 }
 
+function closeNav({ restoreFocus = true } = {}) {
+  const shell = $('#app');
+  if (!shell) return;
+  const wasOpen = shell.classList.contains('nav-open');
+  shell.classList.remove('nav-open');
+  const scrim = $('#nav-scrim');
+  if (scrim) {
+    scrim.classList.remove('open');
+    setTimeout(() => { if (!shell.classList.contains('nav-open')) scrim.hidden = true; }, 280);
+  }
+  $('#open-nav')?.setAttribute('aria-expanded', 'false');
+  syncBodyLock();
+  if (wasOpen && restoreFocus && window.matchMedia('(max-width: 960px)').matches) $('#open-nav')?.focus();
+}
+
+function syncBodyLock() {
+  const inspectorOpen = $('#inspector') && !$('#inspector').hidden;
+  const navOpen = $('#app')?.classList.contains('nav-open');
+  document.body.classList.toggle('locked', Boolean(inspectorOpen || navOpen));
+}
+
 function renderPage() {
-  if (!state.data || $('#app').hidden) return;
-  const route = location.hash.replace(/^#\/?/, '') || 'command';
-  state.route = ROUTE_TITLES[route] ? route : 'command';
-  $('#page-crumb').textContent = ROUTE_TITLES[state.route];
-  $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.route === state.route));
+  if (!state.me || !state.data || !$('#app') || $('#app').hidden) return;
+  const raw = location.hash.replace(/^#\/?/, '') || 'command';
+  let route = ROUTES.has(raw) ? raw : 'command';
+  if (!state.me.activeBusiness) route = 'platform';
+  state.route = route;
+  $('#page-crumb').textContent = ROUTE_TITLES[route] || 'Mission control';
+  document.title = `${ROUTE_TITLES[route] || 'Mission control'} · Avenoris`;
+  $$('.nav-item').forEach((item) => {
+    const active = item.dataset.route === route;
+    item.classList.toggle('active', active);
+    if (active) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
+  });
+
   const pages = {
     command: renderCommand,
+    agents: renderAgentCenter,
     'bot-city': renderCityPage,
     departments: renderDepartmentsPage,
-    agents: renderAgentsPage,
     tasks: renderTasksPage,
     approvals: renderApprovalsPage,
-    workflows: () => renderUnavailable('workflows'),
-    integrations: () => renderUnavailable('integrations'),
-    memory: () => renderUnavailable('memory'),
-    analytics: renderAnalyticsPage,
-    activity: renderActivityPage,
-    team: renderTeamPage,
+    workflows: renderWorkflowsPage,
+    integrations: renderIntegrationsPage,
     'ai-engine': renderAiEnginePage,
+    activity: renderActivityPage,
     usage: renderUsagePage,
+    analytics: renderAnalyticsPage,
+    team: renderTeamPage,
     settings: renderSettingsPage,
+    memory: renderMemoryPage,
     platform: renderPlatformPage
   };
-  const view = $('#view');
-  view.innerHTML = '';
-  view.className = 'view-enter';
-  (pages[state.route] || (() => renderUnavailable('unknown')))();
-  view.offsetWidth;
-  window.scrollTo({ top: 0, behavior: 'instant' });
-  if (state.route === 'bot-city') setTimeout(drawCityLinks, 0);
+
+  const paint = (transitioning) => {
+    const view = $('#view');
+    view.innerHTML = '';
+    view.className = transitioning ? 'view vt' : 'view';
+    (pages[route] || renderFallback)();
+    requestAnimationFrame(afterRender);
+  };
+
+  if (state.hasRendered && document.startViewTransition && !reduceMotion.matches) {
+    document.startViewTransition(() => paint(true));
+  } else {
+    paint(false);
+  }
+  state.hasRendered = true;
+  window.scrollTo(0, 0);
 }
 
-function pageHead(kicker, title, subtitle, actions = '') {
-  return `<div class="page-head">
-    <div><p class="page-kicker">${esc(kicker)}</p><h1 class="page-title">${esc(title)}</h1><p class="page-sub">${esc(subtitle)}</p></div>
-    ${actions ? `<div class="head-actions">${actions}</div>` : ''}
-  </div>`;
-}
-function metrics(items) {
-  return `<div class="metrics">${items.map((item) => `<div class="metric"><div class="metric-label">${esc(item.label)}</div><div class="metric-value">${item.value}</div><div class="metric-note${item.signal ? ' signal' : ''}">${item.note || ''}</div></div>`).join('')}</div>`;
-}
-function panel(title, meta, body, className = '') {
-  return `<section class="panel ${className}"><div class="panel-head"><h2>${esc(title)}</h2><span class="meta">${esc(meta)}</span></div>${body}</section>`;
-}
-function empty(title, text, action = '') {
-  return `<div class="empty-state"><strong>${esc(title)}</strong>${esc(text)}${action}</div>`;
-}
-function agentRow(agent, selected = false) {
-  const status = statusClass(agent.status);
-  return `<button class="agent-row${selected ? ' selected' : ''}" type="button" data-agent="${esc(agent.id)}">
-    <span class="agent-identity"><span class="agent-glyph">${esc(agent.key.slice(0, 2).toUpperCase())}</span><span class="agent-copy"><span class="agent-name">${esc(agent.name)}</span><span class="agent-role">${esc(agent.role)}</span></span></span>
-    <span class="agent-state ${status}"><span class="status-dot ${status}"></span>${esc(statusLabel(agent.status))}</span>
-    <span class="agent-work${agent.currentTask ? '' : ' empty'}">${esc(agent.currentTask?.title || 'No active task')}</span>
-    <span class="agent-meta">${Number(agent.taskCountInWindow || 0)} tasks</span>
-    <span class="chevron">${icon('chevron')}</span>
-  </button>`;
-}
-function activityRow(event) {
-  const kind = ['approval', 'completed', 'error'].includes(event.kind) ? event.kind : '';
-  return `<div class="list-row"><span class="kind-dot ${kind}"></span><div class="list-main"><div class="list-title">${esc(event.detail)}</div><div class="list-sub"><span>${esc(event.kind || 'system')}</span><span class="sep">·</span><span>${esc(date(event.created_at))}</span></div></div></div>`;
-}
-function tasksList(tasks) {
-  if (!tasks.length) return empty('No tasks recorded', 'The local runtime will show real executions here when the AI engine is connected.');
-  return tasks.slice(0, 6).map((task) => `<button class="list-row" type="button" data-task="${esc(task.id)}"><span class="kind-dot ${statusClass(task.status) === 'failed' ? 'error' : statusClass(task.status) === 'completed' ? 'completed' : task.status === 'needs_approval' ? 'approval' : ''}"></span><span class="list-main"><span class="list-title">${esc(task.title || 'Untitled task')}</span><span class="list-sub"><span>${esc(statusLabel(task.status))}</span><span class="sep">·</span><span>${esc(taskAgentName(task))}</span><span class="sep">·</span><span>${esc(date(task.updated_at || task.created_at))}</span></span></span></button>`).join('');
+function afterRender() {
+  updateSyncState();
+  animateCounters($('#view'));
+  if (state.route === 'agents') {
+    layoutNetwork();
+    bindNetwork();
+  }
 }
 
+function updateSyncState() {
+  $('#sync-state').textContent = state.lastSync ? `Snapshot ${timeFormat.format(state.lastSync)}` : 'Not synced';
+  const health = healthStatus();
+  const ai = state.data?.ai?.ai || health.ai || {};
+  const dot = $('#runtime-dot');
+  const label = $('#runtime-label');
+  const meta = $('#runtime-meta');
+  if (!health.available) {
+    dot.className = 'status-dot paused';
+    label.textContent = 'Avenoris runtime';
+    meta.textContent = 'Status not reported';
+    return;
+  }
+  const dbReady = health.database === 'configured';
+  dot.className = `status-dot ${dbReady ? (ai.configured ? 'live' : 'attention') : 'attention'}`;
+  label.textContent = 'Avenoris runtime';
+  meta.textContent = `${ai.configured ? 'AI connected' : 'AI not configured'} · ${dbReady ? 'D1 connected' : 'D1 missing'}`;
+}
+
+function animateCounters(root) {
+  if (!root || reduceMotion.matches || state.counted.has(state.route)) return;
+  state.counted.add(state.route);
+  $$('[data-count]', root).forEach((element) => {
+    const target = Number(element.dataset.count || 0);
+    if (!target) { element.textContent = '0'; return; }
+    const start = performance.now();
+    const duration = 620;
+    const step = (now) => {
+      const progress = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      element.textContent = number(Math.round(target * eased));
+      if (progress < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+}
+
+/* — Mission control — */
 function renderCommand() {
   const { overview, botCity, tasks, activity, ai: aiEnvelope, usage } = state.data;
-  const ai = aiEnvelope.ai || {};
+  const ai = aiEnvelope?.ai || {};
   const business = overview.business;
-  const counts = overview.counts;
-  const agents = botCity.agents || [];
-  const canExecute = memberPermissions().includes('ai.execute');
-  const ready = Boolean(ai.configured) && canExecute;
-  const runtimeNote = !canExecute ? 'Your role can inspect the workspace but not queue work.' : ready ? 'Sensitive external actions are held for human approval. The runtime has no external tools.' : ai.reason || 'The AI provider is not configured in this local runtime. No task can be created here.';
-  const approvals = (tasks.tasks || []).filter((task) => task.status === 'needs_approval');
-  const failedTasks = (tasks.tasks || []).filter((task) => task.status === 'failed');
-  const open = (tasks.tasks || []).filter((task) => ['queued', 'running'].includes(task.status));
-  const totalTokens = Number(overview.usage.totalTokens || 0);
-  const command = `<section class="panel command-panel">
-    <div class="panel-body">
-      <div class="command-intro"><div><h2>Issue a directive</h2><p>Send work to one agent. Automatic routing is not exposed by the backend, so the operator selects the specialist.</p></div><span class="command-runtime"><span class="status-dot ${ready ? 'working' : 'paused'}"></span>${ready ? 'Engine ready' : 'Engine unavailable'}</span></div>
-      <form id="command-form" class="command-form">
-        <div class="field"><label for="command-prompt">Directive</label><textarea id="command-prompt" name="prompt" maxlength="4000" placeholder="Describe the work, the context and the expected draft" ${ready ? '' : 'disabled'}></textarea></div>
-        <div class="command-controls"><div class="field"><label for="command-agent">Agent</label><select id="command-agent" name="agentId" ${ready ? '' : 'disabled'}>${agents.map((agent) => `<option value="${esc(agent.key)}">${esc(agent.name)} · ${esc(agent.role)}</option>`).join('')}</select></div><button class="button primary" type="submit" ${ready ? '' : 'disabled'}>Queue directive</button></div>
-      </form>
-      <p class="command-note ${ready ? '' : 'disabled'}"><span class="status-dot ${ready ? 'working' : 'paused'}"></span>${esc(runtimeNote)}</p>
-    </div>
-  </section>`;
-  const list = agents.length ? agents.map((agent) => agentRow(agent, state.selectedAgent === agent.id)).join('') : empty('No agent registry', 'The tenant has no agent rows.');
-  const approvalBody = approvals.length ? approvals.slice(0, 3).map((task) => `<button class="list-row" type="button" data-task="${esc(task.id)}"><span class="kind-dot approval"></span><span class="list-main"><span class="list-title">${esc(task.title)}</span><span class="list-sub"><span>needs approval</span><span class="sep">·</span><span>${esc(taskAgentName(task))}</span><span class="sep">·</span><span>${esc(date(task.updated_at || task.created_at))}</span></span></span></button>`).join('') : empty('No approvals waiting', 'No human decision is queued.');
-  const activityBody = (activity.activity || []).length ? activity.activity.slice(0, 5).map(activityRow).join('') : empty('No activity recorded', 'Events appear here after real backend activity.');
+  const counts = overview.counts || {};
+  const agents = botCity?.agents || [];
+  const taskRows = tasks?.tasks || [];
+  const approvalTasks = taskRows.filter((task) => task.status === 'needs_approval');
+  const failedTasks = taskRows.filter((task) => task.status === 'failed');
+  const openTasks = taskRows.filter((task) => ['queued', 'running'].includes(task.status));
+  const enabled = agents.filter((agent) => agent.enabled);
+  const activeAgents = agents.filter((agent) => ['working', 'attention'].includes(agent.status));
+  const ready = Boolean(ai.configured) && can('ai.execute') && enabled.length > 0;
+  const reason = !can('ai.execute')
+    ? 'Your role can inspect the workspace but cannot queue work.'
+    : !ai.configured
+      ? (ai.reason || 'The AI provider is not configured on this Worker.')
+      : !enabled.length
+        ? 'No specialist is enabled by server policy.'
+        : 'Sensitive external actions are held for a human decision. The runtime has no external tools.';
+
   $('#view').innerHTML = `
-    ${pageHead(`Workspace / ${business.name}`, 'Command center', `${business.industry} · ${overview.membership?.role || 'member'} workspace · ${business.slug}`, `<button class="button secondary" type="button" data-route="bot-city">${icon('city')} Open Bot City</button>`)}
+    ${pageHead(`Workspace / ${business.name}`, 'Mission control', `${business.industry} · ${overview.membership?.role || 'member'} workspace · ${business.slug}`, `
+      <button class="button secondary" type="button" data-route="agents">${icon('agents')} Agent center ${icon('arrow', 'arrow')}</button>
+    `)}
     ${metrics([
-      { label: 'Agents enabled', value: `${agents.filter((agent) => agent.enabled).length}<span class="muted">/${agents.length}</span>`, note: `${counts.members || 0} member${counts.members === 1 ? '' : 's'} · tenant isolated` },
-      { label: 'Open tasks', value: number(open.length), note: `${number(counts.tasks || 0)} recorded · ${number(counts.tasksFailed || 0)} failed` },
-      { label: 'Awaiting approval', value: number(approvals.length), note: approvals.length ? 'Human decision required' : 'Queue clear', signal: approvals.length > 0 },
-      { label: 'Tokens recorded', value: number(totalTokens), note: `${number(overview.usage.requests || 0)} provider requests` }
+      { label: 'Agents available', count: enabled.length, suffix: `/${agents.length}`, note: `${activeAgents.length} active or awaiting a decision` },
+      { label: 'Open tasks', count: openTasks.length, note: `${number(counts.tasks || 0)} recorded · ${number(counts.tasksFailed || 0)} failed` },
+      { label: 'Awaiting approval', count: approvalTasks.length, note: approvalTasks.length ? 'A human decision is required' : 'Approval queue clear', signal: approvalTasks.length > 0 },
+      { label: 'Tokens recorded', count: overview.usage?.totalTokens || 0, note: `${number(overview.usage?.requests || 0)} provider requests` }
     ])}
     <div class="grid-main">
       <div class="stack">
-        ${command}
-        <section class="section"><div class="section-head"><div><h2 class="section-title">Agent floor</h2><p class="section-note">Stored status and current task from the authenticated Bot City projection.</p></div><button class="button small quiet" type="button" data-route="agents">View all ${icon('arrow')}</button></div><div class="panel">${list}</div></section>
-        ${failedTasks.length ? panel('Failed tasks', `${failedTasks.length} need attention`, `<div class="panel-body tight">${tasksList(failedTasks)}</div>`) : ''}
-        <div class="grid-even"><div>${panel('Approvals', `${approvals.length} waiting`, `<div class="panel-body tight">${approvalBody}</div>`)}</div><div>${panel('Recent activity', `${(activity.activity || []).length} events`, `<div class="panel-body tight">${activityBody}</div>`)}</div></div>
+        <section class="deck" aria-labelledby="directive-title">
+          <div class="deck-head">
+            <div><h2 id="directive-title">Issue a directive</h2><p>Send work to one specialist. The operator chooses the agent; the runtime does not auto-route.</p></div>
+            <span class="deck-state">${statusDot(ready ? 'live' : 'idle', 'on-deck')}${ready ? 'Engine ready' : 'Engine unavailable'}</span>
+          </div>
+          <form id="command-form" class="deck-form">
+            <div class="field">
+              <label for="command-prompt">Directive</label>
+              <textarea id="command-prompt" name="prompt" maxlength="4000" placeholder="Describe the work, the context and the expected draft" ${ready ? '' : 'disabled'}></textarea>
+            </div>
+            <div class="deck-controls">
+              <div class="field">
+                <label for="command-agent">Specialist</label>
+                <select id="command-agent" name="agentId" ${ready ? '' : 'disabled'}>
+                  ${enabled.length ? enabled.map((agent) => `<option value="${esc(agent.key)}">${esc(agent.name)} · ${esc(agent.role || 'Specialist')}</option>`).join('') : '<option value="">No enabled specialist</option>'}
+                </select>
+              </div>
+              <button class="button on-dark" type="submit" ${ready ? '' : 'disabled'}>Queue directive</button>
+            </div>
+            <div class="deck-note">
+              ${statusDot(ready ? 'live' : 'paused', 'on-deck')}
+              <span>${esc(reason)}</span>
+              ${ready ? '<span class="deck-hint"><span class="key">Ctrl</span><span class="key">Enter</span></span>' : ''}
+            </div>
+          </form>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head"><h2>Agent floor</h2><span class="panel-meta">${activeAgents.length ? `${activeAgents.length} active` : 'All idle'}</span></div>
+          <div>${agents.length ? agents.map(agentFloorRow).join('') : empty('No agent registry', 'The tenant has no stored agent rows.')}</div>
+        </section>
+
+        <div class="grid-even">
+          ${panel('Approvals', `${approvalTasks.length} waiting`, `<div class="panel-body tight">${approvalTasks.length ? approvalTasks.slice(0, 4).map(taskListRow).join('') : empty('No approvals waiting', 'No human decision is queued.')}</div>`)}
+          ${panel('Recent activity', `${(activity?.activity || []).length} events`, `<div class="panel-body tight">${activityList(activity?.activity || [], 5)}</div>`)}
+        </div>
       </div>
+
       <div class="stack">
-        ${panel('Runtime', 'read-only', `<div class="panel-body"><div class="fact-list">
-          <div class="fact-row"><span>Provider</span><strong>${esc(ai.provider || 'not configured')}</strong></div>
-          <div class="fact-row"><span>Model</span><strong>${esc(ai.model || '—')}</strong></div>
-          <div class="fact-row"><span>Execution</span><strong>${esc(ai.executionMode || 'disabled')}</strong></div>
-          <div class="fact-row"><span>Browser ready</span><strong>${ai.configured ? 'yes' : 'no'}</strong></div>
-          <div class="fact-row"><span>Usage rows</span><strong>${usage && !usage.__unavailable ? (usage.usage || []).length : 'unavailable'}</strong></div>
-        </div><div class="notice" style="margin:14px 0 0">${icon('alert')} ${esc(ai.reason || 'No provider credentials are present.')}</div><button class="button secondary" style="width:100%;margin-top:10px" type="button" data-route="ai-engine">Open AI engine</button></div>`)}
-        ${panel('Quick access', 'workspace', `<div class="panel-body tight"><div class="list"><button class="list-row" type="button" data-route="departments"><span class="list-main"><span class="list-title">Departments</span><span class="list-sub">Grouping and assignment</span></span><span class="chevron">${icon('chevron')}</span></button><button class="list-row" type="button" data-route="approvals"><span class="list-main"><span class="list-title">Approvals</span><span class="list-sub">${approvals.length} waiting</span></span><span class="chevron">${icon('chevron')}</span></button><button class="list-row" type="button" data-route="settings"><span class="list-main"><span class="list-title">Settings</span><span class="list-sub">Business context</span></span><span class="chevron">${icon('chevron')}</span></button></div></div>`)}
-        ${panel('Boundary', 'docs', `<div class="panel-body"><p class="section-note">This client uses only documented session APIs. It never sees provider keys, D1 credentials or system prompts.</p><a class="text-button" href="/docs/AVENORIS-BACKEND-API.md" target="_blank" rel="noreferrer">API contract ${icon('external')}</a></div>`)}
+        ${panel('AI engine', statePill(ai.configured ? 'configured' : 'available'), `<div class="panel-body">
+          <div class="fact-list">
+            <div class="fact-row"><span>Provider</span><strong>${esc(providerLabel(ai.provider))}</strong></div>
+            <div class="fact-row"><span>Model</span><strong title="${esc(ai.model || '')}">${esc(short(ai.model || '—', 27))}</strong></div>
+            <div class="fact-row"><span>Claude</span><strong>${claudeConfigured() ? 'configured' : 'not connected'}</strong></div>
+            <div class="fact-row"><span>Execution</span><strong>${esc(ai.executionMode || 'disabled')}</strong></div>
+          </div>
+          <div style="margin-top:12px">${notice(ai.reason || (ai.configured ? 'Provider and model are configured server-side.' : 'No provider credentials are present.'), ai.configured ? '' : 'warning')}</div>
+          <button class="button secondary wide" style="margin-top:12px" type="button" data-route="ai-engine">Open AI engine</button>
+        </div>`)}
+        ${panel('Attention', failedTasks.length ? `${failedTasks.length} failed` : 'Clear', `<div class="panel-body tight">
+          ${failedTasks.length ? failedTasks.slice(0, 3).map(taskListRow).join('') : `<div class="panel-body">${notice('No failed execution in the newest task rows.', '', 'check')}</div>`}
+        </div>`)}
+        ${panel('Quick access', 'workspace', `<div class="panel-body tight">
+          <button class="list-row" type="button" data-route="tasks"><span class="list-main"><span class="list-title">Task center</span><span class="list-sub">${taskRows.length} stored records</span></span><span class="list-chevron">${icon('chevron')}</span></button>
+          <button class="list-row" type="button" data-route="usage"><span class="list-main"><span class="list-title">Usage and costs</span><span class="list-sub">${number(usage && !usage.__unavailable ? (usage.usage || []).length : 0)} usage rows</span></span><span class="list-chevron">${icon('chevron')}</span></button>
+          <button class="list-row" type="button" data-route="integrations"><span class="list-main"><span class="list-title">Integrations</span><span class="list-sub">${connectedIntegrationCount()} connected records</span></span><span class="list-chevron">${icon('chevron')}</span></button>
+        </div>`)}
       </div>
     </div>`;
 }
 
-function agentNode(agent) {
-  const status = statusClass(agent.status);
-  return `<button class="agent-node${state.selectedAgent === agent.id ? ' selected' : ''}" type="button" data-agent="${esc(agent.id)}"><span class="agent-glyph">${esc(agent.key.slice(0, 2).toUpperCase())}</span><span class="agent-node-copy"><strong>${esc(agent.name)}</strong><span>${esc(agent.currentTask?.title || statusLabel(agent.status))}</span></span><span class="status-dot ${status}"></span></button>`;
+function connectedIntegrationCount() {
+  return Number(state.data?.overview?.counts?.integrationsConnected || 0);
 }
-function renderCityPage() {
-  const { botCity, activity } = state.data;
-  const agents = botCity.agents || [];
-  const assistant = agents.find((agent) => agent.key === 'assistant');
-  const zones = DEPARTMENTS.map((department) => {
-    const departmentAgents = agents.filter((agent) => department.keys.includes(agent.key));
-    return `<section class="dept-zone${departmentAgents.length ? '' : ' empty'}"><div class="dept-zone-head"><strong>${esc(department.name)}</strong><span>${departmentAgents.length} agent${departmentAgents.length === 1 ? '' : 's'}</span></div>${departmentAgents.length ? departmentAgents.map(agentNode).join('') : `<div class="zone-empty">No agent provisioned</div>`}</section>`;
-  }).join('');
+
+/* — Agent center — */
+function renderAgentCenter() {
+  const agents = state.data.botCity?.agents || [];
+  const active = agents.filter((agent) => ['working', 'attention'].includes(agent.status));
+  const options = ['working', 'attention', 'idle', 'paused'];
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Bot City', 'The agent floor', 'A connected view of the stored workforce. Lines show department grouping, not simulated message traffic.', `<span class="legend"><span><span class="status-dot working"></span>working</span><span><span class="status-dot attention"></span>attention</span><span><span class="status-dot"></span>idle</span><span><span class="status-dot paused"></span>paused</span></span>`)}
-    <section class="panel city-panel"><div class="panel-head"><h2>Workforce topology</h2><span class="meta">${esc(botCity.generatedAt ? `projection ${date(botCity.generatedAt)}` : 'stored projection')}</span></div>
-      <div class="city-map"><svg class="city-links" aria-hidden="true"></svg>
-        ${assistant ? `<button class="city-core" type="button" data-agent="${esc(assistant.id)}"><span class="core-label">Command layer · ${esc(statusLabel(assistant.status))}</span><strong>${esc(assistant.name)}</strong><span>${esc(assistant.currentTask?.title || 'No active task')} · manual routing</span></button>` : ''}
-        <div class="city-grid">${zones}</div>
+    ${pageHead('Workspace / AI agents', 'Agent center', 'The seven specialists provisioned for this tenant. Status comes from stored tasks and server policy. Progress, movement and per-agent events are not measured.', `
+      <span class="head-meta">${agents.filter((agent) => agent.enabled).length} of ${agents.length} available${active.length ? ` · ${active.length} active` : ''}</span>
+    `)}
+    <section class="network-panel" aria-labelledby="network-title">
+      <div class="network-head">
+        <div><h2 id="network-title">Agent network</h2><p>Every path joins the command layer to a specialist. A path moves only while a stored task is running or awaiting approval.</p></div>
+        <div class="network-legend">
+          <span><span class="status-dot live" aria-hidden="true"></span>Running</span>
+          <span><span class="status-dot attention" aria-hidden="true"></span>Needs approval</span>
+          <span>${statusDot('idle')}Idle</span>
+          <span>${statusDot('paused')}Paused</span>
+        </div>
       </div>
-      <div class="city-note"><span>Statuses are derived from stored enabled state, server policy and task status.</span><span>Task progress and per-agent activity are not measured.</span></div>
+      <div class="network-stage" id="network-stage">
+        <svg class="network-links" id="network-links" aria-hidden="true"></svg>
+        <div class="network-core">
+          <span class="brand-mark" aria-hidden="true">A</span>
+          <strong>Command layer</strong>
+          <span>${agents.length} specialists · manual routing</span>
+        </div>
+        ${agents.map((agent) => {
+          const meta = statusMeta(agent.status);
+          return `<button class="network-node" type="button" data-agent="${esc(agent.id)}" data-tone="${meta.tone}" style="left:50%;top:50%;opacity:0">
+            <span class="node-top">${agentIcon(agent.key)}<strong>${esc(agent.name)}</strong><span class="status-dot ${meta.tone}${meta.pulse ? ' pulse' : ''}" aria-hidden="true" style="margin-left:auto"></span></span>
+            <span class="node-state">${esc(meta.label)}</span>
+            <span class="node-task">${esc(agent.currentTask?.title || 'No active task')}</span>
+          </button>`;
+        }).join('')}
+      </div>
+      <p class="network-mobile-note">The network needs a wider canvas. The agent cards below carry the same stored status and current task.</p>
+      <div class="network-foot"><span>Status from stored tasks and server policy</span><span>${active.length ? `${active.length} active` : 'No active execution'}</span></div>
     </section>
-    <div class="grid-even" style="margin-top:12px">
-      ${panel('Recent activity', `${(activity.activity || []).length} events`, (activity.activity || []).length ? `<div class="panel-body tight">${activity.activity.slice(0, 5).map(activityRow).join('')}</div>` : `<div class="panel-body tight">${empty('No activity recorded', 'The backend has not stored any business activity yet.')}</div>`)}
-      ${panel('Projection limits', 'honest data', `<div class="panel-body"><div class="fact-list"><div class="fact-row"><span>Task progress</span><strong>not measured</strong></div><div class="fact-row"><span>Agent activity events</span><strong>not stored</strong></div><div class="fact-row"><span>Movement / conversations</span><strong>not exposed</strong></div><div class="fact-row"><span>Agent management</span><strong>no endpoint</strong></div></div><p class="section-note" style="margin-top:12px">Bot City is a read-only projection of the backend's stored agent and task state. The topology is an information design, not a live simulation.</p></div>`)}
-    </div>`;
-}
 
-function drawCityLinks() {
-  const map = $('.city-map');
-  if (!map || state.route !== 'bot-city') return;
-  const svg = $('.city-links', map);
-  const core = $('.city-core', map);
-  const zones = $$('.dept-zone', map);
-  if (!svg || !core || !zones.length) return;
-  const box = map.getBoundingClientRect();
-  const coreBox = core.getBoundingClientRect();
-  const sx = coreBox.left - box.left + coreBox.width / 2;
-  const sy = coreBox.bottom - box.top;
-  svg.setAttribute('viewBox', `0 0 ${box.width} ${box.height}`);
-  svg.innerHTML = zones.map((zone) => {
-    const rect = zone.getBoundingClientRect();
-    const x = rect.left - box.left + rect.width / 2;
-    const y = rect.top - box.top;
-    return `<path d="M${sx} ${sy} L${x} ${y}" fill="none" stroke="rgba(166,227,207,.18)" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
-  }).join('');
-}
-
-function renderAgentsPage() {
-  const agents = state.data.botCity.agents || [];
-  $('#view').innerHTML = `
-    ${pageHead('Workspace / AI agents', 'AI agents', 'Inspect the seven stored specialists, their permissions, current work and recent execution history.', `<span class="section-meta">${agents.length} provisioned</span>`)}
-    <div class="toolbar">
-      <div class="field"><label for="agent-search">Search agents</label><input id="agent-search" type="search" placeholder="Search" value="${esc(state.agentQuery)}"></div>
-      <div class="field"><label for="agent-status">Filter status</label><select id="agent-status"><option value="all">All statuses</option><option value="working"${state.agentStatus === 'working' ? ' selected' : ''}>Working</option><option value="attention"${state.agentStatus === 'attention' ? ' selected' : ''}>Attention</option><option value="idle"${state.agentStatus === 'idle' ? ' selected' : ''}>Idle</option><option value="paused"${state.agentStatus === 'paused' ? ' selected' : ''}>Paused</option></select></div>
-      <div class="field"><label for="agent-dept">Filter department</label><select id="agent-dept"><option value="all">All departments</option>${DEPARTMENTS.map((department) => `<option value="${department.id}">${esc(department.name)}</option>`).join('')}<option value="command">Command layer</option></select></div>
+    <div class="toolbar" style="margin-top:18px">
+      <div class="field grow"><label for="agent-search">Search</label><input id="agent-search" type="search" placeholder="Name or role" value="${esc(state.agentQuery)}"></div>
+      <div class="field"><label for="agent-status">Status</label><select id="agent-status">
+        <option value="all">All statuses</option>
+        ${options.map((value) => `<option value="${value}"${state.agentStatus === value ? ' selected' : ''}>${esc(statusMeta(value).label)}</option>`).join('')}
+      </select></div>
+      <div class="field"><label for="agent-dept">Department</label><select id="agent-dept">
+        <option value="all">All departments</option>
+        ${DEPARTMENTS.map((department) => `<option value="${department.id}"${state.agentDept === department.id ? ' selected' : ''}>${esc(department.name)}</option>`).join('')}
+        <option value="command"${state.agentDept === 'command' ? ' selected' : ''}>Command layer</option>
+      </select></div>
+      <span class="spacer"></span>
+      <span class="toolbar-count" id="agent-count">${agents.length} specialists</span>
     </div>
-    <section class="panel"><div class="panel-head"><h2>Registry</h2><span class="meta">read-only API</span></div><div class="table-wrap"><table class="data"><thead><tr><th>Agent</th><th>Department</th><th>Status</th><th>Current work</th><th class="num">Tasks</th><th class="num">Failures</th><th>Last activity</th></tr></thead><tbody id="agent-table-body">${agents.map((agent) => {
-      const department = agentDepartment(agent.key);
-      return `<tr class="clickable" tabindex="0" data-agent="${esc(agent.id)}" data-name="${esc(`${agent.name} ${agent.key} ${department.name}`.toLowerCase())}" data-status="${esc(statusClass(agent.status))}" data-department="${esc(department.id)}"><td class="primary"><span class="agent-identity"><span class="agent-glyph">${esc(agent.key.slice(0, 2).toUpperCase())}</span><span class="agent-copy"><span class="agent-name">${esc(agent.name)}</span><span class="agent-role">${esc(agent.role)}</span></span></span></td><td>${esc(department.name)}</td><td><span class="status-line ${statusClass(agent.status)}"><span class="status-dot ${statusClass(agent.status)}"></span>${esc(statusLabel(agent.status))}</span></td><td class="task-title">${esc(agent.currentTask?.title || '—')}</td><td class="num">${number(agent.taskCountInWindow)}</td><td class="num">${number(agent.recentFailedExecutions)}</td><td class="num">${esc(agent.lastActivityAt ? date(agent.lastActivityAt) : '—')}</td></tr>`;
-    }).join('')}</tbody></table></div></section>
-    <p class="section-note" style="margin-top:10px">Department labels are a frontend grouping of the backend's agent roles. The agent registry is read-only; no enable, disable or configuration endpoint exists yet.</p>`;
+    <div class="agent-grid" id="agent-grid">
+      ${agents.map((agent) => {
+        const department = departmentFor(agent.key);
+        return `<button class="agent-card" type="button" data-agent="${esc(agent.id)}" data-name="${esc(`${agent.name} ${agent.role || ''} ${agent.key} ${department.name}`.toLowerCase())}" data-status="${esc(agent.status)}" data-department="${esc(department.id)}">
+          <span class="agent-card-top">
+            <span class="agent-identity">${agentGlyph(agent)}<span class="agent-copy"><span class="agent-name">${esc(agent.name)}</span><span class="agent-role">${esc(agent.role || 'Specialist')}</span></span></span>
+            ${statePill(agent.status)}
+          </span>
+          <span class="agent-card-task"><span>${agent.currentTask ? 'Current task' : 'Current work'}</span><span>${esc(agent.currentTask?.title || 'No active task')}</span></span>
+          <span class="agent-card-foot"><span>${esc(department.name)} · ${number(agent.taskCountInWindow)} tasks · ${number(agent.recentFailedExecutions)} failed</span><span class="open">Inspect ${icon('chevron')}</span></span>
+        </button>`;
+      }).join('')}
+    </div>
+    <div id="agent-empty" hidden>${empty('No specialist matches', 'Change the search, status or department filter.', 'search')}</div>
+    <p class="section-note" style="margin-top:12px">Agent management is read-only. The backend exposes no enable, disable or configuration endpoint.</p>`;
   applyAgentFilters();
+}
+
+function layoutNetwork() {
+  const stage = $('#network-stage');
+  if (!stage) return;
+  const panel = stage.closest('.network-panel');
+  const nodes = $$('.network-node', stage);
+  const svg = $('#network-links');
+  if (!nodes.length || !svg) return;
+  const rect = stage.getBoundingClientRect();
+  if (rect.width < 640) {
+    panel?.classList.add('network-compact');
+    return;
+  }
+  panel?.classList.remove('network-compact');
+  const width = rect.width;
+  const height = rect.height;
+  const cx = width / 2;
+  const cy = height / 2;
+  const rx = Math.min(width * 0.36, 430);
+  const ry = Math.min(height * 0.32, 128);
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  const paths = nodes.map((node, index) => {
+    const angle = -Math.PI / 2 + (index * 2 * Math.PI) / nodes.length;
+    const x = cx + Math.cos(angle) * rx;
+    const y = cy + Math.sin(angle) * ry;
+    node.style.left = `${x}px`;
+    node.style.top = `${y}px`;
+    node.style.opacity = '1';
+    const mx = (cx + x) / 2 + (y - cy) * 0.08;
+    const my = (cy + y) / 2 - (x - cx) * 0.08;
+    return `<path class="link ${node.dataset.tone || 'idle'}" data-index="${index}" d="M${cx} ${cy} Q${mx} ${my} ${x} ${y}"/>`;
+  });
+  svg.innerHTML = paths.join('');
+}
+
+function bindNetwork() {
+  const stage = $('#network-stage');
+  const panel = stage?.closest('.network-panel');
+  if (!stage || !panel) return;
+  const highlight = (node) => {
+    if (!node) return;
+    const nodes = $$('.network-node', stage);
+    const index = nodes.indexOf(node);
+    $$('.network-links path', stage).forEach((path) => path.classList.remove('is-hover'));
+    const path = $$('.network-links path', stage)[index];
+    if (path) path.classList.add('is-hover');
+  };
+  stage.addEventListener('mouseover', (event) => highlight(event.target.closest('.network-node')));
+  stage.addEventListener('focusin', (event) => highlight(event.target.closest('.network-node')));
+  stage.addEventListener('mouseout', (event) => {
+    if (event.target.closest('.network-node')) $$('.network-links path', stage).forEach((path) => path.classList.remove('is-hover'));
+  });
+  stage.addEventListener('focusout', () => $$('.network-links path', stage).forEach((path) => path.classList.remove('is-hover')));
+
+  if (!finePointer.matches || reduceMotion.matches) return;
+  let frame = 0;
+  panel.addEventListener('pointermove', (event) => {
+    if (frame) return;
+    const x = event.clientX;
+    const y = event.clientY;
+    frame = requestAnimationFrame(() => {
+      const rect = panel.getBoundingClientRect();
+      panel.style.setProperty('--mx', `${x - rect.left}px`);
+      panel.style.setProperty('--my', `${y - rect.top}px`);
+      frame = 0;
+    });
+  });
 }
 
 function applyAgentFilters() {
@@ -531,183 +958,799 @@ function applyAgentFilters() {
   const department = $('#agent-dept')?.value || 'all';
   state.agentQuery = query;
   state.agentStatus = status;
-  $$('#agent-table-body tr').forEach((row) => {
-    const matches = (!query || row.dataset.name.includes(query)) && (status === 'all' || row.dataset.status === status) && (department === 'all' || row.dataset.department === department);
-    row.hidden = !matches;
+  state.agentDept = department;
+  let visible = 0;
+  $$('#agent-grid .agent-card').forEach((card) => {
+    const matches = (!query || card.dataset.name.includes(query)) && (status === 'all' || card.dataset.status === status) && (department === 'all' || card.dataset.department === department);
+    card.hidden = !matches;
+    if (matches) visible += 1;
   });
+  const total = $$('#agent-grid .agent-card').length;
+  const count = $('#agent-count');
+  if (count) count.textContent = `${visible} of ${total} specialists`;
+  const emptyState = $('#agent-empty');
+  if (emptyState) emptyState.hidden = visible > 0;
 }
 
+/* — Bot City — */
+function renderCityPage() {
+  const { botCity, activity } = state.data;
+  const agents = botCity?.agents || [];
+  const enabled = agents.filter((agent) => agent.enabled);
+  const commandAgent = agents.find((agent) => agent.key === 'assistant');
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Bot City', 'Bot City', 'A floor plan of the stored workforce. Departments are a presentation grouping of server-side agent roles; no movement or conversation is simulated.', `
+      <span class="head-meta">${enabled.length} of ${agents.length} available</span>
+    `)}
+    <section class="city-panel" aria-labelledby="city-title">
+      <div class="city-head">
+        <div><h2 id="city-title">Workforce floor</h2><p>Status reflects enabled state, server policy and stored task status.</p></div>
+        <div class="network-legend">
+          <span><span class="status-dot live" aria-hidden="true"></span>Running</span>
+          <span><span class="status-dot attention" aria-hidden="true"></span>Needs approval</span>
+          <span>${statusDot('idle')}Idle</span>
+          <span>${statusDot('paused')}Paused</span>
+        </div>
+      </div>
+      <div class="city-body">
+        ${commandAgent ? `<button class="city-core" type="button" data-agent="${esc(commandAgent.id)}" aria-label="Inspect ${esc(commandAgent.name)}">
+          <span class="brand-mark" aria-hidden="true">A</span>
+          <div><strong>${esc(commandAgent.name)}</strong><span>${esc(statusMeta(commandAgent.status).label)} · ${esc(commandAgent.currentTask?.title || 'No active task')} · command layer</span></div>
+          <span class="state">${botCity?.historyWindow || 100}-task window</span>
+        </button>` : `<div class="city-core">
+          <span class="brand-mark" aria-hidden="true">A</span>
+          <div><strong>Avenoris core</strong><span>${agents.length} specialists · manual routing</span></div>
+        </div>`}
+        <div class="city-spine"></div>
+        <div class="city-sectors">
+          ${DEPARTMENTS.filter((department) => department.id !== 'command').map((department) => {
+            const members = agents.filter((agent) => department.keys.includes(agent.key));
+            return `<section class="sector">
+              <div class="sector-head"><strong>${esc(department.name)}</strong><span>${members.length}</span></div>
+              ${members.length ? members.map((agent) => `<button class="city-agent" type="button" data-agent="${esc(agent.id)}">
+                ${agentIcon(agent.key)}<span>${esc(agent.name)}</span>${statusDot(agent.status)}
+              </button>`).join('') : '<p class="sector-empty">No specialist assigned</p>'}
+            </section>`;
+          }).join('')}
+        </div>
+      </div>
+      <div class="city-note"><span>Statuses are derived from stored tasks and server policy</span><span>Task progress and per-agent activity are not measured</span></div>
+    </section>
+
+    <div class="grid-even" style="margin-top:16px">
+      ${panel('Recent activity', `${(activity?.activity || []).length} events`, `<div class="panel-body tight">${activityList(activity?.activity || [], 5)}</div>`)}
+      ${panel('Projection limits', 'read-only', `<div class="panel-body">
+        <div class="fact-list">
+          <div class="fact-row"><span>Task progress</span><strong>not measured</strong></div>
+          <div class="fact-row"><span>Agent activity events</span><strong>not stored</strong></div>
+          <div class="fact-row"><span>Movement and conversations</span><strong>not exposed</strong></div>
+          <div class="fact-row"><span>Agent management</span><strong>no endpoint</strong></div>
+        </div>
+        <p class="section-note" style="margin-top:12px">Bot City is a read-only projection of stored agent and task state. The floor plan is information design, not a live simulation.</p>
+      </div>`)}
+    </div>`;
+}
+
+/* — Departments — */
 function renderDepartmentsPage() {
   const selected = DEPARTMENTS.find((department) => department.id === state.selectedDepartment) || DEPARTMENTS[0];
-  const agents = departmentAgents(selected);
-  const tasks = (state.data.tasks.tasks || []).filter((task) => agents.some((agent) => agent.id === task.agent_id));
-  const rows = DEPARTMENTS.map((department) => {
-    const departmentAgents = departmentAgentsFiltered(department);
-    const active = departmentAgents.filter((agent) => ['working', 'attention'].includes(agent.status)).length;
-    return `<button class="list-row${selected.id === department.id ? ' selected' : ''}" type="button" data-department="${department.id}"><span class="kind-dot ${active ? 'approval' : ''}"></span><span class="list-main"><span class="list-title">${esc(department.name)}</span><span class="list-sub"><span>${departmentAgents.length} agent${departmentAgents.length === 1 ? '' : 's'}</span><span class="sep">·</span><span>${active} active or attention</span></span></span><span class="chevron">${icon('chevron')}</span></button>`;
-  }).join('');
+  const agents = state.data.botCity?.agents || [];
+  const members = agents.filter((agent) => selected.keys.includes(agent.key));
+  const tasks = (state.data.tasks?.tasks || []).filter((task) => members.some((agent) => agent.id === task.agent_id));
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Departments', 'Departments', 'The operating structure around the seven specialists. Department membership is a presentation grouping of stored agent roles.', `<span class="section-meta">7 departments</span>`)}
-    <div class="grid-main"><div class="panel">${rows}</div><div class="stack" id="department-detail">${panel(selected.name, `${agents.length} agents`, `<div class="panel-body"><p class="detail-copy">${esc(selected.remit)}.</p><div class="fact-list" style="margin-top:14px"><div class="fact-row"><span>Assigned agents</span><strong>${agents.length}</strong></div><div class="fact-row"><span>Stored tasks</span><strong>${tasks.length}</strong></div><div class="fact-row"><span>Connected workflows</span><strong>no API</strong></div></div>${agents.length ? `<div class="section" style="margin-top:16px">${agents.map((agent) => `<button class="list-row" type="button" data-agent="${esc(agent.id)}"><span class="agent-glyph">${esc(agent.key.slice(0, 2).toUpperCase())}</span><span class="list-main"><span class="list-title">${esc(agent.name)}</span><span class="list-sub">${esc(agent.role)}</span></span><span class="status-dot ${statusClass(agent.status)}"></span></button>`).join('')}</div>` : `<div class="notice warning" style="margin-top:14px">${icon('alert')} No agent is provisioned for this department. The structure exists for future staffing.</div>`}</div>`)}${panel('Boundary', 'read-only', `<div class="panel-body"><p class="section-note">Workflows and integrations have database tables but no public API yet. No department relationship is invented here.</p></div>`)}</div></div>`;
+    ${pageHead('Workspace / Departments', 'Departments', 'The operating structure around the seven specialists. Membership is a presentation grouping of stored agent roles.', `<span class="head-meta">${DEPARTMENTS.length} departments</span>`)}
+    <div class="grid-main">
+      <section class="panel"><div class="panel-body tight">
+        ${DEPARTMENTS.map((department) => {
+          const departmentMembers = agents.filter((agent) => department.keys.includes(agent.key));
+          const active = departmentMembers.filter((agent) => ['working', 'attention'].includes(agent.status)).length;
+          return `<button class="list-row${selected.id === department.id ? ' selected' : ''}" type="button" data-department="${department.id}">
+            <span class="kind-dot ${active ? 'approval' : ''}"></span>
+            <span class="list-main"><span class="list-title">${esc(department.name)}</span><span class="list-sub"><span>${departmentMembers.length} specialist${departmentMembers.length === 1 ? '' : 's'}</span><span class="sep">·</span><span>${active} active or awaiting</span></span></span>
+            <span class="list-chevron">${icon('chevron')}</span>
+          </button>`;
+        }).join('')}
+      </div></section>
+      <div class="stack">
+        ${panel(selected.name, `${members.length} specialists`, `<div class="panel-body">
+          <p class="detail-copy" style="margin-top:0">${esc(selected.remit)}.</p>
+          <div class="fact-list" style="margin-top:12px">
+            <div class="fact-row"><span>Assigned specialists</span><strong>${members.length}</strong></div>
+            <div class="fact-row"><span>Stored tasks</span><strong>${tasks.length}</strong></div>
+            <div class="fact-row"><span>Connected workflows</span><strong>no API</strong></div>
+          </div>
+          ${members.length ? `<div class="detail-list" style="margin-top:14px">${members.map((agent) => `<button class="detail-list-row" type="button" data-agent="${esc(agent.id)}"><span>${esc(agent.name)}</span><b>${esc(statusMeta(agent.status).label)}</b></button>`).join('')}</div>` : `<div style="margin-top:14px">${notice('No specialist is provisioned for this department. The structure exists for future staffing.', 'warning')}</div>`}
+        </div>`)}
+        ${panel('Boundary', 'read-only', `<div class="panel-body"><p class="section-note">Workflows and integrations have storage tables but no public API yet. No department relationship is invented here.</p></div>`)}
+      </div>
+    </div>`;
 }
 
-function departmentAgentsFiltered(department) {
-  return (state.data?.botCity?.agents || []).filter((agent) => department.keys.includes(agent.key));
+/* — Tasks — */
+function taskTable(tasks) {
+  if (!tasks.length) return `<tr><td colspan="6">${empty('No tasks recorded', 'Task rows appear after a real AI execution. No priority, progress or synthetic task data is shown.', 'tasks')}</td></tr>`;
+  return tasks.map((task) => `<tr class="clickable" tabindex="0" data-task="${esc(task.id)}" data-title="${esc((task.title || '').toLowerCase())}" data-status="${esc(task.status)}">
+    <td><span class="task-title">${esc(task.title || 'Untitled task')}</span><span class="task-sub">${esc(short(task.output || 'No output recorded', 86))}</span></td>
+    <td>${esc(taskAgentName(task))}</td>
+    <td><span class="status-line">${statusDot(task.status)}${esc(statusMeta(task.status).label)}</span></td>
+    <td class="num">${esc(date(task.created_at))}</td>
+    <td class="num">${esc(date(task.updated_at || task.created_at))}</td>
+    <td class="actions"><span class="text-link">Inspect ${icon('chevron')}</span></td>
+  </tr>`).join('');
 }
 
-function taskRows(tasks) {
-  if (!tasks.length) return `<tr><td colspan="6"><div class="empty-state"><strong>No tasks recorded</strong>Task rows appear after a real AI execution. No priority, progress or synthetic task data is shown.</div></td></tr>`;
-  return tasks.map((task) => `<tr class="clickable" tabindex="0" data-task="${esc(task.id)}" data-title="${esc((task.title || '').toLowerCase())}" data-status="${esc(task.status)}"><td><span class="task-title">${esc(task.title || 'Untitled task')}</span><span class="task-sub">${esc(short(task.output || 'No output recorded', 80))}</span></td><td>${esc(taskAgentName(task))}</td><td><span class="status-line ${esc(statusClass(task.status))}"><span class="status-dot ${esc(statusClass(task.status))}"></span>${esc(statusLabel(task.status))}</span></td><td class="num">${esc(date(task.created_at))}</td><td class="num">${esc(date(task.updated_at || task.created_at))}</td><td class="actions"><span class="text-button">Inspect ${icon('chevron')}</span></td></tr>`).join('');
-}
-function taskToolbar() {
-  return `<div class="toolbar"><div class="field"><label for="task-search">Search tasks</label><input id="task-search" type="search" placeholder="Search" value="${esc(state.taskQuery)}"></div><div class="field"><label for="task-status">Filter status</label><select id="task-status"><option value="all">All statuses</option>${['needs_approval', 'queued', 'running', 'completed', 'failed'].map((status) => `<option value="${status}"${state.taskStatus === status ? ' selected' : ''}>${esc(statusLabel(status))}</option>`).join('')}</select></div></div>`;
-}
 function renderTasksPage() {
-  const tasks = state.data.tasks.tasks || [];
+  const tasks = state.data.tasks?.tasks || [];
+  const open = tasks.filter((task) => ['queued', 'running'].includes(task.status)).length;
+  const waiting = tasks.filter((task) => task.status === 'needs_approval').length;
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Tasks', 'Tasks', 'Stored execution records from the authenticated tenant. Open a row to inspect the output and approval context.', `<span class="section-meta">${tasks.length} records</span>`)}
-    ${taskToolbar()}
-    <section class="panel"><div class="table-wrap"><table class="data"><thead><tr><th>Task</th><th>Agent</th><th>Status</th><th class="num">Created</th><th class="num">Updated</th><th></th></tr></thead><tbody id="task-table-body">${taskRows(tasks)}</tbody></table></div></section>
-    <p class="section-note" style="margin-top:10px">The backend exposes no priority, progress percentage or task-detail endpoint. These rows use the documented task list fields only.</p>`;
+    ${pageHead('Workspace / Work', 'Task center', 'Stored execution records from this tenant. Open a row to inspect the output and approval context.', `<span class="head-meta">${tasks.length} records · ${open} open · ${waiting} waiting</span>`)}
+    <div class="toolbar">
+      <div class="field grow"><label for="task-search">Search</label><input id="task-search" type="search" placeholder="Task title" value="${esc(state.taskQuery)}"></div>
+      <div class="field"><label for="task-status">Status</label><select id="task-status">
+        <option value="all">All statuses</option>
+        ${['needs_approval', 'queued', 'running', 'completed', 'failed'].map((status) => `<option value="${status}"${state.taskStatus === status ? ' selected' : ''}>${esc(statusMeta(status).label)}</option>`).join('')}
+      </select></div>
+      <span class="spacer"></span><span class="toolbar-count" id="task-count">${tasks.length} records</span>
+    </div>
+    <section class="panel"><div class="table-wrap"><table class="data">
+      <thead><tr><th>Task</th><th>Specialist</th><th>Status</th><th class="num">Created</th><th class="num">Updated</th><th></th></tr></thead>
+      <tbody id="task-table-body">${taskTable(tasks)}</tbody>
+    </table></div></section>
+    <p class="section-note" style="margin-top:12px">The backend exposes no priority, progress percentage or task-detail endpoint. These rows use the documented task-list fields only.</p>`;
+  applyTaskFilters();
 }
+
 function applyTaskFilters() {
   const query = $('#task-search')?.value.toLowerCase().trim() || '';
   const status = $('#task-status')?.value || 'all';
   state.taskQuery = query;
   state.taskStatus = status;
+  let visible = 0;
   $$('#task-table-body tr[data-task]').forEach((row) => {
-    row.hidden = !((!query || row.dataset.title.includes(query)) && (status === 'all' || row.dataset.status === status));
+    const matches = (!query || row.dataset.title.includes(query)) && (status === 'all' || row.dataset.status === status);
+    row.hidden = !matches;
+    if (matches) visible += 1;
   });
-}
-function renderApprovalsPage() {
-  const tasks = (state.data.tasks.tasks || []).filter((task) => task.status === 'needs_approval');
-  const owner = isOwner();
-  $('#view').innerHTML = `
-    ${pageHead('Workspace / Approvals', 'Approvals', 'Work that is waiting for an operator decision. Approving marks a task complete; rejecting closes it as failed.', `<span class="section-meta">${tasks.length} waiting</span>`)}
-    <section class="panel">${tasks.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Task</th><th>Agent</th><th class="num">Waiting since</th><th class="actions">Decision</th></tr></thead><tbody>${tasks.map((task) => `<tr><td><span class="task-title">${esc(task.title)}</span><span class="task-sub">${esc(short(task.output || 'No output recorded', 90))}</span></td><td>${esc(taskAgentName(task))}</td><td class="num">${esc(date(task.created_at))}</td><td class="actions"><button class="button small secondary" type="button" data-task="${esc(task.id)}">Inspect</button>${owner ? ` <button class="button small primary" type="button" data-decision="approve" data-task="${esc(task.id)}">Approve</button> <button class="button small danger" type="button" data-decision="reject" data-task="${esc(task.id)}">Reject</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : empty('No approvals waiting', 'The approval queue is clear. New gated work will appear here.')}</section>${owner ? '' : '<p class="section-note" style="margin-top:10px">Decisions are limited to the business owner. This view is read-only for your role.</p>'}`;
+  const count = $('#task-count');
+  if (count) count.textContent = `${visible} of ${$$('#task-table-body tr[data-task]').length} records`;
 }
 
-function renderActivityPage() {
-  const activity = state.data.activity.activity || [];
+/* — Approvals — */
+function renderApprovalsPage() {
+  const tasks = (state.data.tasks?.tasks || []).filter((task) => task.status === 'needs_approval');
+  const owner = isOwner();
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Activity log', 'Activity log', 'Business-wide events stored by the backend. This feed does not carry per-agent attribution.', `<span class="section-meta">${activity.length} events</span>`)}
-    <div class="toolbar"><div class="field"><label for="activity-kind">Filter kind</label><select id="activity-kind"><option value="all">All event kinds</option>${['approval', 'completed', 'error', 'system'].map((kind) => `<option value="${kind}"${state.activityKind === kind ? ' selected' : ''}>${kind}</option>`).join('')}</select></div></div>
-    <section class="panel"><div class="panel-body tight">${activity.length ? activity.map((event) => `<div class="list-row" data-kind="${esc(event.kind)}"><span class="kind-dot ${['approval', 'completed', 'error'].includes(event.kind) ? event.kind : ''}"></span><div class="list-main"><div class="list-title">${esc(event.detail)}</div><div class="list-sub"><span>${esc(event.kind)}</span><span class="sep">·</span><span>${esc(date(event.created_at))}</span></div></div></div>`).join('') : empty('No activity recorded', 'No business events are stored yet.')}</div></section>`;
+    ${pageHead('Workspace / Work', 'Approvals', 'Work waiting for an operator decision. Approving closes a task as complete; rejecting closes it as failed. Both decisions are audited.', `<span class="head-meta">${tasks.length} waiting</span>`)}
+    <section class="panel">
+      ${tasks.length ? `<div class="table-wrap"><table class="data">
+        <thead><tr><th>Task</th><th>Specialist</th><th class="num">Waiting since</th><th class="actions">Decision</th></tr></thead>
+        <tbody>${tasks.map((task) => `<tr>
+          <td><span class="task-title">${esc(task.title)}</span><span class="task-sub">${esc(short(task.output || 'No output recorded', 90))}</span></td>
+          <td>${esc(taskAgentName(task))}</td>
+          <td class="num">${esc(date(task.created_at))}</td>
+          <td class="actions"><button class="button small secondary" type="button" data-task="${esc(task.id)}">Inspect</button>${owner ? ` <button class="button small primary" type="button" data-decision="approve" data-task="${esc(task.id)}">Approve</button> <button class="button small danger" type="button" data-decision="reject" data-task="${esc(task.id)}">Reject</button>` : ''}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : empty('No approvals waiting', 'The approval queue is clear. New gated work appears here after a real execution.', 'approvals')}
+    </section>
+    ${owner ? '' : '<p class="section-note" style="margin-top:12px">Decisions are limited to the business owner. This view is read-only for your role.</p>'}`;
 }
+
+/* — Workflows — */
+function renderWorkflowsPage() {
+  const counts = state.data.overview?.counts || {};
+  const records = Number(counts.workflows || 0);
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Automation', 'Workflows', 'Workflow orchestration is a stored schema in this build, not a running surface. Nothing here is executed or simulated.', `<span class="head-meta">${records} stored rows</span>`)}
+    <div class="grid-main">
+      <section class="panel">
+        <div class="panel-head"><h2>Orchestration</h2><span class="panel-meta">capability boundary</span></div>
+        <div class="panel-body">
+          ${empty('No workflow API is exposed', 'Avenoris stores a workflows table, but the Worker has no read, run, trigger or history endpoint for it. The interface cannot start a workflow or claim that one ran.', 'workflows')}
+          <div class="fact-list" style="margin-top:6px">
+            <div class="fact-row"><span>Stored workflow rows</span><strong>${number(records)}</strong></div>
+            <div class="fact-row"><span>Active rows in storage</span><strong>${number(counts.workflowsActive || 0)}</strong></div>
+            <div class="fact-row"><span>Read endpoint</span><strong>not exposed</strong></div>
+            <div class="fact-row"><span>Run history</span><strong>not recorded</strong></div>
+          </div>
+          <div style="margin-top:14px">${notice('This is a deliberate boundary. The backend contract in the repository documents workflows as a schema surface only.', '', 'lock')}</div>
+        </div>
+      </section>
+      <div class="stack">
+        ${panel('What exists', 'storage', `<div class="panel-body"><p class="detail-copy" style="margin-top:0">The tenant schema carries workflow records for future orchestration. ${records ? `${number(records)} row${records === 1 ? '' : 's'} exist for this business.` : 'This business has no stored workflow rows.'}</p></div>`)}
+        ${panel('What is missing', 'API', `<div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>List and inspect</span><strong>no endpoint</strong></div>
+          <div class="fact-row"><span>Trigger and run</span><strong>no endpoint</strong></div>
+          <div class="fact-row"><span>Step progress</span><strong>not measured</strong></div>
+          <div class="fact-row"><span>Approval gates</span><strong>task-level only</strong></div>
+        </div><a class="text-link" style="display:inline-flex;margin-top:12px" href="/docs/AVENORIS-BACKEND-API.md" target="_blank" rel="noreferrer">Read the API contract ${icon('external')}</a></div>`)}
+      </div>
+    </div>`;
+}
+
+/* — Integrations — */
+function integrationCard(item) {
+  const meta = statusMeta(item.state);
+  return `<article class="integration-card${item.featured ? ' featured' : ''}">
+    <div class="integration-top">
+      <span class="integration-mark${item.tone ? ` ${item.tone}` : ''}">${icon(item.logo)}</span>
+      ${item.featured ? statePill(item.state, item.stateLabel) : ''}
+    </div>
+    <div><div class="integration-name">${esc(item.name)}</div><div class="integration-kind">${esc(item.kind)}</div></div>
+    <p class="integration-copy">${esc(item.copy)}</p>
+    <div class="integration-foot">
+      <span class="state ${meta.tone}">${statusDot(item.state)}${esc(item.stateLabel || meta.label)}</span>
+      ${item.route ? `<button class="text-link" type="button" data-route="${esc(item.route)}">${esc(item.routeLabel)} ${icon('arrow')}</button>` : `<span class="panel-meta">${esc(item.note || 'No integration API')}</span>`}
+    </div>
+  </article>`;
+}
+
+function renderIntegrationsPage() {
+  const counts = state.data.overview?.counts || {};
+  const records = Number(counts.integrations || 0);
+  const connectedRecords = Number(counts.integrationsConnected || 0);
+  const claude = claudeConfigured();
+  const catalogue = [
+    {
+      name: 'Claude', kind: 'Anthropic · AI engine', logo: 'starburst', tone: 'claude', featured: true,
+      state: claude ? 'configured' : 'available',
+      stateLabel: claude ? 'Configured' : 'Not connected',
+      copy: claude
+        ? 'The Worker reports an Anthropic provider. No connection test is exposed, so this is a configuration state, not a verified handshake.'
+        : 'Avenoris runs on Cloudflare Workers AI. No Anthropic credentials are configured on this Worker; the browser cannot add a key.',
+      route: 'ai-engine', routeLabel: 'Engine details'
+    },
+    { name: 'Google Calendar', kind: 'Scheduling', logo: 'calendar', copy: 'Read availability and draft calendar changes for approval.' },
+    { name: 'Gmail', kind: 'Email', logo: 'gmail', copy: 'Triage an inbox and prepare replies without sending them.' },
+    { name: 'Slack', kind: 'Team messaging', logo: 'slack', copy: 'Post approved handoffs into a team channel.' },
+    { name: 'Microsoft 365', kind: 'Outlook and Teams', logo: 'microsoft', copy: 'Work with mail, calendar and team conversations.' },
+    { name: 'WhatsApp', kind: 'Customer conversations', logo: 'whatsapp', copy: 'Draft customer replies and escalate to a person.' },
+    { name: 'HubSpot', kind: 'CRM', logo: 'hubspot', copy: 'Read pipeline context and prepare record updates.' },
+    { name: 'Webhooks', kind: 'APIs', logo: 'webhook', copy: 'Deliver approved events to a service you operate.' }
+  ].map((item) => item.featured ? item : ({
+    ...item,
+    state: connectedRecords ? 'unverified' : 'available',
+    stateLabel: connectedRecords ? 'Unverified' : 'Not connected',
+    copy: item.copy,
+    note: connectedRecords ? 'Inspect unavailable' : 'Requires integration API'
+  }));
+
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Connections', 'Integrations', 'Every connection below is shown with its real verification state. This build exposes no integration endpoint, so nothing is presented as connected.', `<span class="head-meta">${connectedRecords} connected records</span>`)}
+    ${notice('No integration API is exposed by the runtime. A connection is never marked connected from a logo, a stored row or an assumption.', 'warning', 'lock')}
+    ${connectedRecords ? `<div style="margin-top:10px">${notice(`${number(connectedRecords)} integration row${connectedRecords === 1 ? '' : 's'} in storage report a connection. This build cannot inspect or verify them, so they are labelled unverified.`, '', 'alert')}</div>` : ''}
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">AI engine</h2><p class="section-note">The reasoning provider behind the seven specialists.</p></div><span class="head-meta">${claude ? 'Anthropic configured' : 'Cloudflare Workers AI'}</span></div>
+      <div class="integration-grid">${integrationCard(catalogue[0])}<section class="panel engine-summary">
+        <div class="panel-head"><h2>Provider today</h2><span class="panel-meta">server owned</span></div>
+        <div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>Configured provider</span><strong>${esc(providerLabel(state.data.ai?.ai?.provider))}</strong></div>
+          <div class="fact-row"><span>Runtime model</span><strong>${esc(short(state.data.ai?.ai?.model || '—', 30))}</strong></div>
+          <div class="fact-row"><span>Execution</span><strong>${esc(state.data.ai?.ai?.executionMode || 'disabled')}</strong></div>
+          <div class="fact-row"><span>Provider switching</span><strong>not exposed</strong></div>
+        </div><p class="section-note" style="margin-top:12px">Provider keys and model allowlists stay on the Worker. The browser cannot add a Claude key or select a different engine.</p></div>
+      </section></div>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Workspace tools</h2><p class="section-note">Connections that would let specialists act on the systems a business already uses.</p></div><span class="head-meta">${records} storage rows</span></div>
+      <div class="integration-grid">${catalogue.slice(1).map(integrationCard).join('')}</div>
+    </section>
+    <div class="panel" style="margin-top:18px"><div class="panel-body">
+      <div class="fact-list">
+        <div class="fact-row"><span>Integration endpoint</span><strong>not exposed</strong></div>
+        <div class="fact-row"><span>Verification method</span><strong>none in this build</strong></div>
+        <div class="fact-row"><span>Stored integration rows</span><strong>${number(records)}</strong></div>
+        <div class="fact-row"><span>Rows reporting connected</span><strong>${number(connectedRecords)}</strong></div>
+      </div>
+      <p class="section-note" style="margin-top:12px">A future integration API must verify a provider handshake before this surface marks a tool connected. No credential is stored in the browser.</p>
+    </div></div>`;
+}
+
+/* — AI engine — */
+function renderAiEnginePage() {
+  const ai = state.data.ai?.ai || {};
+  const health = healthStatus();
+  const configured = Boolean(ai.configured);
+  const usageRows = state.data.usage && !state.data.usage.__unavailable ? state.data.usage.usage || [] : [];
+  const failures = usageRows.filter((row) => row.status === 'failed').length;
+  const claude = claudeConfigured();
+  const dbLabel = health.available ? (health.database || 'not reported') : 'not reported';
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Connections', 'AI engine', 'Server-side provider and execution state. Credentials never enter the browser and the model cannot be changed from this surface.', statePill(configured ? 'configured' : 'available', configured ? 'Configured' : 'Not connected'))}
+    <div class="grid-main">
+      <div class="stack">
+        <section class="panel">
+          <div class="panel-head"><h2>Configured engine</h2><span class="panel-meta">session scoped</span></div>
+          <div class="panel-body">
+            <div class="agent-identity" style="gap:11px">
+              <span class="glyph" style="width:38px;height:38px;border-radius:9px">${icon('cloud')}</span>
+              <span class="agent-copy"><span class="agent-name" style="font-size:15px">${esc(providerLabel(ai.provider))}</span><span class="agent-role">${esc(ai.model || 'No model reported')}</span></span>
+              <span style="margin-left:auto">${statePill(configured ? 'configured' : 'available')}</span>
+            </div>
+            <div class="fact-list" style="margin-top:16px">
+              <div class="fact-row"><span>Provider</span><strong>${esc(ai.provider || 'not configured')}</strong></div>
+              <div class="fact-row"><span>Model</span><strong class="wrap" title="${esc(ai.model || '')}">${esc(ai.model || '—')}</strong></div>
+              <div class="fact-row"><span>Model allowlisted</span><strong>${ai.modelAllowed ? 'yes' : 'no'}</strong></div>
+              <div class="fact-row"><span>Provider credentials</span><strong>${ai.providerConfigured ? 'present server-side' : 'absent'}</strong></div>
+              <div class="fact-row"><span>Execution mode</span><strong>${esc(ai.executionMode || 'disabled')}</strong></div>
+              <div class="fact-row"><span>Database</span><strong>${esc(dbLabel)}</strong></div>
+            </div>
+            <div style="margin-top:12px">${notice(ai.reason || (configured ? 'Provider and model are configured. Execution still requires a session, CSRF and the ai.execute permission.' : 'The provider is not configured on this Worker.'), configured ? '' : 'warning')}</div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head"><h2>Engine path</h2><span class="panel-meta">request lifecycle</span></div>
+          <div class="panel-body">
+            <div class="chain">
+              <div class="chain-node"><strong>${statusDot('live')}Browser session</strong><span>tenant cookie · CSRF</span></div>
+              <div class="chain-arrow">${icon('arrow')}</div>
+              <div class="chain-node"><strong>${statusDot('live')}Avenoris Worker</strong><span>policy · approval gate</span></div>
+              <div class="chain-arrow">${icon('arrow')}</div>
+              <div class="chain-node"><strong>${statusDot(configured ? 'live' : 'paused')}${esc(providerLabel(ai.provider))}</strong><span>${configured ? 'configured' : 'not configured'}</span></div>
+            </div>
+            <p class="chart-caption">The browser never calls the provider directly. Prompts, provider credentials and system prompts stay on the Worker.</p>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head"><h2>Diagnostics</h2><span class="panel-meta">${usageRows.length} usage rows</span></div>
+          <div class="panel-body">
+            <div class="fact-list">
+              <div class="fact-row"><span>Runtime reason</span><strong class="wrap">${esc(ai.reason || 'not reported')}</strong></div>
+              <div class="fact-row"><span>Provider requests</span><strong>${number(state.data.overview?.usage?.requests || 0)}</strong></div>
+              <div class="fact-row"><span>Failed attempts in window</span><strong>${number(failures)}</strong></div>
+              <div class="fact-row"><span>Average latency</span><strong>${number(state.data.overview?.usage?.avgLatencyMs || 0)} ms</strong></div>
+            </div>
+            <button class="button secondary" style="margin-top:12px" type="button" data-route="usage">Open usage ${icon('arrow', 'arrow')}</button>
+          </div>
+        </section>
+      </div>
+
+      <div class="stack">
+        <section class="claude-card">
+          <span class="claude-mark">${icon('starburst')}</span>
+          <h2>Claude</h2>
+          <p class="claude-sub">Anthropic · AI engine</p>
+          ${statePill(claude ? 'configured' : 'available', claude ? 'Configured' : 'Not connected')}
+          <p class="claude-copy">${claude
+            ? 'The Worker reports an Anthropic provider and model. This build exposes no handshake test, so the state is configuration, not a verified connection.'
+            : `Avenoris is currently powered by ${esc(providerLabel(ai.provider))}. No Anthropic credentials are configured on this Worker, and a provider key cannot be added from the browser.`}</p>
+          <div class="fact-list" style="margin-top:10px">
+            <div class="fact-row"><span>Model selection</span><strong>not exposed</strong></div>
+            <div class="fact-row"><span>Credentials</span><strong>${claude ? 'present server-side' : 'absent'}</strong></div>
+          </div>
+        </section>
+        ${panel('Usage snapshot', 'current totals', `<div class="panel-body">
+          <div class="fact-list">
+            <div class="fact-row"><span>Provider requests</span><strong>${number(state.data.overview?.usage?.requests || 0)}</strong></div>
+            <div class="fact-row"><span>Input tokens</span><strong>${number(state.data.overview?.usage?.inputTokens || 0)}</strong></div>
+            <div class="fact-row"><span>Output tokens</span><strong>${number(state.data.overview?.usage?.outputTokens || 0)}</strong></div>
+          </div>
+        </div>`)}
+        ${panel('Boundary', 'server owned', `<div class="panel-body"><p class="section-note">Provider keys, the model allowlist and disabled agents live on the Worker. There is no endpoint to read or change secrets, switch provider or set a per-agent model.</p></div>`)}
+      </div>
+    </div>`;
+}
+
+/* — Activity — */
+function renderActivityPage() {
+  const events = state.data.activity?.activity || [];
+  const kinds = ['approval', 'completed', 'error', 'system'];
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Insight', 'Activity', 'Business-wide events stored by the backend, newest first. The feed carries no per-agent attribution.', `<span class="head-meta">${events.length} events</span>`)}
+    <div class="toolbar"><div class="field"><label for="activity-kind">Event kind</label><select id="activity-kind">
+      <option value="all">All kinds</option>
+      ${kinds.map((kind) => `<option value="${kind}"${state.activityKind === kind ? ' selected' : ''}>${esc(statusMeta(kind).label)}</option>`).join('')}
+    </select></div><span class="spacer"></span><span class="toolbar-count" id="activity-count">${events.length} events</span></div>
+    <section class="panel"><div class="panel-body">
+      ${events.length ? `<div class="timeline">${events.map((event) => `<div class="timeline-item ${['approval', 'completed', 'error'].includes(event.kind) ? event.kind : ''}" data-kind="${esc(event.kind)}">
+        <span class="timeline-title">${esc(event.detail)}</span>
+        <span class="timeline-meta">${esc(event.kind || 'system')} · ${esc(date(event.created_at))}</span>
+      </div>`).join('')}</div>` : empty('No activity recorded', 'No business events are stored yet.', 'activity')}
+    </div></section>`;
+  applyActivityFilter();
+}
+
 function applyActivityFilter() {
   const kind = $('#activity-kind')?.value || 'all';
   state.activityKind = kind;
-  $$('[data-kind]').forEach((row) => { row.hidden = kind !== 'all' && row.dataset.kind !== kind; });
+  let visible = 0;
+  $$('[data-kind].timeline-item').forEach((item) => {
+    const matches = kind === 'all' || item.dataset.kind === kind;
+    item.hidden = !matches;
+    if (matches) visible += 1;
+  });
+  const count = $('#activity-count');
+  if (count) count.textContent = `${visible} events`;
 }
 
-function renderUnavailable(kind) {
-  const labels = {
-    workflows: ['Workflows', 'Workflow orchestration', 'The database schema contains a workflows table, but the backend does not expose a workflow API yet.'],
-    integrations: ['Integrations', 'Connected tools', 'The schema contains an integrations table, but there is no endpoint to connect, inspect or revoke a tool.'],
-    memory: ['Shared memory', 'Business context', 'No persistent shared-memory table or API is exposed. This surface is intentionally empty.'],
-    unknown: ['Not found', 'Unknown screen', 'The requested workspace screen does not exist.']
-  };
-  const [title, heading, copy] = labels[kind] || labels.unknown;
-  const counts = state.data?.overview?.counts || {};
-  const facts = kind === 'workflows' ? [['Schema records', number(counts.workflows || 0)], ['Active', number(counts.workflowsActive || 0)], ['Read endpoint', 'not exposed'], ['Write endpoint', 'not exposed']]
-    : kind === 'integrations' ? [['Schema records', number(counts.integrations || 0)], ['Connected', number(counts.integrationsConnected || 0)], ['Read endpoint', 'not exposed'], ['Configuration', 'not exposed']]
-      : [['Memory endpoint', 'not exposed'], ['Persistent store', 'not exposed'], ['Agent access', 'not exposed'], ['Search', 'unavailable']];
-  $('#view').innerHTML = `${pageHead(`Workspace / ${title}`, title, 'A clearly marked capability boundary, not a simulated workspace.')}
-    <div class="unavailable"><div class="unavailable-copy"><h2>${esc(heading)} is not available</h2><p>${esc(copy)} Avenoris will not invent a successful workflow, connection or memory result to fill this screen.</p><p class="section-note" style="margin-top:14px">This is intentionally read-only until the backend contract adds the required endpoint.</p></div><div class="panel"><div class="panel-body"><div class="fact-list">${facts.map(([label, value]) => `<div class="fact-row"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`).join('')}</div><a class="text-button" style="display:inline-flex;margin-top:14px" href="/docs/AVENORIS-BACKEND-API.md" target="_blank" rel="noreferrer">Read the API contract ${icon('external')}</a></div></div></div>`;
-}
-
-function renderAnalyticsPage() {
-  const { overview, usage } = state.data;
-  const ai = state.data.ai.ai || {};
-  const counts = overview.counts || {};
-  const usageRows = usage && !usage.__unavailable ? usage.usage || [] : [];
-  const providerRequests = Number(overview.usage.requests || 0);
-  const totalTokens = Number(overview.usage.totalTokens || 0);
-  $('#view').innerHTML = `${pageHead('Workspace / Analytics', 'Analytics', 'Current totals from the stored workspace. The backend exposes no historical analytics or time-series endpoint.', `<span class="section-meta">current snapshot</span>`)}
-    ${metrics([
-      { label: 'Tasks recorded', value: number(counts.tasks || 0), note: `${number(counts.tasksFailed || 0)} failed` },
-      { label: 'Approval queue', value: number(counts.tasksApproval || 0), note: counts.tasksApproval ? 'decision needed' : 'clear' },
-      { label: 'Provider requests', value: number(providerRequests), note: `${usageRows.length} usage rows available` },
-      { label: 'Total tokens', value: number(totalTokens), note: ai.configured ? 'runtime ready' : 'runtime disabled' }
-    ])}
-    <div class="unavailable"><div class="unavailable-copy"><h2>No historical series</h2><p>The current API returns aggregate counts and the newest usage rows, not dated time series. A real trend chart would require a new backend endpoint and a defined measurement window, so this screen does not draw one.</p><div class="summary-strip" style="margin-top:18px"><div class="fact-row"><span>Avg latency</span><strong>${number(overview.usage.avgLatencyMs || 0)} ms</strong></div><div class="fact-row"><span>Input tokens</span><strong>${number(overview.usage.inputTokens || 0)}</strong></div><div class="fact-row"><span>Output tokens</span><strong>${number(overview.usage.outputTokens || 0)}</strong></div></div></div><div class="panel"><div class="panel-body"><div class="fact-list"><div class="fact-row"><span>Task history</span><strong>newest 30 only</strong></div><div class="fact-row"><span>Usage history</span><strong>newest 50 only</strong></div><div class="fact-row"><span>Cost data</span><strong>not exposed</strong></div><div class="fact-row"><span>Chart source</span><strong>unavailable</strong></div></div></div></div></div>`;
-}
-
-function renderAiEnginePage() {
-  const ai = state.data.ai.ai || {};
-  const configured = Boolean(ai.configured);
-  $('#view').innerHTML = `${pageHead('Management / AI engine', 'AI engine', 'Server-side provider and execution state. This screen is read-only; credentials never enter the browser.', `<span class="status-line ${configured ? 'completed' : 'failed'}"><span class="status-dot ${configured ? 'working' : 'paused'}"></span>${configured ? 'ready' : 'not connected'}</span>`)}
-    <div class="grid-main"><div class="stack"><section class="panel"><div class="panel-head"><h2>Runtime</h2><span class="meta">session-scoped</span></div><div class="panel-body"><div class="fact-list"><div class="fact-row"><span>Configured</span><strong>${configured ? 'yes' : 'no'}</strong></div><div class="fact-row"><span>Provider</span><strong>${esc(ai.provider || 'not configured')}</strong></div><div class="fact-row"><span>Model</span><strong>${esc(ai.model || '—')}</strong></div><div class="fact-row"><span>Provider credentials</span><strong>${ai.providerConfigured ? 'present server-side' : 'absent'}</strong></div><div class="fact-row"><span>Model allowlisted</span><strong>${ai.modelAllowed ? 'yes' : 'no'}</strong></div><div class="fact-row"><span>Execution mode</span><strong>${esc(ai.executionMode || 'disabled')}</strong></div></div><div class="notice ${configured ? '' : 'warning'}" style="margin-top:14px">${icon('alert')} ${esc(ai.reason || 'The backend has not reported a runtime reason.')}</div></div></section>
-      <section class="panel"><div class="panel-head"><h2>Controls</h2><span class="meta">server owned</span></div><div class="panel-body"><p class="section-note">Provider keys, model allowlists and disabled agents are configured on the Worker. The browser has no endpoint to read or change secrets.</p><div class="fact-list" style="margin-top:12px"><div class="fact-row"><span>Secret exposure</span><strong>none</strong></div><div class="fact-row"><span>Legacy operator API</span><strong>not used</strong></div><div class="fact-row"><span>Automatic routing</span><strong>not implemented</strong></div></div></div></section></div>
-      <div class="stack">${panel('Approval policy', 'human control', `<div class="panel-body"><p class="detail-copy">Sensitive external actions are held for a human decision by the Worker, for every agent. Browser execution still requires a session, CSRF and the ai.execute permission.</p><div class="fact-row" style="margin-top:12px"><span>Runtime tools</span><strong>none</strong></div><div class="fact-row"><span>Output state</span><strong>draft / approval</strong></div></div>`)}${panel('API contract', 'documented', `<div class="panel-body"><p class="section-note">This screen reads <span class="mono">GET /api/business/ai/status</span> only.</p><a class="text-button" style="display:inline-flex;margin-top:12px" href="/docs/AVENORIS-BACKEND-API.md" target="_blank" rel="noreferrer">Open API contract ${icon('external')}</a></div>`)}</div></div>`;
-}
-
+/* — Usage — */
 function renderUsagePage() {
   const { overview, usage } = state.data;
-  const rows = usage && !usage.__unavailable ? usage.usage || [] : [];
   const available = usage && !usage.__unavailable;
-  $('#view').innerHTML = `${pageHead('Management / Usage & costs', 'Usage & costs', 'Provider usage recorded by the backend. Cost fields are not exposed, so no currency figure is invented.', `<span class="section-meta">${rows.length} usage rows</span>`)}
-    ${metrics([{ label: 'Provider requests', value: number(overview.usage.requests || 0), note: 'stored aggregate' }, { label: 'Input tokens', value: number(overview.usage.inputTokens || 0), note: 'reported by provider' }, { label: 'Output tokens', value: number(overview.usage.outputTokens || 0), note: 'reported by provider' }, { label: 'Avg latency', value: `${number(overview.usage.avgLatencyMs || 0)}<span class="muted"> ms</span>`, note: 'provider attempts' }])}
-    <div class="panel"><div class="panel-head"><h2>Usage rows</h2><span class="meta">${available ? 'newest 50' : 'permission limited'}</span></div>${available ? (rows.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Time</th><th>Agent</th><th>Provider</th><th>Model</th><th class="num">Input</th><th class="num">Output</th><th class="num">Total</th><th class="num">Latency</th><th>Status</th></tr></thead><tbody>${rows.map((row) => `<tr><td class="num">${esc(date(row.created_at))}</td><td>${esc(agentById(row.agent_id)?.name || short(row.agent_id, 12))}</td><td>${esc(row.provider)}</td><td>${esc(short(row.model, 26))}</td><td class="num">${number(row.input_tokens)}</td><td class="num">${number(row.output_tokens)}</td><td class="num">${number(row.total_tokens)}</td><td class="num">${number(row.latency_ms)} ms</td><td><span class="status-line ${row.status === 'failed' ? 'failed' : 'completed'}">${esc(row.status)}</span></td></tr>`).join('')}</tbody></table></div>` : empty('No usage rows', 'No provider attempt has been recorded for this business.')) : empty('Usage unavailable', usage?.message || 'The usage endpoint is not available to this session.')}</div><p class="section-note" style="margin-top:10px">Token counts are provider-reported when available. The API has no cost column or billing integration.</p>`;
+  const rows = available ? usage.usage || [] : [];
+  const agentTotals = new Map();
+  rows.forEach((row) => {
+    const key = row.agent_id || 'unassigned';
+    agentTotals.set(key, (agentTotals.get(key) || 0) + Number(row.total_tokens || 0));
+  });
+  const totals = [...agentTotals.entries()].sort((a, b) => b[1] - a[1]);
+  const max = Math.max(1, ...totals.map(([, value]) => value));
+  const latencyRows = rows.filter((row) => Number(row.latency_ms) > 0);
+  const avgRowLatency = latencyRows.length ? Math.round(latencyRows.reduce((sum, row) => sum + Number(row.latency_ms), 0) / latencyRows.length) : 0;
+  const failures = rows.filter((row) => row.status === 'failed').length;
+
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Insight', 'Usage and costs', 'Provider usage recorded by the backend. Token counts are provider-reported; cost fields are not exposed, so no currency figure is invented.', `<span class="head-meta">${rows.length} usage rows</span>`)}
+    ${metrics([
+      { label: 'Provider requests', count: overview.usage?.requests || 0, note: 'stored aggregate' },
+      { label: 'Input tokens', count: overview.usage?.inputTokens || 0, note: 'reported by provider' },
+      { label: 'Output tokens', count: overview.usage?.outputTokens || 0, note: 'reported by provider' },
+      { label: 'Average latency', count: overview.usage?.avgLatencyMs || 0, suffix: 'ms', note: 'provider attempts' }
+    ])}
+    <div class="grid-main">
+      <div class="stack">
+        ${panel('Tokens by specialist', 'newest 50 rows', `<div class="panel-body">
+          ${available && totals.length && totals.some(([, value]) => value > 0) ? `<div class="bar-list">${totals.map(([agentId, value]) => {
+            const agent = state.data.botCity?.agents?.find((item) => item.id === agentId);
+            return `<div class="bar-row">
+              <span class="bar-label">${agent ? agentGlyph(agent, 'small') : `<span class="glyph small">${icon('agents')}</span>`}<span>${esc(agent?.name || 'Unassigned')}</span></span>
+              <span class="bar-track"><span class="bar-fill" style="--p:${(value / max).toFixed(3)}"></span></span>
+              <span class="bar-value">${number(value)}</span>
+            </div>`;
+          }).join('')}</div><p class="chart-caption">Sum of stored total tokens in the newest 50 usage rows. The leading specialist carries the accent; all others are neutral.</p>` : `<div class="empty"><span class="empty-icon">${icon('analytics')}</span><strong>${available ? 'No token counts recorded' : 'Usage unavailable'}</strong><p>${esc(available ? 'No provider attempt has returned token metadata for this business.' : usage?.message || 'The usage endpoint is not available to this session.')}</p></div>`}
+        </div>`)}
+        <section class="panel">
+          <div class="panel-head"><h2>Usage rows</h2><span class="panel-meta">${available ? 'newest 50' : 'permission limited'}</span></div>
+          ${available ? (rows.length ? `<div class="table-wrap"><table class="data">
+            <thead><tr><th>Time</th><th>Specialist</th><th>Model</th><th class="num">Input</th><th class="num">Output</th><th class="num">Total</th><th class="num">Latency</th><th>Status</th></tr></thead>
+            <tbody>${rows.map((row) => `<tr>
+              <td class="num">${esc(date(row.created_at))}</td>
+              <td>${esc(agentById(row.agent_id)?.name || short(row.agent_id, 12))}</td>
+              <td title="${esc(row.model || '')}">${esc(short(row.model || '—', 27))}</td>
+              <td class="num">${number(row.input_tokens)}</td>
+              <td class="num">${number(row.output_tokens)}</td>
+              <td class="num">${number(row.total_tokens)}</td>
+              <td class="num">${number(row.latency_ms)} ms</td>
+              <td><span class="status-line">${statusDot(row.status === 'failed' ? 'failed' : 'completed')}${esc(row.status)}</span></td>
+            </tr>`).join('')}</tbody>
+          </table></div>` : empty('No usage rows', 'No provider attempt has been recorded for this business.', 'usage')) : empty('Usage unavailable', usage?.message || 'The usage endpoint is not available to this session.', 'usage')}
+        </section>
+      </div>
+      <div class="stack">
+        ${panel('Cost', 'not exposed', `<div class="panel-body">
+          <div class="metric-value" style="font-size:26px">Not exposed</div>
+          <p class="section-note" style="margin-top:8px">The API has no cost column or billing integration. A currency figure would be invented, so this surface does not show one.</p>
+          <div class="fact-list" style="margin-top:12px">
+            <div class="fact-row"><span>Billing source</span><strong>none</strong></div>
+            <div class="fact-row"><span>Cost per model</span><strong>not recorded</strong></div>
+            <div class="fact-row"><span>Currency</span><strong>not configured</strong></div>
+          </div>
+        </div>`)}
+        ${panel('Performance', 'newest 50', `<div class="panel-body">
+          <div class="fact-list">
+            <div class="fact-row"><span>Average latency</span><strong>${number(overview.usage?.avgLatencyMs || 0)} ms</strong></div>
+            <div class="fact-row"><span>Row average</span><strong>${number(avgRowLatency)} ms</strong></div>
+            <div class="fact-row"><span>Failed attempts</span><strong>${number(failures)}</strong></div>
+            <div class="fact-row"><span>Rows with latency</span><strong>${number(latencyRows.length)}</strong></div>
+          </div>
+        </div>`)}
+      </div>
+    </div>`;
 }
 
+/* — Analytics — */
+function renderAnalyticsPage() {
+  const { overview, botCity, tasks, usage } = state.data;
+  const counts = overview.counts || {};
+  const taskRows = tasks?.tasks || [];
+  const agents = botCity?.agents || [];
+  const statusCounts = { completed: 0, active: 0, approval: 0, failed: 0 };
+  taskRows.forEach((task) => {
+    if (task.status === 'completed') statusCounts.completed += 1;
+    else if (['queued', 'running'].includes(task.status)) statusCounts.active += 1;
+    else if (task.status === 'needs_approval') statusCounts.approval += 1;
+    else if (task.status === 'failed') statusCounts.failed += 1;
+  });
+  const totalTasks = Object.values(statusCounts).reduce((sum, value) => sum + value, 0);
+  const maxWorkload = Math.max(1, ...agents.map((agent) => Number(agent.taskCountInWindow || 0)));
+  const ai = state.data.ai?.ai || {};
+  const usageRows = usage && !usage.__unavailable ? usage.usage || [] : [];
+
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Insight', 'Analytics', 'Current totals and distributions from stored workspace records. The backend exposes no historical time series, so no trend is drawn.', `<span class="head-meta">current snapshot</span>`)}
+    ${metrics([
+      { label: 'Tasks recorded', count: counts.tasks || 0, note: `${number(counts.tasksFailed || 0)} failed` },
+      { label: 'Approval queue', count: counts.tasksApproval || 0, note: counts.tasksApproval ? 'decision needed' : 'clear', signal: Number(counts.tasksApproval) > 0 },
+      { label: 'Provider requests', count: overview.usage?.requests || 0, note: `${usageRows.length} usage rows` },
+      { label: 'Tokens recorded', count: overview.usage?.totalTokens || 0, note: ai.configured ? 'runtime ready' : 'runtime disabled' }
+    ])}
+    <div class="grid-main">
+      <div class="stack">
+        ${panel('Task distribution', 'newest 30 tasks', `<div class="panel-body">
+          ${totalTasks ? `<div class="stack-bar" aria-hidden="true">
+            ${statusCounts.completed ? `<span class="stack-seg live" style="flex-basis:${(statusCounts.completed / totalTasks) * 100}%"></span>` : ''}
+            ${statusCounts.active ? `<span class="stack-seg active" style="flex-basis:${(statusCounts.active / totalTasks) * 100}%"></span>` : ''}
+            ${statusCounts.approval ? `<span class="stack-seg attention" style="flex-basis:${(statusCounts.approval / totalTasks) * 100}%"></span>` : ''}
+            ${statusCounts.failed ? `<span class="stack-seg failed" style="flex-basis:${(statusCounts.failed / totalTasks) * 100}%"></span>` : ''}
+          </div>
+          <div class="legend-row">
+            <span><span class="legend-swatch live"></span>Completed ${statusCounts.completed}</span>
+            <span><span class="legend-swatch active"></span>Open ${statusCounts.active}</span>
+            <span><span class="legend-swatch attention"></span>Needs approval ${statusCounts.approval}</span>
+            <span><span class="legend-swatch failed"></span>Failed ${statusCounts.failed}</span>
+          </div>` : empty('No task distribution', 'No task rows are stored for this workspace yet.', 'analytics')}
+          <p class="chart-caption">Distribution of the newest 30 task records returned by the API. This is not an all-time history.</p>
+        </div>`)}
+        ${panel('Agent workload', '100-task window', `<div class="panel-body">
+          ${agents.length ? `<div class="bar-list">${agents.map((agent) => `<div class="bar-row">
+            <span class="bar-label">${agentGlyph(agent, 'small')}<span>${esc(agent.name)}</span></span>
+            <span class="bar-track"><span class="bar-fill" style="--p:${(Number(agent.taskCountInWindow || 0) / maxWorkload).toFixed(3)}"></span></span>
+            <span class="bar-value">${number(agent.taskCountInWindow || 0)}</span>
+          </div>`).join('')}</div>` : empty('No agent registry', 'The tenant has no stored agent rows.', 'agents')}
+          <p class="chart-caption">Stored tasks per specialist in the projection window. Failures count provider errors; rejected approvals are separate.</p>
+        </div>`)}
+      </div>
+      <div class="stack">
+        ${panel('Runtime', ai.configured ? 'configured' : 'not connected', `<div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>Provider</span><strong>${esc(providerLabel(ai.provider))}</strong></div>
+          <div class="fact-row"><span>Model</span><strong title="${esc(ai.model || '')}">${esc(short(ai.model || '—', 24))}</strong></div>
+          <div class="fact-row"><span>Execution</span><strong>${esc(ai.executionMode || 'disabled')}</strong></div>
+          <div class="fact-row"><span>Average latency</span><strong>${number(overview.usage?.avgLatencyMs || 0)} ms</strong></div>
+        </div></div>`)}
+        ${panel('Series', 'not exposed', `<div class="panel-body"><p class="detail-copy" style="margin-top:0">A dated trend needs a time-series endpoint and a defined measurement window. The current API returns aggregate counts and the newest rows, so this screen does not draw a line.</p><div class="fact-list" style="margin-top:12px"><div class="fact-row"><span>Task history</span><strong>newest 30</strong></div><div class="fact-row"><span>Usage history</span><strong>newest 50</strong></div><div class="fact-row"><span>Time series</span><strong>unavailable</strong></div></div></div>`)}
+      </div>
+    </div>`;
+}
+
+/* — Team — */
 function renderTeamPage() {
   const { team } = state.data;
-  const owner = canManageTeam();
-  const members = team && !team.__unavailable ? team.members || [] : [];
-  $('#view').innerHTML = `${pageHead('Management / Team', 'Team', 'People with access to this tenant. Roles and permissions are resolved by the backend session.', `<span class="section-meta">${team && !team.__unavailable ? `${members.length} member${members.length === 1 ? '' : 's'}` : 'restricted'}</span>`)}
-    ${owner ? `<section class="panel" style="margin-bottom:12px"><div class="panel-head"><h2>Add an existing account</h2><span class="meta">owner only</span></div><div class="panel-body"><form id="team-form" class="settings-form"><div class="form-row"><div class="field"><label for="team-email">Account email</label><input id="team-email" type="email" autocomplete="email" placeholder="member@example.com" required></div><div class="field" style="align-self:end"><button class="button primary" type="submit">Add member</button></div></div><p class="section-note">The account must already exist. The backend has no invitation or consent flow.</p></form></div></section>` : ''}
-    <section class="panel"><div class="panel-head"><h2>Members</h2><span class="meta">tenant scoped</span></div>${team && team.__unavailable ? `<div class="panel-body"><div class="notice warning">${icon('alert')} ${esc(team.message || 'Team administration is owner-only.')}</div></div>` : members.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Person</th><th>Email</th><th>Role</th><th>Status</th><th class="num">Joined</th></tr></thead><tbody>${members.map((member) => `<tr><td class="primary"><span class="agent-identity"><span class="avatar">${esc(initials(member.display_name))}</span><span class="agent-copy"><span class="agent-name">${esc(member.display_name)}</span></span></span></td><td>${esc(member.email)}</td><td><span class="tag${member.role === 'owner' ? ' accent' : ''}">${esc(member.role)}</span></td><td>${esc(member.status)}</td><td class="num">${esc(date(member.created_at))}</td></tr>`).join('')}</tbody></table></div>` : empty('No members', 'No team membership rows are available.')}</section>`;
+  const owner = can('team.manage');
+  const unavailable = !team || team.__unavailable;
+  const members = unavailable ? [] : team.members || [];
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / People', 'Team', 'People with access to this tenant. Roles and permissions are resolved by the backend session, never by the interface.', `<span class="head-meta">${unavailable ? 'restricted' : `${members.length} member${members.length === 1 ? '' : 's'}`}</span>`)}
+    ${owner ? `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Add an existing account</h2><span class="panel-meta">owner only</span></div><div class="panel-body">
+      <form id="team-form" class="settings-form">
+        <div class="form-row">
+          <div class="field"><label for="team-email">Account email</label><input id="team-email" type="email" autocomplete="email" placeholder="member@company.com" required></div>
+          <div class="field" style="align-self:end"><button class="button primary" type="submit">Add member</button></div>
+        </div>
+        <p class="section-note">The account must already exist. The backend has no invitation or consent flow.</p>
+      </form>
+    </div></section>` : ''}
+    <section class="panel"><div class="panel-head"><h2>Members</h2><span class="panel-meta">tenant scoped</span></div>
+      ${unavailable ? `<div class="panel-body">${notice(team?.message || 'Team administration is owner-only.', 'warning')}</div>` : members.length ? `<div class="table-wrap"><table class="data">
+        <thead><tr><th>Person</th><th>Email</th><th>Role</th><th>Status</th><th class="num">Joined</th></tr></thead>
+        <tbody>${members.map((member) => `<tr>
+          <td class="primary"><span class="agent-identity"><span class="avatar">${esc(initials(member.display_name))}</span><span class="agent-copy"><span class="agent-name">${esc(member.display_name)}</span></span></span></td>
+          <td>${esc(member.email)}</td>
+          <td>${statePill(member.role === 'owner' ? 'active' : 'idle', member.role)}</td>
+          <td>${esc(member.status)}</td>
+          <td class="num">${esc(date(member.created_at))}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : empty('No members', 'No team membership rows are available.', 'team')}
+    </section>`;
 }
 
+/* — Settings — */
 function renderSettingsPage() {
   const { overview } = state.data;
   const business = overview.business;
   const profile = business.profile || {};
-  const editable = canManageSettings();
-  const industryOptions = ['Barbershops & Salons', 'Healthcare', 'Construction', 'Real Estate', 'E-commerce', 'Logistics', 'Professional Services', 'Other'];
-  $('#view').innerHTML = `${pageHead('Management / Settings', 'Settings', 'The tenant profile used by the business APIs. Changes are written through PATCH /api/business/settings.', `<span class="tag${editable ? '' : ' amber'}">${editable ? 'editable' : 'read only'}</span>`)}
-    <div class="grid-main"><div class="panel"><div class="panel-head"><h2>Business profile</h2><span class="meta">server persisted</span></div><div class="panel-body">${editable ? `<form id="settings-form" class="settings-form"><div class="form-row"><div class="field"><label for="settings-name">Business name</label><input id="settings-name" value="${esc(business.name)}" required></div><div class="field"><label for="settings-industry">Industry</label><select id="settings-industry">${industryOptions.map((industry) => `<option${industry === business.industry ? ' selected' : ''}>${esc(industry)}</option>`).join('')}</select></div></div><div class="form-row"><div class="field"><label for="settings-city">City</label><input id="settings-city" value="${esc(profile.city || '')}" placeholder="Not set"></div><div class="field"><label for="settings-size">Team size</label><input id="settings-size" value="${esc(profile.teamSize || '')}" placeholder="Not set"></div></div><div class="field"><label for="settings-website">Website</label><input id="settings-website" type="url" value="${esc(profile.website || '')}" placeholder="https://"></div><div class="form-actions"><button class="button primary" type="submit">Save settings</button><span class="muted">CSRF protected</span></div></form>` : `<div class="notice warning">${icon('alert')} Your role can read this workspace but not change its settings.</div><div class="fact-list"><div class="fact-row"><span>Name</span><strong>${esc(business.name)}</strong></div><div class="fact-row"><span>Industry</span><strong>${esc(business.industry)}</strong></div><div class="fact-row"><span>Slug</span><strong>${esc(business.slug)}</strong></div></div>`}</div></div><div class="stack">${panel('Identity', 'read-only', `<div class="panel-body"><div class="fact-list"><div class="fact-row"><span>Business ID</span><strong>${esc(business.id)}</strong></div><div class="fact-row"><span>Status</span><strong>${esc(business.status)}</strong></div><div class="fact-row"><span>Created</span><strong>${esc(date(business.createdAt))}</strong></div><div class="fact-row"><span>Role</span><strong>${esc(overview.membership?.role || '—')}</strong></div></div></div>`)}${panel('Permission set', 'server resolved', `<div class="panel-body"><div class="tag-list">${(overview.membership?.permissions || []).map((permission) => `<span class="tag">${esc(permission)}</span>`).join('') || '—'}</div></div>`)}</div></div>`;
+  const editable = can('settings.manage');
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Administration', 'Settings', 'The tenant profile used by the business APIs. Changes are written through PATCH /api/business/settings.', statePill(editable ? 'active' : 'paused', editable ? 'Editable' : 'Read only'))}
+    <div class="grid-main">
+      <section class="panel">
+        <div class="panel-head"><h2>Business profile</h2><span class="panel-meta">server persisted</span></div>
+        <div class="panel-body">
+          ${editable ? `<form id="settings-form" class="settings-form">
+            <div class="form-row">
+              <div class="field"><label for="settings-name">Business name</label><input id="settings-name" value="${esc(business.name)}" required></div>
+              <div class="field"><label for="settings-industry">Industry</label><select id="settings-industry">${INDUSTRIES.map((industry) => `<option${industry === business.industry ? ' selected' : ''}>${esc(industry)}</option>`).join('')}</select></div>
+            </div>
+            <div class="form-row">
+              <div class="field"><label for="settings-city">City</label><input id="settings-city" value="${esc(profile.city || '')}" placeholder="Not set"></div>
+              <div class="field"><label for="settings-size">Team size</label><input id="settings-size" value="${esc(profile.teamSize || '')}" placeholder="Not set"></div>
+            </div>
+            <div class="field"><label for="settings-website">Website</label><input id="settings-website" type="url" value="${esc(profile.website || '')}" placeholder="https://"></div>
+            <div class="form-actions"><button class="button primary" type="submit">Save settings</button><span class="muted" style="font-family:var(--mono);font-size:10px">CSRF protected</span></div>
+          </form>` : `${notice('Your role can read this workspace but not change its settings.', 'warning')}
+          <div class="fact-list" style="margin-top:12px">
+            <div class="fact-row"><span>Name</span><strong>${esc(business.name)}</strong></div>
+            <div class="fact-row"><span>Industry</span><strong>${esc(business.industry)}</strong></div>
+            <div class="fact-row"><span>Slug</span><strong>${esc(business.slug)}</strong></div>
+          </div>`}
+        </div>
+      </section>
+      <div class="stack">
+        ${panel('Identity', 'read-only', `<div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>Business ID</span><strong class="wrap">${esc(business.id)}</strong></div>
+          <div class="fact-row"><span>Status</span><strong>${esc(business.status)}</strong></div>
+          <div class="fact-row"><span>Your role</span><strong>${esc(overview.membership?.role || 'member')}</strong></div>
+          <div class="fact-row"><span>Created</span><strong>${esc(date(business.createdAt))}</strong></div>
+        </div></div>`)}
+        ${panel('Session', 'browser', `<div class="panel-body"><p class="section-note">The session cookie is HttpOnly, host-only and SameSite=Lax. The CSRF token stays in memory and every mutation checks the exact origin.</p><div class="fact-list" style="margin-top:12px"><div class="fact-row"><span>Tenant source</span><strong>server session</strong></div><div class="fact-row"><span>Client tenant id</span><strong>not accepted</strong></div></div></div>`)}
+      </div>
+    </div>`;
 }
 
+/* — Shared memory — */
+function renderMemoryPage() {
+  const counts = state.data.overview?.counts || {};
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Knowledge', 'Shared memory', 'A persistent business knowledge store is not exposed by this build. This surface stays honest rather than showing a simulated memory.', `<span class="head-meta">not exposed</span>`)}
+    <div class="grid-main">
+      <section class="panel"><div class="panel-body">
+        ${empty('No shared-memory API', 'The schema has no persistent memory table exposed to the frontend. Agents read only the context supplied with a directive, so there is nothing to list, search or edit here.', 'memory')}
+        <div class="fact-list" style="margin-top:6px">
+          <div class="fact-row"><span>Memory endpoint</span><strong>not exposed</strong></div>
+          <div class="fact-row"><span>Persistent store</span><strong>not exposed</strong></div>
+          <div class="fact-row"><span>Agent access</span><strong>not exposed</strong></div>
+          <div class="fact-row"><span>Stored workflows</span><strong>${number(counts.workflows || 0)}</strong></div>
+        </div>
+      </div></section>
+      ${panel('Context today', 'per directive', `<div class="panel-body"><p class="section-note">Each directive can carry up to 2,000 characters of operator-supplied context. That context is used for the request and is not a durable knowledge base.</p></div>`)}
+    </div>`;
+}
+
+/* — Agency center — */
 function renderPlatformPage() {
-  if (state.me.user.platformRole !== 'platform_owner') {
-    $('#view').innerHTML = `${pageHead('Platform / Businesses', 'Platform administration', 'This area is reserved for platform owners.')}<div class="notice warning">${icon('alert')} Your account does not have the platform_owner role. No platform-wide data is loaded or shown.</div>`;
+  if (!isPlatformOwner()) {
+    $('#view').innerHTML = `${pageHead('Agency / Platform', 'Agency center', 'This area is reserved for authorized platform administrators.')}
+      <div class="grid-main"><section class="panel"><div class="panel-body">${empty('Private platform surface', 'This area is available only to an account with the platform_owner role. No platform-wide data is requested, loaded or shown for this session.', 'lock')}</div></section>
+      <div class="stack">${panel('Access boundary', 'enforced server-side', `<div class="panel-body"><div class="fact-list"><div class="fact-row"><span>Required role</span><strong>platform_owner</strong></div><div class="fact-row"><span>Current role</span><strong>${esc(state.me?.user?.platformRole || 'user')}</strong></div><div class="fact-row"><span>Tenant scope</span><strong>no platform data</strong></div></div><p class="section-note" style="margin-top:12px">The Worker rejects platform endpoints for this account. Hiding a link is not the boundary.</p></div>`)}</div></div>`;
     return;
   }
   const owner = state.data.owner;
   if (!owner || owner.__unavailable) {
-    $('#view').innerHTML = `${pageHead('Platform / Businesses', 'Platform administration', 'Platform-wide aggregates from the authenticated owner API.')}<div class="notice warning">${icon('alert')} ${esc(owner?.message || 'The platform overview is unavailable.')}</div>`;
+    $('#view').innerHTML = `${pageHead('Agency / Platform', 'Agency center', 'Platform-wide aggregates from the authenticated owner API.')}${notice(owner?.message || 'The platform overview is unavailable.', 'warning')}`;
     return;
   }
   const totals = owner.totals || {};
   const businesses = owner.businesses || [];
-  $('#view').innerHTML = `${pageHead('Platform / Businesses', 'Platform administration', 'Aggregates across registered businesses. Tenant content and prompts are not exposed here.', `<span class="section-meta">platform owner</span>`)}
-    ${metrics([{ label: 'Businesses', value: number(totals.businesses), note: `${number(totals.activeBusinesses)} active` }, { label: 'Users', value: number(totals.users), note: 'registered accounts' }, { label: 'Agents', value: number(totals.agents), note: `${number(totals.tasks)} tasks` }, { label: 'Tokens', value: number(totals.tokens), note: `${number(totals.requests)} requests` }])}
-    <div class="panel"><div class="panel-head"><h2>Registered businesses</h2><span class="meta">${businesses.length} rows</span></div><div class="table-wrap"><table class="data"><thead><tr><th>Business</th><th>Industry</th><th>Status</th><th class="num">Users</th><th class="num">Agents</th><th class="num">Tasks</th><th class="num">Tokens</th><th class="actions">Control</th></tr></thead><tbody>${businesses.map((business) => `<tr><td class="primary">${esc(business.name)}<span class="task-sub">${esc(business.slug)}</span></td><td>${esc(business.industry)}</td><td><span class="status-line ${business.status === 'active' ? 'completed' : 'failed'}"><span class="status-dot ${business.status === 'active' ? 'active' : 'paused'}"></span>${esc(business.status)}</span></td><td class="num">${number(business.users)}</td><td class="num">${number(business.agents)}</td><td class="num">${number(business.tasks)}</td><td class="num">${number(business.tokens)}</td><td class="actions"><button class="button small ${business.status === 'active' ? 'danger' : 'secondary'}" type="button" data-business-status="${business.status === 'active' ? 'inactive' : 'active'}" data-business="${esc(business.id)}">${business.status === 'active' ? 'Deactivate' : 'Activate'}</button></td></tr>`).join('')}</tbody></table></div></div>
-    <div class="grid-even" style="margin-top:12px">${panel('Platform audit', 'newest 20', (owner.audit || []).length ? `<div class="panel-body tight">${owner.audit.slice(0, 20).map((entry) => `<div class="list-row"><span class="kind-dot"></span><div class="list-main"><div class="list-title">${esc(entry.action)}</div><div class="list-sub"><span>${esc(entry.targetType || 'platform')}</span><span class="sep">·</span><span>${esc(date(entry.createdAt))}</span></div></div></div>`).join('')}</div>` : empty('No audit rows', 'No platform audit events are stored.'))}${panel('Platform AI status', 'aggregate', `<div class="panel-body"><div class="fact-row"><span>Provider</span><strong>${esc(owner.ai?.provider || '—')}</strong></div><div class="fact-row"><span>Execution</span><strong>${esc(owner.ai?.executionMode || '—')}</strong></div><div class="fact-row"><span>Configured</span><strong>${owner.ai?.configured ? 'yes' : 'no'}</strong></div></div>`)}</div>`;
+  $('#view').innerHTML = `
+    ${pageHead('Agency / Private', 'Agency center', 'Platform-wide aggregates for authorized administrators. Tenant content, prompts and provider credentials are not exposed here.', `<span class="head-meta">platform owner</span>`)}
+    ${metrics([
+      { label: 'Businesses', count: totals.businesses || 0, note: `${number(totals.activeBusinesses || 0)} active` },
+      { label: 'Accounts', count: totals.users || 0, note: 'registered users' },
+      { label: 'Agents', count: totals.agents || 0, note: `${number(totals.tasks || 0)} tasks` },
+      { label: 'Tokens', count: totals.tokens || 0, note: `${number(totals.requests || 0)} requests` }
+    ])}
+    <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Registered businesses</h2><span class="panel-meta">${businesses.length} rows</span></div>
+      <div class="table-wrap"><table class="data">
+        <thead><tr><th>Business</th><th>Industry</th><th>Status</th><th class="num">Users</th><th class="num">Agents</th><th class="num">Tasks</th><th class="num">Tokens</th><th class="actions">Control</th></tr></thead>
+        <tbody>${businesses.map((business) => `<tr>
+          <td class="primary">${esc(business.name)}<span class="task-sub">${esc(business.slug)}</span></td>
+          <td>${esc(business.industry)}</td>
+          <td><span class="status-line">${statusDot(business.status === 'active' ? 'active' : 'inactive')}${esc(business.status)}</span></td>
+          <td class="num">${number(business.users)}</td>
+          <td class="num">${number(business.agents)}</td>
+          <td class="num">${number(business.tasks)}</td>
+          <td class="num">${number(business.tokens)}</td>
+          <td class="actions"><button class="button small ${business.status === 'active' ? 'danger' : 'secondary'}" type="button" data-business-status="${business.status === 'active' ? 'inactive' : 'active'}" data-business="${esc(business.id)}">${business.status === 'active' ? 'Deactivate' : 'Activate'}</button></td>
+        </tr>`).join('')}</tbody>
+      </table></div>
+    </section>
+    <div class="grid-even" style="margin-top:16px">
+      ${panel('Platform audit', 'newest 20', (owner.audit || []).length ? `<div class="panel-body tight">${owner.audit.slice(0, 20).map((entry) => `<div class="list-row"><span class="kind-dot"></span><span class="list-main"><span class="list-title">${esc(entry.action)}</span><span class="list-sub"><span>${esc(entry.targetType || 'platform')}</span><span class="sep">·</span><span>${esc(relative(entry.createdAt))}</span></span></span></div>`).join('')}</div>` : empty('No audit rows', 'No platform audit events are stored.', 'activity'))}
+      ${panel('Platform AI status', 'aggregate', `<div class="panel-body"><div class="fact-list">
+        <div class="fact-row"><span>Provider</span><strong>${esc(providerLabel(owner.ai?.provider))}</strong></div>
+        <div class="fact-row"><span>Execution</span><strong>${esc(owner.ai?.executionMode || '—')}</strong></div>
+        <div class="fact-row"><span>Configured</span><strong>${owner.ai?.configured ? 'yes' : 'no'}</strong></div>
+      </div><p class="section-note" style="margin-top:12px">This surface is hidden from customers and public visitors. Access is enforced by the platform_owner role on every request.</p></div>`)}
+    </div>`;
+}
+
+function renderFallback() {
+  $('#view').innerHTML = `${pageHead('Workspace', 'Screen not found', 'The requested workspace screen does not exist.')}${notice('Use the navigation to return to Mission control.', 'warning')}`;
+}
+
+/* — Inspector — */
+function openInspector(html) {
+  clearTimeout(state.inspectorTimer);
+  lastFocus = document.activeElement;
+  $('#inspector-body').innerHTML = html;
+  const inspector = $('#inspector');
+  const backdrop = $('#inspector-backdrop');
+  inspector.hidden = false;
+  backdrop.hidden = false;
+  requestAnimationFrame(() => {
+    inspector.classList.add('open');
+    backdrop.classList.add('open');
+    $('#close-inspector').focus();
+  });
+  syncBodyLock();
+}
+
+function closeInspector() {
+  const inspector = $('#inspector');
+  if (!inspector || inspector.hidden) return;
+  inspector.classList.remove('open');
+  $('#inspector-backdrop').classList.remove('open');
+  state.inspectorTimer = setTimeout(() => {
+    inspector.hidden = true;
+    $('#inspector-backdrop').hidden = true;
+    $('#inspector-body').innerHTML = '';
+    syncBodyLock();
+  }, reduceMotion.matches ? 0 : 320);
+  if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
+}
+
+function openAgent(id) {
+  const agent = agentById(id);
+  if (!agent) return toast('Agent record is no longer available.');
+  openInspector(renderAgentDetail(agent));
+}
+
+function projectedTask(id) {
+  for (const agent of state.data?.botCity?.agents || []) {
+    const rows = [agent.currentTask, ...(agent.recentTasks || [])].filter(Boolean);
+    const task = rows.find((row) => row.id === id);
+    if (task) return { task, agent };
+  }
+  return null;
+}
+
+function openTask(id) {
+  const task = (state.data.tasks?.tasks || []).find((row) => row.id === id);
+  if (task) return openInspector(renderTaskDetail(task));
+  const projected = projectedTask(id);
+  if (projected) {
+    const { task: summary, agent } = projected;
+    openInspector(`
+      <p class="detail-kicker">${esc(agent.name)} · ${esc(statusMeta(summary.status).label)}</p>
+      <div class="detail-head"><span class="glyph">${icon('tasks')}</span><div><h2 id="inspector-title">${esc(summary.title)}</h2><p>Stored task summary</p></div></div>
+      <p class="detail-copy">This task sits inside the 100-task Bot City window but outside the 30 newest Task Center records. Output and approval detail are not loaded for this record, so nothing is inferred here.</p>
+      <section class="detail-section"><h3>State</h3><div class="detail-grid">
+        <div class="detail-field"><span>Status</span><strong>${statusDot(summary.status)}${esc(statusMeta(summary.status).label)}</strong></div>
+        <div class="detail-field"><span>Specialist</span><strong>${esc(agent.name)}</strong></div>
+        <div class="detail-field"><span>Created</span><strong>${esc(date(summary.createdAt || summary.created_at))}</strong></div>
+        <div class="detail-field"><span>Updated</span><strong>${esc(date(summary.updatedAt || summary.updated_at))}</strong></div>
+      </div></section>
+      <p class="section-note">Open Task center for the newest execution records.</p>`);
+    return;
+  }
+  toast('Task record is no longer available.');
 }
 
 function renderAgentDetail(agent) {
-  const raw = (state.data.agentsRaw.agents || []).find((row) => row.id === agent.id);
+  const raw = (state.data.agentsRaw?.agents || []).find((row) => row.id === agent.id);
   const usage = state.data.usage && !state.data.usage.__unavailable ? state.data.usage.usage || [] : [];
   const agentUsage = usage.filter((row) => row.agent_id === agent.id);
   const tokens = agentUsage.reduce((sum, row) => sum + Number(row.total_tokens || 0), 0);
-  const ai = state.data.ai.ai || {};
-  const config = raw?.config_json || '{}';
-  const department = agentDepartment(agent.key);
+  const ai = state.data.ai?.ai || {};
+  const department = departmentFor(agent.key);
+  const meta = statusMeta(agent.status);
   return `
-    <p class="detail-kicker">${esc(agent.key)} <span>·</span> ${esc(department.name)} <span>·</span> ${esc(statusLabel(agent.status))}</p>
-    <div class="detail-head"><span class="agent-glyph">${esc(agent.key.slice(0, 2).toUpperCase())}</span><div><h2 id="inspector-title">${esc(agent.name)}</h2><p>${esc(agent.role)}</p></div></div>
-    <p class="detail-copy" style="margin-top:14px">${esc(agent.role)}. This record is stored in the tenant agent registry and projected through Bot City.</p>
-    <div class="detail-section"><h3>State</h3><div class="detail-grid"><div class="detail-field"><span>Status</span><strong><span class="status-dot ${statusClass(agent.status)}"></span> ${esc(statusLabel(agent.status))}</strong></div><div class="detail-field"><span>Available</span><strong>${agent.available ? 'yes' : 'no'}</strong></div><div class="detail-field"><span>Stored enabled</span><strong>${agent.storedEnabled ? 'yes' : 'no'}</strong></div><div class="detail-field"><span>Policy paused</span><strong>${agent.policyDisabled ? 'yes' : 'no'}</strong></div><div class="detail-field"><span>Tasks in window</span><strong>${number(agent.taskCountInWindow)}</strong></div><div class="detail-field"><span>Failures / rejections</span><strong>${number(agent.recentFailedExecutions)} / ${number(agent.recentRejectedApprovals)}</strong></div></div></div>
-    <div class="detail-section"><h3>Current work</h3>${agent.currentTask ? `<button class="list-row" type="button" data-task="${esc(agent.currentTask.id)}"><span class="kind-dot ${agent.currentTask.status === 'needs_approval' ? 'approval' : ''}"></span><span class="list-main"><span class="list-title">${esc(agent.currentTask.title)}</span><span class="list-sub"><span>${esc(statusLabel(agent.currentTask.status))}</span><span class="sep">·</span><span>${esc(date(agent.currentTask.updated_at || agent.currentTask.created_at))}</span></span></span></button>` : `<div class="small-empty">No active task in the current projection.</div>`}</div>
-    <div class="detail-section"><h3>Capabilities</h3><div class="tag-list">${(agent.capabilities || []).map((capability) => `<span class="tag">${esc(capability)}</span>`).join('') || '<span class="tag">None declared</span>'}</div></div>
-    <div class="detail-section"><h3>Permissions</h3><div class="tag-list">${(agent.permissions || []).map((permission) => `<span class="tag">${esc(permission)}</span>`).join('') || '<span class="tag">None declared</span>'}</div></div>
-    <div class="detail-section"><h3>Recent tasks</h3>${(agent.recentTasks || []).length ? `<div class="detail-list">${agent.recentTasks.map((task) => `<button class="detail-list-row" type="button" data-task="${esc(task.id)}"><span>${esc(task.title)}</span><b>${esc(statusLabel(task.status))}</b></button>`).join('')}</div>` : `<div class="small-empty">No recent task rows for this agent.</div>`}</div>
-    <div class="detail-section"><h3>Runtime</h3><div class="detail-grid"><div class="detail-field"><span>Provider</span><strong>${esc(ai.provider || 'not configured')}</strong></div><div class="detail-field"><span>Model</span><strong>${esc(ai.model || '—')}</strong></div><div class="detail-field"><span>Usage rows</span><strong>${agentUsage.length}</strong></div><div class="detail-field"><span>Tokens</span><strong>${number(tokens)}</strong></div></div></div>
-    <div class="detail-section"><h3>Stored configuration</h3><pre class="code-block">${esc(config)}</pre></div>
-    <div class="notice warning" style="margin-top:18px">${icon('alert')} Agent controls are read-only. The backend exposes no enable, disable, configuration or permission-change endpoint.</div>`;
+    <p class="detail-kicker">${esc(agent.key)} · ${esc(department.name)} · ${esc(meta.label)}</p>
+    <div class="detail-head">${agentGlyph(agent)}<div><h2 id="inspector-title">${esc(agent.name)}</h2><p>${esc(agent.role || 'Specialist')}</p></div></div>
+    <p class="detail-copy">Stored tenant agent record, projected through Bot City. Status comes from enabled state, server policy and the newest stored tasks.</p>
+    <section class="detail-section"><h3>State</h3><div class="detail-grid">
+      <div class="detail-field"><span>Status</span><strong>${statusDot(agent.status)}${esc(meta.label)}</strong></div>
+      <div class="detail-field"><span>Available</span><strong>${agent.available ? 'yes' : 'no'}</strong></div>
+      <div class="detail-field"><span>Stored enabled</span><strong>${agent.storedEnabled ? 'yes' : 'no'}</strong></div>
+      <div class="detail-field"><span>Policy paused</span><strong>${agent.policyDisabled ? 'yes' : 'no'}</strong></div>
+      <div class="detail-field"><span>Tasks in window</span><strong>${number(agent.taskCountInWindow)}</strong></div>
+      <div class="detail-field"><span>Failures / rejections</span><strong>${number(agent.recentFailedExecutions)} / ${number(agent.recentRejectedApprovals)}</strong></div>
+    </div></section>
+    <section class="detail-section"><h3>Current work</h3>
+      ${agent.currentTask ? `<div class="detail-list"><button class="detail-list-row" type="button" data-task="${esc(agent.currentTask.id)}"><span>${esc(agent.currentTask.title)}</span><b>${esc(statusMeta(agent.currentTask.status).label)}</b></button></div>` : '<div class="small-empty">No active task in the current projection.</div>'}
+    </section>
+    <section class="detail-section"><h3>Capabilities</h3><div class="tag-list">${(agent.capabilities || []).map((value) => `<span class="tag">${esc(value)}</span>`).join('') || '<span class="tag">None declared</span>'}</div></section>
+    <section class="detail-section"><h3>Permissions</h3><div class="tag-list">${(agent.permissions || []).map((value) => `<span class="tag">${esc(value)}</span>`).join('') || '<span class="tag">None declared</span>'}</div></section>
+    <section class="detail-section"><h3>Recent tasks</h3>${(agent.recentTasks || []).length ? `<div class="detail-list">${agent.recentTasks.map((task) => `<button class="detail-list-row" type="button" data-task="${esc(task.id)}"><span>${esc(task.title)}</span><b>${esc(statusMeta(task.status).label)}</b></button>`).join('')}</div>` : '<div class="small-empty">No recent task rows for this specialist.</div>'}</section>
+    <section class="detail-section"><h3>Runtime</h3><div class="detail-grid">
+      <div class="detail-field"><span>Provider</span><strong>${esc(providerLabel(ai.provider))}</strong></div>
+      <div class="detail-field"><span>Model</span><strong>${esc(short(ai.model || '—', 22))}</strong></div>
+      <div class="detail-field"><span>Usage rows</span><strong>${agentUsage.length}</strong></div>
+      <div class="detail-field"><span>Tokens</span><strong>${number(tokens)}</strong></div>
+    </div><p class="chart-caption">Every specialist shares the runtime model. No per-agent model is exposed by the backend.</p></section>
+    <section class="detail-section"><h3>Stored configuration</h3><pre class="code-block">${esc(raw?.config_json || '{}')}</pre></section>
+    <div style="margin-top:18px">${notice('Agent controls are read-only. The backend exposes no enable, disable or configuration endpoint.', 'warning', 'lock')}</div>`;
 }
 
 function renderTaskDetail(task) {
@@ -716,45 +1759,21 @@ function renderTaskDetail(task) {
     try { approval = JSON.parse(task.approval_json); } catch { approval = null; }
   }
   return `
-    <p class="detail-kicker">task <span>·</span> ${esc(task.id)}</p>
-    <div class="detail-head"><span class="agent-glyph">${esc((taskAgentName(task) || '?').slice(0, 2).toUpperCase())}</span><div><h2 id="inspector-title">${esc(task.title || 'Untitled task')}</h2><p>${esc(taskAgentName(task))} · ${esc(statusLabel(task.status))}</p></div></div>
-    <div class="detail-section"><h3>Record</h3><div class="detail-grid"><div class="detail-field"><span>Status</span><strong>${esc(statusLabel(task.status))}</strong></div><div class="detail-field"><span>Created</span><strong>${esc(date(task.created_at))}</strong></div><div class="detail-field"><span>Updated</span><strong>${esc(date(task.updated_at || task.created_at))}</strong></div><div class="detail-field"><span>Approval</span><strong>${task.status === 'needs_approval' ? 'required' : approval ? 'recorded' : 'not required'}</strong></div></div></div>
-    <div class="detail-section"><h3>Output</h3><pre class="code-block">${esc(task.output || 'No output recorded.')}</pre></div>
-    ${approval ? `<div class="detail-section"><h3>Approval context</h3><pre class="code-block">${esc(JSON.stringify(approval, null, 2))}</pre></div>` : ''}
-    ${task.status === 'needs_approval' && isOwner() ? `<div class="detail-actions"><button class="button primary" type="button" data-decision="approve" data-task="${esc(task.id)}">Approve task</button><button class="button danger" type="button" data-decision="reject" data-task="${esc(task.id)}">Reject task</button></div><p class="section-note" style="margin-top:8px">Rejecting closes the task as failed. The decision is audited.</p>` : task.status === 'needs_approval' ? `<div class="notice warning">${icon('alert')} Only the business owner can decide this approval.</div>` : ''}
-    <div class="notice" style="margin-top:18px">${icon('alert')} The task list has no detail endpoint. This inspector uses the documented list fields and stores no task content outside the current session.</div>`;
+    <p class="detail-kicker">task · ${esc(task.id)}</p>
+    <div class="detail-head"><span class="glyph">${icon('tasks')}</span><div><h2 id="inspector-title">${esc(task.title || 'Untitled task')}</h2><p>${esc(taskAgentName(task))} · ${esc(statusMeta(task.status).label)}</p></div></div>
+    <section class="detail-section"><h3>Record</h3><div class="detail-grid">
+      <div class="detail-field"><span>Status</span><strong>${statusDot(task.status)}${esc(statusMeta(task.status).label)}</strong></div>
+      <div class="detail-field"><span>Created</span><strong>${esc(date(task.created_at))}</strong></div>
+      <div class="detail-field"><span>Updated</span><strong>${esc(date(task.updated_at || task.created_at))}</strong></div>
+      <div class="detail-field"><span>Approval</span><strong>${task.status === 'needs_approval' ? 'required' : approval ? 'recorded' : 'not required'}</strong></div>
+    </div></section>
+    <section class="detail-section"><h3>Output</h3><pre class="code-block">${esc(task.output || 'No output recorded.')}</pre></section>
+    ${approval ? `<section class="detail-section"><h3>Approval context</h3><pre class="code-block">${esc(JSON.stringify(approval, null, 2))}</pre></section>` : ''}
+    ${task.status === 'needs_approval' && isOwner() ? `<div class="detail-actions"><button class="button primary" type="button" data-decision="approve" data-task="${esc(task.id)}">Approve task</button><button class="button danger" type="button" data-decision="reject" data-task="${esc(task.id)}">Reject task</button></div><p class="section-note" style="margin-top:8px">Rejecting closes the task as failed. The decision is audited.</p>` : task.status === 'needs_approval' ? notice('Only the business owner can decide this approval.', 'warning', 'lock') : ''}
+    <div style="margin-top:18px">${notice('The task list has no detail endpoint. This inspector uses the documented list fields and keeps no task content outside the session.', '', 'lock')}</div>`;
 }
 
-function openInspector(html) {
-  lastFocus = document.activeElement;
-  $('#inspector-body').innerHTML = html;
-  $('#inspector').hidden = false;
-  $('#inspector-backdrop').hidden = false;
-  setTimeout(() => $('#close-inspector').focus(), 30);
-}
-function closeInspector() {
-  $('#inspector').hidden = true;
-  $('#inspector-backdrop').hidden = true;
-  $('#inspector-body').innerHTML = '';
-  if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
-}
-function openAgent(id) {
-  const agent = agentById(id);
-  if (!agent) return toast('Agent record is no longer available.');
-  state.selectedAgent = id;
-  openInspector(renderAgentDetail(agent));
-  const row = $(`.agent-row[data-agent="${id}"]`);
-  if (row) { $$('.agent-row').forEach((item) => item.classList.remove('selected')); row.classList.add('selected'); }
-  const node = $(`.agent-node[data-agent="${id}"]`);
-  if (node) { $$('.agent-node').forEach((item) => item.classList.remove('selected')); node.classList.add('selected'); }
-}
-function openTask(id) {
-  const task = (state.data.tasks.tasks || []).find((row) => row.id === id);
-  if (!task) return toast('Task record is no longer available.');
-  state.selectedTask = id;
-  openInspector(renderTaskDetail(task));
-}
-
+/* — Actions — */
 async function decideTask(id, decision) {
   const buttons = $$(`[data-task="${id}"][data-decision]`);
   buttons.forEach((button) => { button.disabled = true; });
@@ -774,11 +1793,12 @@ async function decideTask(id, decision) {
 }
 
 async function submitCommand(form) {
-  const ai = state.data.ai.ai || {};
+  const ai = state.data.ai?.ai || {};
   if (!ai.configured) return toast('The AI runtime is not connected. No task was created.');
   const prompt = $('#command-prompt').value.trim();
   const agentKey = $('#command-agent').value;
   if (!prompt) return toast('Add a directive before queueing it.');
+  if (!agentKey) return toast('No enabled specialist is available.');
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   button.textContent = 'Queueing…';
@@ -833,9 +1853,21 @@ async function submitAuth(event) {
   event.preventDefault();
   if (state.busy) return;
   const register = state.authMode === 'register';
+  const email = $('#auth-email').value.trim();
+  const password = $('#auth-password').value;
+  const name = $('#auth-name').value.trim();
+  const businessName = $('#auth-business').value.trim();
   const error = $('#auth-error');
+  const fail = (message) => { error.textContent = message; error.hidden = false; };
   error.hidden = true;
-  const payload = { email: $('#auth-email').value.trim(), password: $('#auth-password').value, ...(register ? { name: $('#auth-name').value.trim(), businessName: $('#auth-business').value.trim(), industry: $('#auth-industry').value } : {}) };
+  if (!email) return fail('Add your email address.');
+  if (!password) return fail('Add your password.');
+  if (register && password.length < 12) return fail('Use at least 12 characters for the password.');
+  if (register && !name) return fail('Add your name.');
+  if (register && !businessName) return fail('Add the business name.');
+  const payload = register
+    ? { email, password, name, businessName, industry: $('#auth-industry').value }
+    : { email, password };
   state.busy = true;
   const button = $('#auth-submit');
   button.disabled = true;
@@ -845,99 +1877,163 @@ async function submitAuth(event) {
     state.me = me;
     if (!me.activeBusiness) showOnboarding();
     else await loadWorkspace();
-  } catch (err) { error.textContent = err.message; error.hidden = false; }
-  finally { state.busy = false; button.disabled = false; button.textContent = register ? 'Create workspace' : 'Sign in'; }
+  } catch (err) {
+    fail(err.message);
+  } finally {
+    state.busy = false;
+    button.disabled = false;
+    button.textContent = register ? 'Create workspace' : 'Sign in';
+  }
 }
 
 async function submitOnboard(event) {
   event.preventDefault();
-  const form = event.target;
   const button = $('#onboard-submit');
   const error = $('#onboard-error');
+  const businessName = $('#onboard-business').value.trim();
   error.hidden = true;
+  if (!businessName) {
+    error.textContent = 'Add the business name.';
+    error.hidden = false;
+    return;
+  }
   button.disabled = true;
   try {
-    await api('/api/business/onboard', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken }, body: JSON.stringify({ businessName: $('#onboard-business').value.trim(), industry: $('#onboard-industry').value }) });
+    await api('/api/business/onboard', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ businessName, industry: $('#onboard-industry').value })
+    });
     state.me = await api('/api/auth/me');
     await loadWorkspace();
-  } catch (err) { error.textContent = err.message; error.hidden = false; }
-  finally { button.disabled = false; }
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function signOut() {
-  try { await api('/api/auth/logout', { method: 'POST', headers: { 'x-csrf-token': state.me?.csrfToken || '' } }); } catch { /* local session may already be gone */ }
-  state.me = null; state.data = null; state.selectedAgent = null; state.selectedTask = null;
-  closeInspector(); showAuth('login');
+  try { await api('/api/auth/logout', { method: 'POST', headers: { 'x-csrf-token': state.me?.csrfToken || '' } }); } catch { /* the local session may already be gone */ }
+  state.me = null;
+  state.data = null;
+  state.hasRendered = false;
+  state.counted = new Set();
+  state.lastSync = null;
+  closeInspector();
+  showAuth('login');
 }
 
 async function refresh() {
   const button = $('#refresh');
-  if (button.disabled) return;
+  if (!button || button.disabled) return;
   button.disabled = true;
   button.textContent = 'Refreshing…';
-  try { if (!state.me?.activeBusiness) await loadPlatformWorkspace(); else await loadWorkspace(); toast('Workspace refreshed.'); }
-  catch (error) { $('#error-banner').hidden = false; $('#error-text').textContent = error.message; }
-  finally { button.disabled = false; button.textContent = 'Refresh'; }
+  try {
+    const loaded = state.me?.activeBusiness ? await loadWorkspace() : (await loadPlatformWorkspace(), true);
+    if (loaded === false) {
+      toast('Workspace could not be refreshed.', 'bad');
+      return;
+    }
+    toast('Workspace refreshed.');
+  } catch (error) {
+    $('#error-banner').hidden = false;
+    $('#error-text').textContent = error.message;
+  } finally {
+    button.disabled = false;
+    button.innerHTML = `${icon('refresh')} Refresh`;
+  }
 }
 
+/* — Events — */
 function init() {
   $('#open-nav').innerHTML = icon('menu');
+  $('#open-nav').setAttribute('aria-expanded', 'false');
   $('#close-nav').innerHTML = icon('close');
   $('#close-inspector').innerHTML = icon('close');
   $('#signout').innerHTML = icon('logout');
   $('#refresh').innerHTML = `${icon('refresh')} Refresh`;
   setAuthMode('login');
-  $$('.auth-tab').forEach((tab) => tab.addEventListener('click', () => setAuthMode(tab.dataset.authMode)));
+
+  $$('.segment').forEach((tab) => tab.addEventListener('click', () => setAuthMode(tab.dataset.authMode)));
   $('#auth-form').addEventListener('submit', submitAuth);
   $('#onboard-form').addEventListener('submit', submitOnboard);
   $('#onboard-signout').addEventListener('click', signOut);
   $('#open-nav').addEventListener('click', openNav);
-  $('#close-nav').addEventListener('click', closeNav);
+  $('#close-nav').addEventListener('click', () => closeNav());
+  $('#nav-scrim').addEventListener('click', () => closeNav());
   $('#refresh').addEventListener('click', refresh);
   $('#signout').addEventListener('click', signOut);
   $('#retry').addEventListener('click', refresh);
   $('#close-inspector').addEventListener('click', closeInspector);
   $('#inspector-backdrop').addEventListener('click', closeInspector);
+
   document.addEventListener('click', (event) => {
-    if (event.target === $('#app') && $('#app').classList.contains('nav-open')) { closeNav(); return; }
-    const route = event.target.closest('[data-route]');
-    if (route) { event.preventDefault(); navigate(route.dataset.route); return; }
-    const decision = event.target.closest('[data-decision]');
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const decision = target.closest('[data-decision]');
     if (decision) { event.preventDefault(); decideTask(decision.dataset.task, decision.dataset.decision); return; }
-    const agent = event.target.closest('[data-agent]');
+    const route = target.closest('[data-route]');
+    if (route) { event.preventDefault(); navigate(route.dataset.route); return; }
+    const agent = target.closest('[data-agent]');
     if (agent) { event.preventDefault(); openAgent(agent.dataset.agent); return; }
-    const task = event.target.closest('[data-task]');
+    const task = target.closest('[data-task]');
     if (task) { event.preventDefault(); openTask(task.dataset.task); return; }
-    const department = event.target.closest('[data-department]');
+    const department = target.closest('[data-department]');
     if (department) {
       state.selectedDepartment = department.dataset.department;
       renderPage();
-      closeInspector();
-      if (window.matchMedia('(max-width: 900px)').matches) requestAnimationFrame(() => $('#department-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+      if (window.matchMedia('(max-width: 960px)').matches) requestAnimationFrame(() => $('.grid-main > .stack')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
       return;
     }
-    const businessStatus = event.target.closest('[data-business-status]');
-    if (businessStatus) { event.preventDefault(); setBusinessStatus(businessStatus.dataset.business, businessStatus.dataset.businessStatus); return; }
+    const businessStatus = target.closest('[data-business-status]');
+    if (businessStatus) { event.preventDefault(); setBusinessStatus(businessStatus.dataset.business, businessStatus.dataset.businessStatus); }
   });
+
   $('#view').addEventListener('submit', (event) => {
     if (event.target.id === 'command-form') { event.preventDefault(); submitCommand(event.target); }
     if (event.target.id === 'team-form') { event.preventDefault(); submitTeam(event.target); }
     if (event.target.id === 'settings-form') { event.preventDefault(); submitSettings(event.target); }
   });
+
   $('#view').addEventListener('input', (event) => {
     if (event.target.id === 'agent-search') applyAgentFilters();
     if (event.target.id === 'task-search') applyTaskFilters();
   });
+
   $('#view').addEventListener('change', (event) => {
     if (['agent-status', 'agent-dept'].includes(event.target.id)) applyAgentFilters();
     if (event.target.id === 'task-status') applyTaskFilters();
     if (event.target.id === 'activity-kind') applyActivityFilter();
   });
-  window.addEventListener('hashchange', () => { renderPage(); closeNav(); });
-  window.addEventListener('resize', () => { if (state.route === 'bot-city') drawCityLinks(); });
+
+  window.addEventListener('hashchange', () => {
+    renderPage();
+    closeNav({ restoreFocus: false });
+  });
+
+  let resizeFrame = 0;
+  window.addEventListener('resize', () => {
+    if (state.route !== 'agents' || resizeFrame) return;
+    resizeFrame = requestAnimationFrame(() => {
+      layoutNetwork();
+      resizeFrame = 0;
+    });
+  });
+
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') { closeInspector(); closeNav(); return; }
-    if (event.key === 'Tab' && !$('#inspector').hidden) {
+    if (event.key === 'Escape') {
+      if ($('#inspector') && !$('#inspector').hidden) closeInspector();
+      else closeNav();
+      return;
+    }
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && event.target.id === 'command-prompt' && state.route === 'command') {
+      event.preventDefault();
+      $('#command-form')?.requestSubmit();
+      return;
+    }
+    if (event.key === 'Tab' && $('#inspector') && !$('#inspector').hidden) {
       const focusables = $$('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])', $('#inspector')).filter((element) => !element.disabled && element.offsetParent !== null);
       if (!focusables.length) return;
       const first = focusables[0];
@@ -955,6 +2051,7 @@ function init() {
     if (row.dataset.agent) openAgent(row.dataset.agent);
     else openTask(row.dataset.task);
   });
+
   bootstrap();
 }
 

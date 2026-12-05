@@ -30,4 +30,4 @@ const artifact = join(outdir, "worker.js");
 const size = statSync(artifact).size;
 console.log(`Backend bundle: ${artifact}`);
 console.log(`Size: ${(size / 1024).toFixed(1)} KiB`);
-console.log("No frontend assets were built.");
+console.log("Frontend assets are served from deploy/os and are not part of this backend bundle.");

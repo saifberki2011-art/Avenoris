@@ -1,4 +1,3 @@
-This directory intentionally contains no frontend assets.
-It exists so an authorized Worker-only deployment replaces legacy uploaded
-frontend assets instead of preserving them. The Avenoris frontend is maintained
-in a separate project.
+This directory is a legacy sentinel and is no longer referenced by
+sites.manifest.json. The Avenoris product client is in deploy/os and is
+deployed as same-origin static assets beside the Worker.

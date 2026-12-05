@@ -1,14 +1,20 @@
-# Avenoris Backend
+# Avenoris
 
-Avenoris is a **backend-first AI Operating System**. This repository contains the
-Avenoris brain only: the API Worker, the multi-tenant account system, the AI
-Engine, the seven agent profiles, task and approval handling, D1 persistence and
-the Bot City data contract.
+Avenoris is an AI Operating System for a business workspace. This repository
+contains the complete product surface: the same-origin Avenoris OS client and the
+multi-tenant API Worker that owns authentication, tenancy, agents, tasks,
+approvals, AI execution, D1 persistence and the read-only Bot City projection.
 
-The old React website, marketing site, dashboards, demo fixtures and frontend
-design system have been removed from the active application. A new frontend is
-being built independently and must use the authenticated API contract in
-[`docs/AVENORIS-BACKEND-API.md`](docs/AVENORIS-BACKEND-API.md).
+The product client lives in [`deploy/os/`](deploy/os/). It is a dependency-free
+vanilla HTML/CSS/JavaScript application with self-hosted Geist and Geist Mono
+fonts. It talks only to the authenticated API on its own origin and never holds
+provider credentials, D1 access or a business ID used for tenant selection.
+
+The previous React/Vite website and design system were removed during the
+backend separation. The current client is not that frontend restored; it is a
+new, light, same-origin interface built against the preserved API contract in
+[`docs/AVENORIS-BACKEND-API.md`](docs/AVENORIS-BACKEND-API.md). The old frontend
+remains available only in the backup described below.
 
 ## What is preserved
 
@@ -27,44 +33,60 @@ being built independently and must use the authenticated API contract in
 - A read-only `/api/business/bot-city` projection based on real stored agent and
   task data. It does not invent movement, conversations, progress or activity.
 
+## Product client
+
+Routes: Mission control, Agent center, Bot City, Departments, Task center,
+Approvals, Workflows, Integrations, AI engine, Usage and costs, Analytics,
+Activity, Team, Settings, Shared memory, and the platform-owner-only Agency
+center.
+
+The client renders only backend data. It distinguishes configured from
+unconfigured AI, verified from unverified integration rows, and real task
+records from empty states. It does not simulate agent activity, connections,
+progress or workflow execution. Motion is native CSS/SVG plus View Transitions,
+with a reduced-motion path and no animation dependency.
+
 ## Run locally
 
 Requirements: Bun (the Freebuff desktop runtime provides it) and no credentials.
 
 ```bash
-bun run dev
+PORT=8787 bun run dev
 ```
 
 The server listens on `http://127.0.0.1:8787` and uses an **in-memory** SQLite D1
 adapter with the real migration applied. Data disappears when it stops. It
 prints:
 
+- `http://127.0.0.1:8787/os/` — the product client (register a local workspace)
 - `http://127.0.0.1:8787/dashboard` — local inspection dashboard (create a
   fresh in-memory workspace; **Owner data** shows and downloads every record the
   session can read as JSON, without passwords, sessions, CSRF tokens or provider
   secrets)
-- `http://127.0.0.1:8787/api/health` — backend-only status
+- `http://127.0.0.1:8787/api/health` — runtime status
 - `http://127.0.0.1:8787/api/ai/status` — provider/model/agent diagnostics
 - `http://127.0.0.1:8787/docs/AVENORIS-BACKEND-API.md` — the API contract
 
-No external AI provider is called and no AI key is required. The account API can
-be exercised locally with a real registration and cookie session. The local
-harness is a developer tool, not a product frontend and not a deployment target.
+No external AI provider is called and no AI key is required. The local harness
+is a developer environment; `/os/` is the product client and `/dashboard` is a
+local inspection tool. Neither is a deployment target.
 
 ## Verification
 
 ```bash
-bun run check:tenant   # 124 tenant, auth, approval, Bot City and isolation checks
-bun run check:ai       # AI engine, allowlist, limits, approval and telemetry checks
-bun run typecheck      # backend integrity + Worker graph (no TypeScript source remains)
-bun run build          # bundles the backend Worker graph to build/worker.js
-bun run check:dashboard # starts the local dashboard and checks its HTTP surface
+bun run check:tenant    # 124 tenant, auth, approval, Bot City and isolation checks
+bun run check:ai        # AI engine, allowlist, limits, approval and telemetry checks
+bun run typecheck       # backend integrity + Worker graph
+bun run build           # bundles the backend Worker graph to build/worker.js
+bun run check:dashboard # local dashboard HTTP/secondary smoke check
+bun deploy/check-unslop.mjs          # design-system and UI hygiene checks
+bun build deploy/os/app.js --target=browser   # browser bundle syntax/target check
+bun run build:deploy                 # bundled Worker + /os assets under build/deploy
 ```
 
-`typecheck` is intentionally an integrity check rather than a TypeScript
-compiler run: the removed frontend was the only TypeScript source in the active
-tree. It verifies the preserved schema, agents, route handlers, frontend
-independence and that the Worker modules bundle.
+`typecheck` is an integrity check rather than a TypeScript compiler run: the
+active application has no TypeScript source. It verifies the preserved schema,
+agents, route handlers, frontend independence and that the Worker modules bundle.
 
 Optional live smoke test against an existing backend origin:
 
@@ -76,27 +98,29 @@ bun deploy/check-live.mjs https://your-backend.example
 
 ```
 deploy/
+  os/                       Avenoris OS client (index.html, app.css, app.js, fonts)
   worker.js                 Worker entry, AI Engine, seven agent definitions
   tenant/auth.js            sessions, PBKDF2, CSRF, origin and validation
   tenant/routes.js          authenticated API handlers
   tenant/bot-city.js        read-only Bot City projection (real stored data)
   tenant/store.js           tenant-scoped D1 access layer
   tenant/local-d1.mjs       shared local SQLite D1 adapter (dev/tests only)
-  empty-assets/             non-frontend sentinel for backend-only deploys
+  empty-assets/             legacy sentinel, no longer used by the manifest
   db/migrations/            preserved D1 schema
-  check-tenant.mjs           tenant/auth/API integration checks
+  check-tenant.mjs          tenant/auth/API integration checks
   check-ai.mjs              AI Engine checks
   check-backend.mjs         backend integrity/typecheck
-  check-dashboard.mjs       local dashboard HTTP/secondary smoke check
+  check-dashboard.mjs       local dashboard HTTP smoke check
+  check-unslop.mjs          UI/design checks
   build-backend.mjs         backend ESM bundle
-  dev-server.mjs            local in-memory backend harness
+  dev-server.mjs            local in-memory server and static asset host
   dev-dashboard.html        local-only inspection dashboard (not deployed)
-  check-live.mjs            backend-only live smoke test
+  check-live.mjs            live smoke test
 docs/
   AVENORIS-BACKEND-API.md   frontend contract
   MULTITENANT.md            preserved tenant notes
   AI-ENGINE.md              preserved engine notes
-sites.manifest.json         Worker-only manifest (empty assets, SPA disabled)
+sites.manifest.json         points at build/deploy after `bun run build:deploy`
 ```
 
 ## Security boundaries
@@ -108,9 +132,10 @@ sites.manifest.json         Worker-only manifest (empty assets, SPA disabled)
 - AI provider credentials, D1 access and system prompts remain server-side.
 - Approval gates and tenant isolation are enforced by the Worker and covered by
   the checks above.
-- There is no permissive CORS configuration. A separately hosted frontend must
-  use the same public origin through a controlled proxy or a reviewed auth/CORS
-  change; it must not weaken these controls.
+- The Agency center is rendered only for `platform_owner`; the Worker enforces
+  the same boundary server-side. Hiding navigation is not the access control.
+- There is no permissive CORS configuration. The client is served from the same
+  public origin as the API.
 
 ## Backup
 
@@ -127,12 +152,19 @@ the archive. Restoring that archive restores the old frontend as well.
 
 ## Deployment
 
-This task did **not** deploy, publish, migrate remote D1 or change production
-configuration. `sites.manifest.json` now describes a Worker-only deployment
-with no SPA fallback and an `assetsDirectory` containing only a non-frontend
-sentinel; an authorized deployment would therefore remove previously uploaded
-frontend assets rather than silently preserving them. The currently deployed old site remains online
-until that deployment or an explicit unpublish.
+Build the deployable artifact first:
 
-Any deployment would still require explicit authorization and the normal
-secret/migration review.
+```bash
+bun run build:deploy
+```
+
+That writes one self-contained `build/deploy/worker.js` (Browser/Workers target,
+no bare imports), `build/deploy/public/os/*` and a root redirect. The checked-in
+`sites.manifest.json` points at those generated paths, so deploy with that
+manifest after the build. The Worker itself has no `env.ASSETS` dependency; the
+hosting platform serves the client files on the same origin. No production
+deployment, remote D1 migration or production configuration change was performed
+from this workspace. The site at `avenoris-j8aoy3.freebuff.site` is owned by a
+different Freebuff account and is not in this workspace's Sites list, so it
+cannot be published from here. Any authorized deployment still needs the normal
+secret and migration review.

@@ -24,6 +24,10 @@ const osDir = fileURLToPath(new URL("./os/", import.meta.url));
 const osAssets = new Map([
   ["/os/app.css", "app.css"],
   ["/os/app.js", "app.js"],
+  ["/os/favicon.svg", "favicon.svg"],
+  ["/os/fonts/geist-latin.woff2", "fonts/geist-latin.woff2"],
+  ["/os/fonts/geist-mono-latin.woff2", "fonts/geist-mono-latin.woff2"],
+  ["/os/fonts/OFL.txt", "fonts/OFL.txt"],
 ]);
 const env = {
   DB: db,
@@ -67,7 +71,15 @@ const server = Bun.serve({
 
     if (request.method === "GET" && osAssets.has(url.pathname)) {
       const file = osAssets.get(url.pathname);
-      const type = file.endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8";
+      const type = file.endsWith(".css")
+        ? "text/css; charset=utf-8"
+        : file.endsWith(".woff2")
+          ? "font/woff2"
+          : file.endsWith(".svg")
+            ? "image/svg+xml"
+          : file.endsWith(".js")
+            ? "text/javascript; charset=utf-8"
+            : "text/plain; charset=utf-8";
       return new Response(Bun.file(`${osDir}${file}`), {
         headers: { "content-type": type, "cache-control": "no-store" },
       });

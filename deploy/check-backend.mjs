@@ -113,19 +113,32 @@ ok(
 );
 ok((worker.match(/systemPrompt:/g) ?? []).length === 7, "Worker defines all seven agent system prompts");
 const manifest = JSON.parse(readFileSync(join(root, "sites.manifest.json"), "utf8"));
-const emptyAssets = manifest.assetsDirectory
-  ? join(root, manifest.assetsDirectory)
-  : null;
-const assetEntries = emptyAssets && existsSync(emptyAssets) ? readdirSync(emptyAssets) : [];
+const frontendDir = join(root, "deploy/os");
+const requiredFrontendFiles = [
+  "index.html",
+  "app.css",
+  "app.js",
+  "favicon.svg",
+  "fonts/geist-latin.woff2",
+  "fonts/geist-mono-latin.woff2",
+];
 ok(
-  assetEntries.length === 1 &&
-    assetEntries[0] === "README.txt" &&
-    manifest.spa !== true,
-  "deployment manifest replaces legacy assets with a non-frontend sentinel and has no SPA fallback",
+  manifest.assetsDirectory === "./build/deploy/public" &&
+    requiredFrontendFiles.every((file) => existsSync(join(frontendDir, file))),
+  "deployment manifest includes the complete product frontend",
+);
+const frontendHtml = readFileSync(join(root, "deploy/os/index.html"), "utf8");
+const frontendClient = readFileSync(join(root, "deploy/os/app.js"), "utf8");
+ok(
+  !/https?:\/\//i.test(frontendHtml) &&
+    !/api\/ai\/execute/.test(frontendClient),
+  "frontend uses same-origin assets and the authenticated business AI route only",
 );
 ok(
-  manifest.modules?.some((module) => module.path === "./deploy/tenant/bot-city.js"),
-  "deployment manifest includes the Bot City module",
+  manifest.modules?.length === 1 &&
+    manifest.modules[0].path === "./build/deploy/worker.js" &&
+    existsSync(join(root, "deploy/build-deploy.mjs")),
+  "deployment manifest uses one bundled Worker with Bot City included",
 );
 
 const build = await Bun.build({

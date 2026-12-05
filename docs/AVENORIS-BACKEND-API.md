@@ -1,15 +1,16 @@
 # Avenoris Backend API
 
-**Status:** backend-only contract  
-**Audience:** the independent Avenoris frontend and backend maintainers  
+**Status:** same-origin product contract  
+**Audience:** Avenoris client and backend maintainers  
 **Base URL:** `APP_ORIGIN` (for example `https://app.avenoris.example`)  
 **API style:** JSON over HTTPS, same-origin session authentication  
-**Last updated:** 3 December 2026
+**Last updated:** 5 December 2026
 
-This document is the contract for the Avenoris frontend. The frontend is not
-bundled in this repository. It must communicate only through these authenticated
-HTTP endpoints; it must never connect directly to D1, read Worker secrets, hold
-Cloudflare credentials, or call the AI provider.
+This document is the contract for the Avenoris OS client in `deploy/os`. The
+client is deployed as same-origin static assets beside the Worker. It must
+communicate only through these authenticated HTTP endpoints; it must never
+connect directly to D1, read Worker secrets, hold Cloudflare credentials, or call
+the AI provider.
 
 The backend is the source of truth for authentication, roles, tenant resolution,
 permissions, approval gates, AI execution, usage accounting and audit records.
@@ -19,7 +20,7 @@ permissions, approval gates, AI execution, usage accounting and audit records.
 ## 1. Architecture boundaries
 
 ```
-New frontend (separate repo)
+Avenoris OS client (deploy/os, same-origin assets)
         |
         | HTTPS, credentials: include, CSRF header
         v
@@ -35,7 +36,9 @@ Cloudflare D1 (binding: DB)
 ```
 
 The Worker is API-first. It does **not** serve the old React application and
-returns JSON `404` for non-API paths.
+returns JSON `404` for non-API paths. The current client is uploaded separately
+as static assets by the hosting platform and is not part of the Worker module
+graph; it has no `env.ASSETS` dependency.
 
 ### Never expose
 
@@ -266,6 +269,9 @@ liveness checks.
 ```
 
 `database` is `configured` or `missing`. It never returns a binding object.
+`mode: "backend-only"` and `runtime.frontend: "external"` describe the Worker
+graph: the product client is served as same-origin static assets and is not
+bundled into the Worker module.
 
 ---
 
@@ -1182,14 +1188,15 @@ Server-only variables:
 | `AVENORIS_AI_TOKEN` | legacy only | operator bearer gate |
 | `AVENORIS_LEGACY_AI_ENABLED` | legacy only | must be exactly `true` to enable tenant-less execution |
 
-No frontend may receive these values. The Worker has no frontend asset binding.
-`sites.manifest.json` points `assetsDirectory` at a directory containing only
-a non-frontend sentinel so an authorized Worker-only deployment removes
-previously uploaded frontend assets instead of preserving them. See
-`README.md`.
+No client code may receive these values. The Worker graph has no
+`env.ASSETS` dependency. `bun run build:deploy` writes a self-contained Worker
+bundle and `build/deploy/public/os`; `sites.manifest.json` points at those
+generated paths. The client calls the API on that same origin.
 
-The currently deployed old site remains online until that authorized deployment
-or an explicit unpublish. This repository task performed neither.
+No production deployment or remote D1 migration was performed from this
+workspace. The site at `avenoris-j8aoy3.freebuff.site` is not in this
+workspace's Sites list, so publication from here is not possible. See
+`README.md`.
 
 ---
 

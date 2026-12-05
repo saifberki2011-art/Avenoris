@@ -1,32 +1,12 @@
 {
   "entrypoint": "index.js",
   "compatibilityDate": "2026-12-01",
-  "assetsDirectory": "./deploy/empty-assets",
+  "assetsDirectory": "./build/deploy/public",
   "modules": [
     {
       "name": "index.js",
       "type": "esm",
-      "path": "./deploy/worker.js"
-    },
-    {
-      "name": "tenant/auth.js",
-      "type": "esm",
-      "path": "./deploy/tenant/auth.js"
-    },
-    {
-      "name": "tenant/store.js",
-      "type": "esm",
-      "path": "./deploy/tenant/store.js"
-    },
-    {
-      "name": "tenant/routes.js",
-      "type": "esm",
-      "path": "./deploy/tenant/routes.js"
-    },
-    {
-      "name": "tenant/bot-city.js",
-      "type": "esm",
-      "path": "./deploy/tenant/bot-city.js"
+      "path": "./build/deploy/worker.js"
     }
   ]
 }

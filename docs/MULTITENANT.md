@@ -1,8 +1,9 @@
 # Avenoris Multi-tenant Backend
 
-This document records the tenant/security implementation after the frontend
-separation. The old React UI is no longer part of the active application. The
-frontend contract is [`AVENORIS-BACKEND-API.md`](./AVENORIS-BACKEND-API.md).
+This document records the tenant/security implementation, which is unchanged.
+The old React UI is no longer part of the active application; the current
+same-origin product client is in `deploy/os`. The frontend contract is
+[`AVENORIS-BACKEND-API.md`](./AVENORIS-BACKEND-API.md).
 
 ## Architecture
 
@@ -43,11 +44,12 @@ change was performed by the frontend-separation task. The preview D1 resource
 was previously provisioned under binding `DB`; a deploy is required before that
 binding is active in a Worker.
 
-`sites.manifest.json` is now Worker-only: no SPA fallback and an
-`assetsDirectory` containing only a non-frontend sentinel, so an authorized
-deployment removes previously uploaded frontend assets. The currently deployed old site remains online until
-that deployment or an explicit unpublish. The old frontend is preserved only
-in the complete backup:
+`bun run build:deploy` produces one self-contained Worker bundle and a prefixed
+`build/deploy/public/os` asset tree. `sites.manifest.json` points at those
+generated paths; the Worker keeps no `env.ASSETS` dependency. No production
+deployment was performed from this workspace; the old site remains online until
+an authorized deployment. The old React frontend is preserved only in the
+complete backup:
 
 ```
 .backups/avenoris-2026-12-03-pre-backend-only.tar.gz
@@ -71,6 +73,8 @@ bun run check:tenant
 bun run check:ai
 bun run typecheck
 bun run build
+bun run check:dashboard
+bun deploy/check-unslop.mjs
 ```
 
 `check:tenant` uses an in-memory SQLite D1 adapter and a fake AI provider. It
