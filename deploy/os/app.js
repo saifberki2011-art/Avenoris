@@ -427,6 +427,9 @@ function showAuth(mode = 'login') {
   $('#auth-view').hidden = false;
   setAuthMode(mode);
   document.title = 'Sign in · Avenoris';
+  $('#app').inert = false;
+  const shellBody = $('.shell-body');
+  if (shellBody) shellBody.inert = false;
   document.body.classList.remove('locked');
   setTimeout(() => $('#auth-email')?.focus(), 80);
 }
@@ -612,9 +615,14 @@ function closeNav({ restoreFocus = true } = {}) {
 }
 
 function syncBodyLock() {
-  const inspectorOpen = $('#inspector') && !$('#inspector').hidden;
-  const navOpen = $('#app')?.classList.contains('nav-open');
-  document.body.classList.toggle('locked', Boolean(inspectorOpen || navOpen));
+  const inspector = $('#inspector');
+  const inspectorOpen = Boolean(inspector && inspector.classList.contains('open'));
+  const navOpen = Boolean($('#app')?.classList.contains('nav-open')) && window.matchMedia('(max-width: 960px)').matches;
+  document.body.classList.toggle('locked', inspectorOpen || navOpen);
+  const app = $('#app');
+  if (app) app.inert = inspectorOpen;
+  const shellBody = $('.shell-body');
+  if (shellBody) shellBody.inert = navOpen && !inspectorOpen;
 }
 
 function renderPage() {
@@ -993,7 +1001,7 @@ function renderCityPage() {
         </div>
       </div>
       <div class="city-body">
-        ${commandAgent ? `<button class="city-core" type="button" data-agent="${esc(commandAgent.id)}" aria-label="Inspect ${esc(commandAgent.name)}">
+        ${commandAgent ? `<button class="city-core" type="button" data-agent="${esc(commandAgent.id)}" aria-label="Inspect ${esc(commandAgent.name)} — ${esc(statusMeta(commandAgent.status).label)}">
           <span class="brand-mark" aria-hidden="true">A</span>
           <div><strong>${esc(commandAgent.name)}</strong><span>${esc(statusMeta(commandAgent.status).label)} · ${esc(commandAgent.currentTask?.title || 'No active task')} · command layer</span></div>
           <span class="state">${botCity?.historyWindow || 100}-task window</span>
@@ -1007,7 +1015,7 @@ function renderCityPage() {
             const members = agents.filter((agent) => department.keys.includes(agent.key));
             return `<section class="sector">
               <div class="sector-head"><strong>${esc(department.name)}</strong><span>${members.length}</span></div>
-              ${members.length ? members.map((agent) => `<button class="city-agent" type="button" data-agent="${esc(agent.id)}">
+              ${members.length ?             members.map((agent) => `<button class="city-agent" type="button" data-agent="${esc(agent.id)}" aria-label="Inspect ${esc(agent.name)} — ${esc(statusMeta(agent.status).label)}">
                 ${agentIcon(agent.key)}<span>${esc(agent.name)}</span>${statusDot(agent.status)}
               </button>`).join('') : '<p class="sector-empty">No specialist assigned</p>'}
             </section>`;
@@ -1662,8 +1670,8 @@ function openInspector(html) {
     inspector.classList.add('open');
     backdrop.classList.add('open');
     $('#close-inspector').focus();
+    syncBodyLock();
   });
-  syncBodyLock();
 }
 
 function closeInspector() {
@@ -1671,6 +1679,7 @@ function closeInspector() {
   if (!inspector || inspector.hidden) return;
   inspector.classList.remove('open');
   $('#inspector-backdrop').classList.remove('open');
+  syncBodyLock();
   state.inspectorTimer = setTimeout(() => {
     inspector.hidden = true;
     $('#inspector-backdrop').hidden = true;
@@ -2015,6 +2024,7 @@ function init() {
 
   let resizeFrame = 0;
   window.addEventListener('resize', () => {
+    if (innerWidth > 960 && $('#app')?.classList.contains('nav-open')) closeNav({ restoreFocus: false });
     if (state.route !== 'agents' || resizeFrame) return;
     resizeFrame = requestAnimationFrame(() => {
       layoutNetwork();
@@ -2033,8 +2043,18 @@ function init() {
       $('#command-form')?.requestSubmit();
       return;
     }
-    if (event.key === 'Tab' && $('#inspector') && !$('#inspector').hidden) {
+    if (event.key === 'Tab' && $('#inspector') && $('#inspector').classList.contains('open')) {
       const focusables = $$('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])', $('#inspector')).filter((element) => !element.disabled && element.offsetParent !== null);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (!focusables.includes(document.activeElement)) { event.preventDefault(); first.focus(); return; }
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      return;
+    }
+    if (event.key === 'Tab' && $('#app')?.classList.contains('nav-open')) {
+      const focusables = $$('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])', $('#sidebar')).filter((element) => !element.disabled && element.offsetParent !== null);
       if (!focusables.length) return;
       const first = focusables[0];
       const last = focusables[focusables.length - 1];

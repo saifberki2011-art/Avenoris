@@ -82,6 +82,7 @@ bun run check:dashboard # local dashboard HTTP/secondary smoke check
 bun deploy/check-unslop.mjs          # design-system and UI hygiene checks
 bun build deploy/os/app.js --target=browser   # browser bundle syntax/target check
 bun run build:deploy                 # bundled Worker + /os assets under build/deploy
+bun run check:deploy                 # build + exercise the bundled Worker against local D1
 ```
 
 `typecheck` is an integrity check rather than a TypeScript compiler run: the

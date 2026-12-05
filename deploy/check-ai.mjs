@@ -295,8 +295,8 @@ try {
   assert(
     health.status === 200 &&
       healthJson.service === "avenoris-backend" &&
-      healthJson.runtime.frontend === "external",
-    "health endpoint identifies the backend-only service",
+      healthJson.runtime.frontend === "same-origin",
+    "health endpoint identifies the same-origin product service",
   );
 
   const after = await (await request("/api/ai/status")).json();

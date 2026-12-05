@@ -1,9 +1,9 @@
 /*
- * Avenoris backend-only local server.
+ * Avenoris local development server.
  *
- * This is a developer harness, not a product frontend and not a deployment
- * target. It runs the real Worker with an in-memory SQLite D1 adapter so the
- * API can be inspected without credentials or external services.
+ * This is a developer harness, not a deployment target. It serves the product
+ * client and runs the real Worker with an in-memory SQLite D1 adapter so the
+ * product can be exercised without credentials or external services.
  */
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";

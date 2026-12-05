@@ -9,6 +9,7 @@
     "start": "bun deploy/dev-server.mjs",
     "build": "bun deploy/build-backend.mjs",
     "build:deploy": "bun deploy/build-deploy.mjs",
+    "check:deploy": "bun deploy/build-deploy.mjs && bun deploy/check-deploy.mjs",
     "typecheck": "bun deploy/check-backend.mjs",
     "check:tenant": "bun deploy/check-tenant.mjs",
     "check:ai": "bun deploy/check-ai.mjs",

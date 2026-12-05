@@ -1104,7 +1104,7 @@ function serviceDescriptor() {
   return {
     ok: true,
     service: "avenoris-backend",
-    mode: "backend-only",
+    mode: "same-origin",
     version: "1.0.0",
     endpoints: {
       health: "/api/health",
@@ -1112,10 +1112,10 @@ function serviceDescriptor() {
       auth: "/api/auth",
       business: "/api/business",
       owner: "/api/owner",
-      docs: "docs/AVENORIS-BACKEND-API.md",
+      docs: "/docs/AVENORIS-BACKEND-API.md",
     },
     message:
-      "Avenoris is API-first. The product frontend is intentionally not bundled in this Worker.",
+      "Avenoris serves its product client at /os/ and its API at /api/ on the same origin.",
   };
 }
 
@@ -1129,7 +1129,7 @@ function handleServiceRequest(request, env) {
       runtime: {
         ai: businessAiStatus(env),
         database: env?.DB ? "configured" : "missing",
-        frontend: "external",
+        frontend: "same-origin",
       },
     });
   }

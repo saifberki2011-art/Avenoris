@@ -240,7 +240,7 @@ liveness checks.
 {
   "ok": true,
   "service": "avenoris-backend",
-  "mode": "backend-only",
+  "mode": "same-origin",
   "version": "1.0.0",
   "endpoints": {
     "health": "/api/health",
@@ -248,9 +248,9 @@ liveness checks.
     "auth": "/api/auth",
     "business": "/api/business",
     "owner": "/api/owner",
-    "docs": "docs/AVENORIS-BACKEND-API.md"
+    "docs": "/docs/AVENORIS-BACKEND-API.md"
   },
-  "message": "Avenoris is API-first. The product frontend is intentionally not bundled in this Worker.",
+  "message": "Avenoris serves its product client at /os/ and its API at /api/ on the same origin.",
   "checkedAt": "2026-12-03T20:00:00.000Z",
   "runtime": {
     "ai": {
@@ -263,15 +263,15 @@ liveness checks.
       "reason": "Server-side provider credentials and an allowlisted model are required."
     },
     "database": "configured",
-    "frontend": "external"
+    "frontend": "same-origin"
   }
 }
 ```
 
 `database` is `configured` or `missing`. It never returns a binding object.
-`mode: "backend-only"` and `runtime.frontend: "external"` describe the Worker
-graph: the product client is served as same-origin static assets and is not
-bundled into the Worker module.
+`mode: "same-origin"` and `runtime.frontend: "same-origin"` describe the
+product service. The Worker module itself still has no `env.ASSETS` dependency:
+the platform serves the static client and the Worker serves the API.
 
 ---
 

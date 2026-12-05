@@ -3,6 +3,7 @@
  *   build/deploy/worker.js      one self-contained ESM Worker (no bare imports)
  *   build/deploy/public/os/*    the product client, served at /os/
  *   build/deploy/public/index.html  root redirect to /os/
+ *   build/deploy/public/docs/*      public API contract used by the client
  *
  * sites.manifest.json points at these generated paths. Run this before
  * sites_deploy; build/ is generated and git-ignored.
@@ -33,6 +34,11 @@ if (!result.success) {
 }
 
 cpSync(join(root, "deploy/os"), join(publicDir, "os"), { recursive: true });
+mkdirSync(join(publicDir, "docs"), { recursive: true });
+cpSync(
+  join(root, "docs/AVENORIS-BACKEND-API.md"),
+  join(publicDir, "docs/AVENORIS-BACKEND-API.md")
+);
 writeFileSync(
   join(publicDir, "index.html"),
   `<!doctype html>
