@@ -24,16 +24,16 @@
       </div>
       <p class="auth-kicker">Workspace access</p>
       <h1 id="auth-title">Sign in to the operating system</h1>
-      <p id="auth-sub" class="auth-sub">Your session is authenticated against the local Avenoris backend.</p>
+      <p id="auth-sub" class="auth-sub">Your session is authenticated by the Avenoris runtime.</p>
       <div class="auth-tabs" role="tablist">
         <button class="auth-tab" data-auth-mode="login" type="button" role="tab">Sign in</button>
         <button class="auth-tab active" data-auth-mode="register" type="button" role="tab">Create workspace</button>
       </div>
       <form id="auth-form" class="auth-form">
-        <div id="name-field" class="field"><label for="auth-name">Operator name</label><input id="auth-name" autocomplete="name" value="Local Operator"></div>
+        <div id="name-field" class="field"><label for="auth-name">Operator name</label><input id="auth-name" autocomplete="name" value="Workspace operator"></div>
         <div class="field"><label for="auth-email">Email</label><input id="auth-email" type="email" autocomplete="email" required></div>
         <div class="field"><label for="auth-password">Password</label><input id="auth-password" type="password" autocomplete="new-password" minlength="12" required></div>
-        <div id="business-field" class="field"><label for="auth-business">Business name</label><input id="auth-business" value="Avenoris Local"></div>
+        <div id="business-field" class="field"><label for="auth-business">Business name</label><input id="auth-business" value="Avenoris workspace"></div>
         <div id="industry-field" class="field"><label for="auth-industry">Industry</label>
           <select id="auth-industry">
             <option>Barbershops &amp; Salons</option><option>Healthcare</option><option>Construction</option><option>Real Estate</option><option>E-commerce</option><option>Logistics</option><option>Professional Services</option><option selected>Other</option>
@@ -42,7 +42,7 @@
         <button id="auth-submit" class="button primary auth-submit" type="submit">Create workspace</button>
         <p id="auth-error" class="form-error" hidden></p>
       </form>
-      <p class="auth-foot">Local runtime · sessions use an HttpOnly cookie · no provider is configured</p>
+      <p class="auth-foot">Secure session · HttpOnly cookie · tenant isolated</p>
     </div>
     <div class="auth-context">
       <div class="context-head"><span>Operating model</span><span class="mono">01 / 07</span></div>
@@ -61,7 +61,7 @@
       <h1>Create the workspace</h1>
       <p class="auth-sub">Your account is active. Give the tenant its operating context.</p>
       <form id="onboard-form" class="auth-form">
-        <div class="field"><label for="onboard-business">Business name</label><input id="onboard-business" value="Avenoris Local" required></div>
+        <div class="field"><label for="onboard-business">Business name</label><input id="onboard-business" value="Avenoris workspace" required></div>
         <div class="field"><label for="onboard-industry">Industry</label>
           <select id="onboard-industry"><option>Barbershops &amp; Salons</option><option>Healthcare</option><option>Construction</option><option>Real Estate</option><option>E-commerce</option><option>Logistics</option><option>Professional Services</option><option selected>Other</option></select>
         </div>
@@ -84,7 +84,7 @@
         <nav id="platform-nav" aria-label="Platform" hidden></nav>
       </div>
       <div class="sidebar-foot">
-        <div class="runtime-state"><span class="status-dot working"></span><span>Local runtime</span><span class="mono">v1</span></div>
+        <div class="runtime-state"><span class="status-dot working"></span><span>Avenoris runtime</span><span class="mono">v1</span></div>
         <div class="account-row"><span id="account-avatar" class="avatar">LO</span><div class="account-copy"><strong id="account-name">Operator</strong><span id="account-role">Member</span></div><button id="signout" class="icon-button" aria-label="Sign out" title="Sign out" type="button"></button></div>
       </div>
     </aside>

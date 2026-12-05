@@ -197,7 +197,7 @@ function setAuthMode(mode) {
   $('#auth-password').value = '';
   $$('.auth-tab').forEach((tab) => { tab.classList.toggle('active', tab.dataset.authMode === mode); tab.setAttribute('aria-selected', String(tab.dataset.authMode === mode)); });
   $('#auth-title').textContent = register ? 'Create your operating workspace' : 'Sign in to the operating system';
-  $('#auth-sub').textContent = register ? 'One account. Seven agents. A tenant isolated from every other business.' : 'Your session is authenticated against the local Avenoris backend.';
+  $('#auth-sub').textContent = register ? 'One account. Seven agents. A tenant isolated from every other business.' : 'Your session is authenticated by the Avenoris runtime.';
   $('#name-field').hidden = !register;
   $('#business-field').hidden = !register;
   $('#industry-field').hidden = !register;

@@ -1,11 +1,47 @@
 /* Server-side account/session primitives. No browser code may import this file. */
 
+import { pbkdf2 } from "@noble/hashes/pbkdf2.js";
+import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
+
 export const SESSION_COOKIE = "__Host-avenoris_session";
 export const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 const PASSWORD_ITERATIONS = 210_000;
 const PASSWORD_KEY_BITS = 256;
+// Cloudflare Workers rejects native PBKDF2 above this count. Keeping the
+// application at 210k means the native call fails there, so a JS fallback is
+// required. The hash format and iteration count stay unchanged, which keeps
+// every existing password verifiable.
+const NATIVE_PBKDF2_MAX_ITERATIONS = 100_000;
 
 const encoder = new TextEncoder();
+
+async function derivePasswordBits(password, salt, iterations, bitLength) {
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(password),
+      "PBKDF2",
+      false,
+      ["deriveBits"],
+    );
+    return new Uint8Array(
+      await crypto.subtle.deriveBits(
+        { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+        key,
+        bitLength,
+      ),
+    );
+  } catch (error) {
+    const message = String(error?.message ?? "");
+    const isIterationCap =
+      error?.name === "NotSupportedError" || /iteration counts above/i.test(message);
+    if (iterations <= NATIVE_PBKDF2_MAX_ITERATIONS || !isIterationCap) throw error;
+    return pbkdf2(nobleSha256, encoder.encode(password), salt, {
+      c: iterations,
+      dkLen: bitLength / 8,
+    });
+  }
+}
 
 export class TenantError extends Error {
   constructor(code, message, status = 400) {
@@ -42,24 +78,13 @@ export async function sha256(value) {
 export async function hashPassword(password) {
   const salt = new Uint8Array(16);
   crypto.getRandomValues(salt);
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(password),
-    "PBKDF2",
-    false,
-    ["deriveBits"],
-  );
-  const bits = await crypto.subtle.deriveBits(
-    {
-      name: "PBKDF2",
-      salt,
-      iterations: PASSWORD_ITERATIONS,
-      hash: "SHA-256",
-    },
-    key,
+  const bits = await derivePasswordBits(
+    password,
+    salt,
+    PASSWORD_ITERATIONS,
     PASSWORD_KEY_BITS,
   );
-  return `pbkdf2$${PASSWORD_ITERATIONS}$${base64url(salt)}$${base64url(new Uint8Array(bits))}`;
+  return `pbkdf2$${PASSWORD_ITERATIONS}$${base64url(salt)}$${base64url(bits)}`;
 }
 
 export async function verifyPassword(password, encoded) {
@@ -72,19 +97,11 @@ export async function verifyPassword(password, encoded) {
   try {
     const salt = fromBase64url(parts[2]);
     const expected = fromBase64url(parts[3]);
-    const key = await crypto.subtle.importKey(
-      "raw",
-      encoder.encode(password),
-      "PBKDF2",
-      false,
-      ["deriveBits"],
-    );
-    const bits = new Uint8Array(
-      await crypto.subtle.deriveBits(
-        { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
-        key,
-        expected.length * 8,
-      ),
+    const bits = await derivePasswordBits(
+      password,
+      salt,
+      iterations,
+      expected.length * 8,
     );
     let difference = bits.length ^ expected.length;
     const length = Math.max(bits.length, expected.length);

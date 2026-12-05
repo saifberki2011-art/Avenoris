@@ -14,5 +14,8 @@
     "check:live": "bun deploy/check-live.mjs",
     "check:dashboard": "bun deploy/check-dashboard.mjs",
     "check": "bun run typecheck && bun run check:ai && bun run check:tenant && bun run build && bun run check:dashboard"
+  },
+  "dependencies": {
+    "@noble/hashes": "^2.4.0"
   }
 }
