@@ -638,6 +638,7 @@ select option { color: var(--ink); background: var(--surface); }
   color: var(--deck-ink);
   background: rgba(255, 255, 255, 0.035);
 }
+.deck textarea, .deck input, .deck select { min-width: 0; }
 .deck textarea { min-height: 92px; }
 .deck textarea::placeholder { color: #8e867a; }
 .deck textarea:focus, .deck select:focus { border-color: var(--deck-accent); box-shadow: 0 0 0 3px rgba(227, 154, 115, 0.12); }
@@ -1304,6 +1305,14 @@ button.city-core:focus-visible { outline: 2px solid var(--accent); outline-offse
 }
 @media (max-width: 360px) {
   .metrics { grid-template-columns: 1fr; }
+  .deck { padding: 15px 12px; }
+  .deck-head { flex-direction: column; gap: 8px; }
+  .deck-state { align-self: flex-start; }
+  .deck-form { margin-top: 14px; }
+  .deck-controls { flex-direction: column; align-items: stretch; gap: 8px; }
+  .deck-controls .button { width: 100%; justify-content: center; }
+  .deck textarea { min-height: 80px; }
+  .deck-hint { display: none; }
 }
 @media (min-width: 961px) {
   .nav-open, .nav-close { display: none; }

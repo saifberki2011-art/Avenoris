@@ -538,6 +538,7 @@ function showApp() {
   $('#account-avatar').textContent = initials(user.name);
   $('#account-role').textContent = state.me.activeBusiness?.role || (isPlatformOwner() ? 'Platform owner' : 'Member');
   if (!location.hash) history.replaceState(null, '', state.me.activeBusiness ? '#command' : '#platform');
+  syncBodyLock();
 }
 
 async function loadPlatformWorkspace() {
@@ -617,12 +618,15 @@ function closeNav({ restoreFocus = true } = {}) {
 function syncBodyLock() {
   const inspector = $('#inspector');
   const inspectorOpen = Boolean(inspector && inspector.classList.contains('open'));
-  const navOpen = Boolean($('#app')?.classList.contains('nav-open')) && window.matchMedia('(max-width: 960px)').matches;
+  const mobile = window.matchMedia('(max-width: 960px)').matches;
+  const navOpen = Boolean($('#app')?.classList.contains('nav-open')) && mobile;
   document.body.classList.toggle('locked', inspectorOpen || navOpen);
   const app = $('#app');
   if (app) app.inert = inspectorOpen;
   const shellBody = $('.shell-body');
   if (shellBody) shellBody.inert = navOpen && !inspectorOpen;
+  const sidebar = $('#sidebar');
+  if (sidebar) sidebar.inert = mobile && !navOpen;
 }
 
 function renderPage() {
@@ -869,7 +873,6 @@ function renderAgentCenter() {
       <div class="field"><label for="agent-dept">Department</label><select id="agent-dept">
         <option value="all">All departments</option>
         ${DEPARTMENTS.map((department) => `<option value="${department.id}"${state.agentDept === department.id ? ' selected' : ''}>${esc(department.name)}</option>`).join('')}
-        <option value="command"${state.agentDept === 'command' ? ' selected' : ''}>Command layer</option>
       </select></div>
       <span class="spacer"></span>
       <span class="toolbar-count" id="agent-count">${agents.length} specialists</span>
@@ -2025,6 +2028,7 @@ function init() {
   let resizeFrame = 0;
   window.addEventListener('resize', () => {
     if (innerWidth > 960 && $('#app')?.classList.contains('nav-open')) closeNav({ restoreFocus: false });
+    syncBodyLock();
     if (state.route !== 'agents' || resizeFrame) return;
     resizeFrame = requestAnimationFrame(() => {
       layoutNetwork();
