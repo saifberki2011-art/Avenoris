@@ -7,13 +7,14 @@
   "scripts": {
     "dev": "bun deploy/dev-server.mjs",
     "start": "bun deploy/dev-server.mjs",
-    "build": "bun deploy/build-backend.mjs",
+    "build": "bun deploy/build-backend.mjs && bun deploy/build-assets.mjs",
     "typecheck": "bun deploy/check-backend.mjs",
     "check:tenant": "bun deploy/check-tenant.mjs",
     "check:ai": "bun deploy/check-ai.mjs",
     "check:live": "bun deploy/check-live.mjs",
     "check:dashboard": "bun deploy/check-dashboard.mjs",
-    "check": "bun run typecheck && bun run check:ai && bun run check:tenant && bun run build && bun run check:dashboard"
+    "check:architecture": "bun deploy/check-architecture.mjs",
+    "check": "bun run typecheck && bun run check:ai && bun run check:tenant && bun run check:architecture && bun run build && bun run check:dashboard"
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0"

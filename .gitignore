@@ -6,3 +6,4 @@ dist-ssr
 *.local
 .DS_Store
 *.tsbuildinfo
+.secrets/

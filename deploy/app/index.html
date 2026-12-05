@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en" class="av-motion-ready">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Avenoris customer workspace</title>
+  <link rel="stylesheet" href="/shared/avenoris.css">
+  <link rel="stylesheet" href="/app/app.css">
+  <noscript><style>[data-reveal],[data-reveal-group]>*{opacity:1!important;transform:none!important}</style></noscript>
+</head>
+<body>
+  <a class="skip-link" href="#view">Skip to workspace</a>
+
+  <div id="boot" class="boot" role="status" aria-live="polite">
+    <span class="boot-mark">A</span>
+    <span>Connecting to the Avenoris runtime</span>
+    <span class="boot-track" aria-hidden="true"><i></i></span>
+    <span class="boot-meta">Session check · tenant scope · agent projection</span>
+  </div>
+
+  <section id="auth-view" class="auth-view" hidden>
+    <div class="auth-panel">
+      <div class="auth-brand">
+        <span class="brand-mark">A</span>
+        <div><strong>Avenoris</strong><span>Customer workspace</span></div>
+      </div>
+      <p class="auth-kicker">Workspace access</p>
+      <h1 id="auth-title">Sign in to your workspace</h1>
+      <p id="auth-sub" class="auth-sub">Your session is authenticated by the Avenoris runtime.</p>
+      <div class="auth-tabs" role="tablist">
+        <button class="auth-tab" data-auth-mode="login" type="button" role="tab">Sign in</button>
+        <button class="auth-tab active" data-auth-mode="register" type="button" role="tab">Create workspace</button>
+      </div>
+      <form id="auth-form" class="auth-form">
+        <div id="name-field" class="field"><label for="auth-name">Operator name</label><input id="auth-name" autocomplete="name" value="Workspace operator"></div>
+        <div class="field"><label for="auth-email">Email</label><input id="auth-email" type="email" autocomplete="email" required></div>
+        <div class="field"><label for="auth-password">Password</label><input id="auth-password" type="password" autocomplete="new-password" minlength="12" required></div>
+        <div id="business-field" class="field"><label for="auth-business">Business name</label><input id="auth-business" value="Avenoris workspace"></div>
+        <div id="industry-field" class="field"><label for="auth-industry">Industry</label>
+          <select id="auth-industry">
+            <option>Barbershops &amp; Salons</option><option>Healthcare</option><option>Construction</option><option>Real Estate</option><option>E-commerce</option><option>Logistics</option><option>Professional Services</option><option selected>Other</option>
+          </select>
+        </div>
+        <button id="auth-submit" class="button primary auth-submit" type="submit">Create workspace</button>
+        <p id="auth-error" class="form-error" hidden></p>
+      </form>
+      <p class="auth-foot">Secure session · HttpOnly cookie · tenant isolated</p>
+      <a class="auth-back" href="/">Avenoris website</a>
+    </div>
+    <div class="auth-context">
+      <div class="context-head"><span>Operating model</span><span class="mono">01 / 07</span></div>
+      <div class="auth-diagram" aria-hidden="true">
+        <svg viewBox="0 0 560 388" role="presentation">
+          <circle class="diagram-ring" cx="280" cy="194" r="132"/>
+          <circle class="diagram-ring inner" cx="280" cy="194" r="86"/>
+          <g class="diagram-links">
+            <path d="M280 194 280 62"/><path d="M280 194 393 129"/><path d="M280 194 393 259"/>
+            <path d="M280 194 280 326"/><path d="M280 194 167 259"/><path d="M280 194 167 129"/>
+            <path class="is-live" d="M280 194 280 62"/>
+          </g>
+          <g class="diagram-core"><rect x="238" y="172" width="84" height="44" rx="7"/><text x="280" y="191">Avenoris</text><text class="sub" x="280" y="204">tenant core</text></g>
+          <g class="diagram-agent" transform="translate(280 62)"><rect x="-45" y="-13" width="90" height="26" rx="5"/><text y="3">Research</text></g>
+          <g class="diagram-agent" transform="translate(393 129)"><rect x="-39" y="-13" width="78" height="26" rx="5"/><text y="3">Sales</text></g>
+          <g class="diagram-agent" transform="translate(393 259)"><rect x="-49" y="-13" width="98" height="26" rx="5"/><text y="3">Operations</text></g>
+          <g class="diagram-agent" transform="translate(280 326)"><rect x="-45" y="-13" width="90" height="26" rx="5"/><text y="3">Support</text></g>
+          <g class="diagram-agent" transform="translate(167 259)"><rect x="-48" y="-13" width="96" height="26" rx="5"/><text y="3">Developer</text></g>
+          <g class="diagram-agent" transform="translate(167 129)"><rect x="-48" y="-13" width="96" height="26" rx="5"/><text y="3">Scheduling</text></g>
+        </svg>
+        <span class="diagram-caption">Operating model · seven specialists · one approval gate</span>
+      </div>
+      <div class="context-copy"><p>One operating surface for the work, the agents and the decisions that need a human.</p><p class="mono">Seven agents · tenant isolated · approval gated</p></div>
+    </div>
+  </section>
+
+  <section id="onboarding-view" class="auth-view onboarding-view" hidden>
+    <div class="auth-panel">
+      <div class="auth-brand"><span class="brand-mark">A</span><div><strong>Avenoris</strong><span>Customer workspace</span></div></div>
+      <p class="auth-kicker">Workspace setup</p>
+      <h1>Create the workspace</h1>
+      <p class="auth-sub">Your account is active. Give the tenant its operating context.</p>
+      <form id="onboard-form" class="auth-form">
+        <div class="field"><label for="onboard-business">Business name</label><input id="onboard-business" value="Avenoris workspace" required></div>
+        <div class="field"><label for="onboard-industry">Industry</label>
+          <select id="onboard-industry"><option>Barbershops &amp; Salons</option><option>Healthcare</option><option>Construction</option><option>Real Estate</option><option>E-commerce</option><option>Logistics</option><option>Professional Services</option><option selected>Other</option></select>
+        </div>
+        <button id="onboard-submit" class="button primary auth-submit" type="submit">Create workspace</button>
+        <p id="onboard-error" class="form-error" hidden></p>
+      </form>
+      <button id="onboard-signout" class="button quiet" type="button">Sign out</button>
+      <a class="auth-back" href="/">Avenoris website</a>
+    </div>
+  </section>
+
+  <div id="app" class="app-shell" hidden>
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-head">
+        <a class="brand" href="#command" aria-label="Avenoris command center"><span class="brand-mark">A</span><span class="brand-text"><strong>Avenoris</strong><small>Customer workspace</small></span></a>
+        <button id="close-nav" class="icon-button sidebar-close" aria-label="Close navigation" type="button"></button>
+      </div>
+      <div id="nav-scroll" class="nav-scroll">
+        <nav id="workspace-nav" aria-label="Workspace"></nav>
+        <nav id="management-nav" aria-label="Management"></nav>
+        <nav id="platform-nav" aria-label="Platform" hidden></nav>
+      </div>
+      <div class="sidebar-foot">
+        <div class="runtime-state"><span class="status-dot working"></span><span>Avenoris runtime</span><span class="mono">v1</span></div>
+        <div class="account-row"><span id="account-avatar" class="avatar">LO</span><div class="account-copy"><strong id="account-name">Operator</strong><span id="account-role">Member</span></div><button id="signout" class="icon-button" aria-label="Sign out" title="Sign out" type="button"></button></div>
+      </div>
+    </aside>
+    <div class="app-body">
+      <header class="topbar">
+        <button id="open-nav" class="icon-button mobile-only" aria-label="Open navigation" type="button"></button>
+        <div class="breadcrumb"><span>Workspace</span><span class="crumb-sep">/</span><strong id="page-crumb">Command center</strong></div>
+        <div class="topbar-actions">
+          <span id="tenant-state" class="tenant-state"><span class="status-dot"></span><span>Checking</span></span>
+          <button id="refresh" class="button small secondary" type="button">Refresh</button>
+        </div>
+      </header>
+      <div id="error-banner" class="error-banner" hidden><span id="error-text"></span><button id="retry" class="text-button" type="button">Retry</button></div>
+      <main id="view" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <div id="inspector-backdrop" class="inspector-backdrop" hidden></div>
+  <aside id="inspector" class="inspector" role="dialog" aria-modal="true" aria-labelledby="inspector-title" hidden>
+    <button id="close-inspector" class="icon-button inspector-close" aria-label="Close details" type="button"></button>
+    <div id="inspector-body"></div>
+  </aside>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/shared/avenoris.js" defer></script>
+  <script src="/app/app.js" defer></script>
+</body>
+</html>

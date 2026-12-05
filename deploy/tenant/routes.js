@@ -58,6 +58,21 @@ function sessionExpiry() {
   return new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
 }
 
+// Constant-time comparison for the one-time platform bootstrap code. The code
+// lives only in the Worker environment and is never returned to a client.
+function safeEqualText(left, right) {
+  const a = new TextEncoder().encode(String(left));
+  const b = new TextEncoder().encode(String(right));
+  let difference = a.length ^ b.length;
+  const length = Math.max(a.length, b.length);
+  for (let index = 0; index < length; index += 1) {
+    difference |= (a[index] ?? 0) ^ (b[index] ?? 0);
+  }
+  return difference === 0;
+}
+
+const AGENCY_REQUEST_STATUSES = ["new", "contacted", "qualified", "won", "lost"];
+
 function publicUser(row) {
   return {
     id: row.user_id ?? row.id,
@@ -749,6 +764,303 @@ async function handleBusinessUsage(request, store, context) {
   });
 }
 
+/* --------------------------- public intake --------------------------- */
+
+async function handlePublicAgencyRequest(request, store) {
+  if (request.method !== "POST") return null;
+  // Six submissions per IP per 15 minutes. The bucket is shared with nothing
+  // else, so a busy login does not block the public form.
+  rateLimit(request, "agency-request", 6);
+  const body = await readJson(request, 16 * 1024);
+
+  // Bots that fill the hidden field get the same response as a human, but no
+  // row is written and no operator is notified.
+  if (typeof body.website === "string" && body.website.trim()) {
+    return json({ ok: true, received: true }, 201);
+  }
+
+  const company = typeof body.company === "string" ? body.company.trim().replace(/\s+/g, " ") : "";
+  const contactName = typeof body.name === "string" ? body.name.trim().replace(/\s+/g, " ") : "";
+  const email = normalizeEmail(body.email);
+  const message = typeof body.message === "string" ? body.message.trim() : "";
+  const phone = typeof body.phone === "string" ? body.phone.trim().slice(0, 40) : "";
+  const industry = typeof body.industry === "string" ? body.industry.trim().slice(0, 80) : "";
+  const teamSize = typeof body.teamSize === "string" ? body.teamSize.trim().slice(0, 40) : "";
+  const services = typeof body.services === "string" ? body.services.trim().slice(0, 200) : "";
+
+  if (company.length < 2 || company.length > 100) {
+    throw new TenantError("INVALID_COMPANY", "Enter a company name (2 to 100 characters).", 400);
+  }
+  if (contactName.length < 2 || contactName.length > 80) {
+    throw new TenantError("INVALID_NAME", "Enter your name (2 to 80 characters).", 400);
+  }
+  if (!validateEmail(email)) {
+    throw new TenantError("INVALID_EMAIL", "Enter a valid email address.", 400);
+  }
+  if (message.length < 10 || message.length > 2000) {
+    throw new TenantError(
+      "INVALID_MESSAGE",
+      "Describe the request in 10 to 2000 characters.",
+      400,
+    );
+  }
+
+  await store.ensureAgencySchema();
+  const id = crypto.randomUUID();
+  const now = nowIso();
+  await store.createAgencyRequest({
+    id,
+    company,
+    contactName,
+    email,
+    phone,
+    industry,
+    teamSize,
+    services,
+    message,
+    now,
+  });
+  return json(
+    {
+      ok: true,
+      request: { id, status: "new", createdAt: now },
+      message: "The request is in the Avenoris agency inbox.",
+    },
+    201,
+  );
+}
+
+async function handlePublicPlatformAccess(request, store, env) {
+  if (request.method !== "GET") return null;
+  await store.ensureAgencySchema();
+  const owners = await store.countPlatformOwners();
+  const configured =
+    typeof env.AVENORIS_AGENCY_BOOTSTRAP_TOKEN === "string" &&
+    env.AVENORIS_AGENCY_BOOTSTRAP_TOKEN.trim().length >= 24;
+  return json({
+    ok: true,
+    bootstrapRequired: owners === 0,
+    bootstrapConfigured: configured,
+    platformOwnerCount: owners,
+  });
+}
+
+async function handleClaimPlatformAccess(request, store, env, context) {
+  if (request.method !== "POST") return null;
+  requireCsrf(request, context.session);
+  const code =
+    typeof env.AVENORIS_AGENCY_BOOTSTRAP_TOKEN === "string"
+      ? env.AVENORIS_AGENCY_BOOTSTRAP_TOKEN.trim()
+      : "";
+  if (code.length < 24) {
+    throw new TenantError(
+      "BOOTSTRAP_DISABLED",
+      "Platform access bootstrap is not configured on this deployment.",
+      503,
+    );
+  }
+  if ((await store.countPlatformOwners()) > 0) {
+    throw new TenantError(
+      "BOOTSTRAP_CLOSED",
+      "Platform access has already been claimed. Ask an existing platform owner to grant access.",
+      409,
+    );
+  }
+  const body = await readJson(request, 4 * 1024);
+  const supplied = typeof body.code === "string" ? body.code.trim() : "";
+  if (!safeEqualText(supplied, code)) {
+    throw new TenantError("INVALID_BOOTSTRAP_CODE", "The platform access code is invalid.", 403);
+  }
+  await store.ensureAgencySchema();
+  const claimed = await store.claimPlatformAccess({
+    userId: context.user.id,
+    now: nowIso(),
+  });
+  if (!claimed) {
+    throw new TenantError(
+      "BOOTSTRAP_CLOSED",
+      "Platform access has already been claimed. Ask an existing platform owner to grant access.",
+      409,
+    );
+  }
+  const refreshed = await store.getSession(context.tokenHash);
+  return json(
+    await mePayload(
+      { ...context, session: refreshed, user: publicUser(refreshed) },
+      store,
+    ),
+  );
+}
+
+/* --------------------------- agency center --------------------------- */
+
+async function handleOwnerAgencyRequests(request, store, context) {
+  if (request.method !== "GET") return null;
+  assertPlatformOwner(context.user);
+  await store.ensureAgencySchema();
+  const [requests, stats] = await Promise.all([
+    store.listAgencyRequests(200),
+    store.agencyRequestStats(),
+  ]);
+  const counts = Object.fromEntries(AGENCY_REQUEST_STATUSES.map((status) => [status, 0]));
+  for (const row of stats) {
+    if (row.status in counts) counts[row.status] = Number(row.count ?? 0);
+  }
+  return json({ ok: true, requests, counts, total: requests.length });
+}
+
+async function handleOwnerAgencyRequestUpdate(request, store, context, id) {
+  if (request.method !== "PATCH") return null;
+  assertPlatformOwner(context.user);
+  requireCsrf(request, context.session);
+  await store.ensureAgencySchema();
+  const existing = await store.getAgencyRequest(id);
+  if (!existing) throw new TenantError("REQUEST_NOT_FOUND", "Request not found.", 404);
+  const body = await readJson(request, 8 * 1024);
+  const status = typeof body.status === "string" ? body.status.trim() : "";
+  if (!AGENCY_REQUEST_STATUSES.includes(status)) {
+    throw new TenantError("INVALID_STATUS", "Choose a supported request status.", 400);
+  }
+  const note = typeof body.note === "string" ? body.note.trim().slice(0, 1000) : null;
+  const now = nowIso();
+  const updated = await store.updateAgencyRequest({
+    id,
+    status,
+    note,
+    reviewerId: context.user.id,
+    now,
+  });
+  if (!updated) throw new TenantError("REQUEST_NOT_FOUND", "Request not found.", 404);
+  await store.audit({
+    actorUserId: context.user.id,
+    businessId: null,
+    action: "agency.request_status_changed",
+    targetType: "agency_request",
+    targetId: id,
+    metadata: { from: existing.status, to: status },
+    now,
+  });
+  return json({ ok: true, request: { id, status, note: note ?? existing.note ?? null } });
+}
+
+async function handleOwnerAccounts(request, store, context) {
+  if (request.method !== "GET") return null;
+  assertPlatformOwner(context.user);
+  return json({ ok: true, accounts: await store.listOwnerAccounts(500) });
+}
+
+async function handleOwnerAccountUpdate(request, store, context, id) {
+  if (request.method !== "PATCH") return null;
+  assertPlatformOwner(context.user);
+  requireCsrf(request, context.session);
+  if (id === context.user.id) {
+    throw new TenantError(
+      "SELF_CHANGE_DENIED",
+      "Change your own platform role or status from another platform owner account.",
+      403,
+    );
+  }
+  const body = await readJson(request, 8 * 1024);
+  const platformRole = body.platformRole === undefined ? undefined : body.platformRole;
+  const status = body.status === undefined ? undefined : body.status;
+  if (platformRole !== undefined && !["user", "platform_owner"].includes(platformRole)) {
+    throw new TenantError("INVALID_ROLE", "Choose user or platform_owner.", 400);
+  }
+  if (status !== undefined && !["active", "disabled"].includes(status)) {
+    throw new TenantError("INVALID_STATUS", "Choose active or disabled.", 400);
+  }
+  if (platformRole === undefined && status === undefined) {
+    throw new TenantError("NO_CHANGE", "Provide platformRole or status.", 400);
+  }
+  const now = nowIso();
+  const result = await store.updatePlatformAccount({
+    userId: id,
+    platformRole,
+    status,
+    now,
+  });
+  if (!result) throw new TenantError("ACCOUNT_NOT_FOUND", "Account not found.", 404);
+  if (result.error === "LAST_PLATFORM_OWNER") {
+    throw new TenantError(
+      "LAST_PLATFORM_OWNER",
+      "Keep at least one active platform owner.",
+      409,
+    );
+  }
+  await store.audit({
+    actorUserId: context.user.id,
+    businessId: null,
+    action: "platform.account_updated",
+    targetType: "user",
+    targetId: id,
+    metadata: { platformRole, status },
+    now,
+  });
+  return json({ ok: true, account: result.user });
+}
+
+async function handleOwnerAgents(request, store, context) {
+  if (request.method !== "GET") return null;
+  assertPlatformOwner(context.user);
+  const agents = await store.listOwnerAgents(500);
+  return json({
+    ok: true,
+    agents: agents.map((agent) => ({
+      id: agent.id,
+      agentKey: agent.agent_key,
+      name: agent.name,
+      enabled: agent.enabled === 1,
+      businessId: agent.business_id,
+      businessName: agent.business_name,
+      businessStatus: agent.business_status,
+      createdAt: agent.created_at,
+    })),
+  });
+}
+
+async function handleOwnerTasks(request, store, context) {
+  if (request.method !== "GET") return null;
+  assertPlatformOwner(context.user);
+  return json({ ok: true, tasks: await store.listOwnerTasks(200) });
+}
+
+async function handleOwnerWorkflows(request, store, context) {
+  if (request.method !== "GET") return null;
+  assertPlatformOwner(context.user);
+  return json({ ok: true, workflows: await store.listOwnerWorkflows(200) });
+}
+
+async function handleOwnerActivity(request, store, context) {
+  if (request.method !== "GET") return null;
+  assertPlatformOwner(context.user);
+  const activity = await store.listOwnerActivity(200);
+  return json({
+    ok: true,
+    activity,
+    errors: activity.filter((row) => row.kind === "error").length,
+  });
+}
+
+async function handleOwnerUsage(request, store, context) {
+  if (request.method !== "GET") return null;
+  assertPlatformOwner(context.user);
+  return json({ ok: true, usage: await store.listOwnerUsage(200) });
+}
+
+async function handleOwnerAiEngine(request, store, context, options) {
+  if (request.method !== "GET") return null;
+  assertPlatformOwner(context.user);
+  return json({
+    ok: true,
+    ai: typeof options.getBusinessAiStatus === "function" ? options.getBusinessAiStatus() : null,
+    agents:
+      typeof options.getAgentCatalog === "function" ? options.getAgentCatalog() : [],
+    secretsExposed: false,
+    message:
+      "The provider key, model allowlist and disabled agents are Worker environment settings. They are read-only here.",
+  });
+}
+
 async function handleOwnerOverview(request, store, context, options) {
   if (request.method !== "GET") return null;
   assertPlatformOwner(context.user);
@@ -797,7 +1109,8 @@ export async function handleTenantRequest(request, env, options = {}) {
   if (
     !path.startsWith("/api/auth/") &&
     !path.startsWith("/api/business/") &&
-    !path.startsWith("/api/owner/")
+    !path.startsWith("/api/owner/") &&
+    !path.startsWith("/api/public/")
   ) {
     return null;
   }
@@ -822,6 +1135,17 @@ export async function handleTenantRequest(request, env, options = {}) {
     ["/api/auth/logout", ["POST"]],
     ["/api/auth/me", ["GET"]],
     ["/api/auth/switch-business", ["POST"]],
+    ["/api/auth/claim-platform-access", ["POST"]],
+    ["/api/public/agency-requests", ["POST"]],
+    ["/api/public/platform-access", ["GET"]],
+    ["/api/owner/agency-requests", ["GET"]],
+    ["/api/owner/accounts", ["GET"]],
+    ["/api/owner/agents", ["GET"]],
+    ["/api/owner/tasks", ["GET"]],
+    ["/api/owner/workflows", ["GET"]],
+    ["/api/owner/activity", ["GET"]],
+    ["/api/owner/ai-usage", ["GET"]],
+    ["/api/owner/ai-engine", ["GET"]],
     ["/api/business/onboard", ["POST"]],
     ["/api/business/ai/execute", ["POST"]],
     ["/api/business/ai/status", ["GET"]],
@@ -838,9 +1162,13 @@ export async function handleTenantRequest(request, env, options = {}) {
   ]);
   const allowed = path.startsWith("/api/owner/businesses/")
     ? ["PATCH"]
-    : /^\/api\/business\/tasks\/[A-Za-z0-9-]{1,64}\/decision$/.test(path)
-      ? ["POST"]
-      : methods.get(path);
+    : path.startsWith("/api/owner/agency-requests/")
+      ? ["PATCH"]
+      : path.startsWith("/api/owner/accounts/")
+        ? ["PATCH"]
+        : /^\/api\/business\/tasks\/[A-Za-z0-9-]{1,64}\/decision$/.test(path)
+          ? ["POST"]
+          : methods.get(path);
   if (allowed && !allowed.includes(request.method)) {
     return json(
       { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use a supported method." } },
@@ -852,6 +1180,15 @@ export async function handleTenantRequest(request, env, options = {}) {
   try {
     requireSameOrigin(request, env);
 
+    // Public routes never touch a session or tenant record. The request form
+    // and the bootstrap-status probe are the only anonymous API surfaces.
+    if (path === "/api/public/agency-requests") {
+      return await handlePublicAgencyRequest(request, store);
+    }
+    if (path === "/api/public/platform-access") {
+      return await handlePublicPlatformAccess(request, store, env);
+    }
+
     if (path === "/api/auth/register") return await handleRegister(request, env, store);
     if (path === "/api/auth/login") return await handleLogin(request, store);
     if (path === "/api/auth/logout") return await handleLogout(request, store);
@@ -860,6 +1197,9 @@ export async function handleTenantRequest(request, env, options = {}) {
 
     const context = await requireSession(request, store);
 
+    if (path === "/api/auth/claim-platform-access") {
+      return await handleClaimPlatformAccess(request, store, env, context);
+    }
     if (path === "/api/business/onboard") {
       return await handleOnboard(request, store, context);
     }
@@ -895,6 +1235,32 @@ export async function handleTenantRequest(request, env, options = {}) {
       return await handleOwnerOverview(request, store, context, options);
     }
     if (path === "/api/owner/audit") return await handleOwnerAudit(request, store, context);
+    if (path === "/api/owner/agency-requests") {
+      return await handleOwnerAgencyRequests(request, store, context);
+    }
+    const ownerRequestMatch = /^\/api\/owner\/agency-requests\/([A-Za-z0-9-]{1,64})$/.exec(path);
+    if (ownerRequestMatch) {
+      return await handleOwnerAgencyRequestUpdate(request, store, context, ownerRequestMatch[1]);
+    }
+    if (path === "/api/owner/accounts") {
+      return await handleOwnerAccounts(request, store, context);
+    }
+    const ownerAccountMatch = /^\/api\/owner\/accounts\/([A-Za-z0-9-]{1,64})$/.exec(path);
+    if (ownerAccountMatch) {
+      return await handleOwnerAccountUpdate(request, store, context, ownerAccountMatch[1]);
+    }
+    if (path === "/api/owner/agents") return await handleOwnerAgents(request, store, context);
+    if (path === "/api/owner/tasks") return await handleOwnerTasks(request, store, context);
+    if (path === "/api/owner/workflows") {
+      return await handleOwnerWorkflows(request, store, context);
+    }
+    if (path === "/api/owner/activity") {
+      return await handleOwnerActivity(request, store, context);
+    }
+    if (path === "/api/owner/ai-usage") return await handleOwnerUsage(request, store, context);
+    if (path === "/api/owner/ai-engine") {
+      return await handleOwnerAiEngine(request, store, context, options);
+    }
     const ownerBusinessMatch = /^\/api\/owner\/businesses\/([A-Za-z0-9-]{1,64})$/.exec(path);
     if (ownerBusinessMatch) {
       return await handleOwnerBusinessStatus(request, store, context, ownerBusinessMatch[1]);

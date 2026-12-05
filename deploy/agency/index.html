@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="nl" class="av-motion-ready">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Avenoris Agency Center</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/shared/avenoris.css">
+  <link rel="stylesheet" href="/agency/agency.css">
+  <noscript><style>[data-reveal],[data-reveal-group]>*{opacity:1!important;transform:none!important}</style></noscript>
+</head>
+<body>
+  <a class="skip-link" href="#view">Naar de inhoud</a>
+
+  <div id="boot" class="boot" role="status" aria-live="polite">
+    <span class="boot-mark">A</span>
+    <span>Platformtoegang controleren</span>
+    <span class="boot-track" aria-hidden="true"><i></i></span>
+    <span class="boot-meta">Sessie · platform_owner · server-side controle</span>
+  </div>
+
+  <section id="auth-view" class="auth-view" hidden>
+    <div class="auth-panel">
+      <a class="wordmark" href="/"><span class="mark" aria-hidden="true">A</span><span>Avenoris</span></a>
+      <p class="auth-kicker">Intern beheer</p>
+      <h1>Agency Center</h1>
+      <p class="auth-sub">Deze omgeving is alleen voor bevoegde platformbeheerders. Klantaccounts hebben hier geen toegang, ook niet met een directe URL.</p>
+      <form id="login-form" class="form">
+        <div class="field">
+          <label for="login-email">E-mail</label>
+          <input id="login-email" type="email" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label for="login-password">Wachtwoord</label>
+          <input id="login-password" type="password" autocomplete="current-password" required>
+        </div>
+        <button class="button primary" id="login-submit" type="submit">Inloggen</button>
+        <p class="form-error" id="login-error" role="alert" hidden></p>
+      </form>
+      <p class="auth-foot">Nog geen account? <a href="/app/">Registreer eerst in de klantworkspace</a> en kom daarna hier terug.</p>
+      <a class="auth-back" href="/">Terug naar de website</a>
+    </div>
+    <div class="auth-context">
+      <div class="context-head"><span>Toegangsniveau C</span><span class="mono">platform_owner</span></div>
+      <div class="context-graph" aria-hidden="true">
+        <div class="graph-core">Agency<br>Center</div>
+        <span class="graph-node n1">Bedrijven</span>
+        <span class="graph-node n2">Accounts</span>
+        <span class="graph-node n3">Agenten</span>
+        <span class="graph-node n4">Taken</span>
+        <span class="graph-node n5">Usage</span>
+        <span class="graph-node n6">Fouten</span>
+      </div>
+      <p class="context-copy">Platformbrede controle over bedrijven, accounts, agenten en kosten. Elke route hierachter eist server-side de platform_owner-rol.</p>
+    </div>
+  </section>
+
+  <section id="denied-view" class="denied-view" hidden>
+    <div class="denied-panel">
+      <p class="auth-kicker">Geen toegang</p>
+      <h1>Dit account is geen platformbeheerder</h1>
+      <p class="auth-sub">Je bent ingelogd als <strong id="denied-email"></strong>. Het Agency Center laadt geen platformdata voor deze rol. Je kunt wel je eigen klantworkspace openen.</p>
+      <div class="denied-actions">
+        <a class="button primary" href="/app/">Naar mijn workspace</a>
+        <button class="button secondary" id="denied-signout" type="button">Uitloggen</button>
+      </div>
+      <div id="claim-panel" class="claim-panel" hidden>
+        <h2>Eenmalige platformtoegang</h2>
+        <p>Er is nog geen platformbeheerder actief. Vul de eenmalige toegangscode in die bij de installatie is aangemaakt. Na gebruik is de code niet meer geldig.</p>
+        <form id="claim-form" class="form">
+          <div class="field">
+            <label for="claim-code">Toegangscode</label>
+            <input id="claim-code" type="password" autocomplete="off" required>
+          </div>
+          <button class="button primary" id="claim-submit" type="submit">Platformbeheer activeren</button>
+          <p class="form-error" id="claim-error" role="alert" hidden></p>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <div id="app" class="shell" hidden>
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <a class="wordmark" href="/" aria-label="Avenoris website">
+          <span class="mark" aria-hidden="true">A</span>
+          <span class="wordmark-copy"><strong>Avenoris</strong><small>Agency Center</small></span>
+        </a>
+      </div>
+      <nav class="nav" id="nav" aria-label="Agency Center"></nav>
+      <div class="sidebar-foot">
+        <div class="who">
+          <span class="avatar" id="account-avatar">AV</span>
+          <span class="who-copy"><strong id="account-name">Beheerder</strong><span id="account-role">platform_owner</span></span>
+        </div>
+        <div class="sidebar-actions">
+          <a class="sidebar-link" href="/app/">Klantworkspace</a>
+          <button class="sidebar-link" id="signout" type="button">Uitloggen</button>
+        </div>
+      </div>
+    </aside>
+    <div class="body">
+      <header class="topbar">
+        <div class="crumb"><span>Platform</span><span class="sep">/</span><strong id="crumb">Aanvragen</strong></div>
+        <div class="topbar-meta">
+          <span class="owner-chip"><span class="dot" aria-hidden="true"></span>platform_owner</span>
+          <button class="button small secondary" id="refresh" type="button">Vernieuwen</button>
+        </div>
+      </header>
+      <div id="banner" class="banner" hidden><span id="banner-text"></span><button class="text-button" id="retry" type="button">Opnieuw</button></div>
+      <main id="view" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/shared/avenoris.js" defer></script>
+  <script src="/agency/agency.js" defer></script>
+</body>
+</html>

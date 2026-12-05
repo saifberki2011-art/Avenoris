@@ -696,4 +696,254 @@ export class TenantStore {
       })),
     };
   }
+
+  /* ---------------------------------------------------------------
+     Agency intake + platform control.
+     Additive only: these tables are new and every existing table is
+     untouched. CREATE TABLE IF NOT EXISTS keeps this safe to run on an
+     existing production database that predates this migration.
+     --------------------------------------------------------------- */
+
+  async ensureAgencySchema() {
+    const statements = [
+      `CREATE TABLE IF NOT EXISTS agency_requests (
+        id TEXT PRIMARY KEY,
+        company TEXT NOT NULL,
+        contact_name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        phone TEXT,
+        industry TEXT,
+        team_size TEXT,
+        services TEXT,
+        message TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'new'
+          CHECK (status IN ('new', 'contacted', 'qualified', 'won', 'lost')),
+        note TEXT,
+        source TEXT NOT NULL DEFAULT 'website',
+        reviewed_by TEXT,
+        reviewed_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_agency_requests_created
+        ON agency_requests(created_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS platform_bootstrap_claims (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        claimed_at TEXT NOT NULL
+      )`,
+    ];
+    for (const statement of statements) {
+      await this.run(statement);
+    }
+  }
+
+  async createAgencyRequest({
+    id,
+    company,
+    contactName,
+    email,
+    phone,
+    industry,
+    teamSize,
+    services,
+    message,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO agency_requests
+        (id, company, contact_name, email, phone, industry, team_size, services,
+         message, status, source, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', 'website', ?, ?)`,
+      id,
+      company,
+      contactName,
+      email,
+      phone || null,
+      industry || null,
+      teamSize || null,
+      services || null,
+      message,
+      now,
+      now,
+    );
+  }
+
+  async listAgencyRequests(limit = 100) {
+    return this.all(
+      `SELECT id, company, contact_name, email, phone, industry, team_size,
+              services, message, status, note, source, reviewed_by, reviewed_at,
+              created_at, updated_at
+         FROM agency_requests
+        ORDER BY created_at DESC
+        LIMIT ?`,
+      Math.min(Math.max(Number(limit) || 100, 1), 200),
+    );
+  }
+
+  async getAgencyRequest(id) {
+    return this.first("SELECT * FROM agency_requests WHERE id = ? LIMIT 1", id);
+  }
+
+  async updateAgencyRequest({ id, status, note, reviewerId, now }) {
+    const result = await this.run(
+      `UPDATE agency_requests
+          SET status = ?, note = COALESCE(?, note), reviewed_by = ?, reviewed_at = ?,
+              updated_at = ?
+        WHERE id = ?`,
+      status,
+      note ?? null,
+      reviewerId,
+      now,
+      now,
+      id,
+    );
+    return Number(result?.meta?.changes ?? 0) > 0;
+  }
+
+  async agencyRequestStats() {
+    return this.all(
+      `SELECT status, COUNT(*) AS count FROM agency_requests GROUP BY status`,
+    );
+  }
+
+  async listOwnerAccounts(limit = 200) {
+    return this.all(
+      `SELECT u.id, u.email, u.display_name, u.platform_role, u.status,
+              u.created_at, u.last_login_at,
+              (SELECT COUNT(*) FROM business_memberships m
+                WHERE m.user_id = u.id AND m.status = 'active') AS businesses,
+              (SELECT GROUP_CONCAT(b.name, ' · ')
+                 FROM business_memberships m
+                 JOIN businesses b ON b.id = m.business_id
+                WHERE m.user_id = u.id AND m.status = 'active') AS business_names
+         FROM users u
+        ORDER BY u.created_at DESC
+        LIMIT ?`,
+      Math.min(Math.max(Number(limit) || 200, 1), 500),
+    );
+  }
+
+  async countPlatformOwners() {
+    const row = await this.first(
+      "SELECT COUNT(*) AS count FROM users WHERE platform_role = 'platform_owner' AND status = 'active'",
+    );
+    return Number(row?.count ?? 0);
+  }
+
+  async claimPlatformAccess({ userId, now }) {
+    const result = await this.run(
+      `UPDATE users SET platform_role = 'platform_owner', updated_at = ?
+        WHERE id = ?
+          AND status = 'active'
+          AND (SELECT COUNT(*) FROM users WHERE platform_role = 'platform_owner' AND status = 'active') = 0`,
+      now,
+      userId,
+    );
+    if (Number(result?.meta?.changes ?? 0) === 0) return false;
+    await this.run(
+      "INSERT INTO platform_bootstrap_claims (id, user_id, claimed_at) VALUES (?, ?, ?)",
+      crypto.randomUUID(),
+      userId,
+      now,
+    );
+    await this.audit({
+      actorUserId: userId,
+      businessId: null,
+      action: "platform.owner_claimed",
+      targetType: "user",
+      targetId: userId,
+      metadata: { method: "bootstrap-code" },
+      now,
+    });
+    return true;
+  }
+
+  async updatePlatformAccount({ userId, platformRole, status, now }) {
+    const current = await this.first(
+      "SELECT id, platform_role, status FROM users WHERE id = ? LIMIT 1",
+      userId,
+    );
+    if (!current) return null;
+    const nextRole = platformRole ?? current.platform_role;
+    const nextStatus = status ?? current.status;
+    if (
+      current.platform_role === "platform_owner" &&
+      (nextRole !== "platform_owner" || nextStatus !== "active")
+    ) {
+      const owners = await this.countPlatformOwners();
+      if (owners <= 1) return { error: "LAST_PLATFORM_OWNER" };
+    }
+    await this.run(
+      "UPDATE users SET platform_role = ?, status = ?, updated_at = ? WHERE id = ?",
+      nextRole,
+      nextStatus,
+      now,
+      userId,
+    );
+    return { user: { id: userId, platformRole: nextRole, status: nextStatus } };
+  }
+
+  async listOwnerAgents(limit = 200) {
+    return this.all(
+      `SELECT a.id, a.agent_key, a.name, a.enabled, a.config_json, a.created_at,
+              b.id AS business_id, b.name AS business_name, b.status AS business_status
+         FROM agents a
+         JOIN businesses b ON b.id = a.business_id
+        ORDER BY b.name ASC, a.name ASC
+        LIMIT ?`,
+      Math.min(Math.max(Number(limit) || 200, 1), 500),
+    );
+  }
+
+  async listOwnerTasks(limit = 100) {
+    return this.all(
+      `SELECT t.id, t.title, t.status, t.created_at, t.updated_at,
+              b.name AS business_name, a.name AS agent_name, u.email AS user_email
+         FROM tasks t
+         JOIN businesses b ON b.id = t.business_id
+         LEFT JOIN agents a ON a.id = t.agent_id
+         LEFT JOIN users u ON u.id = t.user_id
+        ORDER BY t.created_at DESC
+        LIMIT ?`,
+      Math.min(Math.max(Number(limit) || 100, 1), 300),
+    );
+  }
+
+  async listOwnerWorkflows(limit = 100) {
+    return this.all(
+      `SELECT w.id, w.name, w.status, w.created_at, w.updated_at,
+              b.name AS business_name
+         FROM workflows w
+         JOIN businesses b ON b.id = w.business_id
+        ORDER BY w.created_at DESC
+        LIMIT ?`,
+      Math.min(Math.max(Number(limit) || 100, 1), 300),
+    );
+  }
+
+  async listOwnerActivity(limit = 100) {
+    return this.all(
+      `SELECT ac.id, ac.kind, ac.detail, ac.created_at, b.name AS business_name
+         FROM activities ac
+         JOIN businesses b ON b.id = ac.business_id
+        ORDER BY ac.created_at DESC
+        LIMIT ?`,
+      Math.min(Math.max(Number(limit) || 100, 1), 300),
+    );
+  }
+
+  async listOwnerUsage(limit = 100) {
+    return this.all(
+      `SELECT u.id, u.provider, u.model, u.input_tokens, u.output_tokens,
+              u.total_tokens, u.latency_ms, u.status, u.created_at,
+              b.name AS business_name, a.name AS agent_name
+         FROM ai_usage u
+         JOIN businesses b ON b.id = u.business_id
+         LEFT JOIN agents a ON a.id = u.agent_id
+        ORDER BY u.created_at DESC
+        LIMIT ?`,
+      Math.min(Math.max(Number(limit) || 100, 1), 300),
+    );
+  }
 }

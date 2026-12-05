@@ -1,0 +1,914 @@
+/* ==========================================================================
+   Avenoris shared interface system
+   Direction: a night operations room. Brushed graphite, instrument glass,
+   plotted traces, one mint signal. The richness sits in real product state,
+   never in the chrome.
+
+   Contents
+     1. Type
+     2. Tokens
+     3. Motion primitives
+     4. Shared details
+     5. Agent network
+     6. Charts
+     7. Reduced motion
+   ========================================================================== */
+
+/* 1. Type ---------------------------------------------------------------- */
+
+@font-face {
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("/shared/fonts/geist-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6,
+    U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122,
+    U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("/shared/fonts/geist-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7,
+    U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F,
+    U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F,
+    U+A720-A7FF;
+}
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 400 500;
+  font-display: swap;
+  src: url("/shared/fonts/geist-mono-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6,
+    U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122,
+    U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 400 500;
+  font-display: swap;
+  src: url("/shared/fonts/geist-mono-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7,
+    U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F,
+    U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F,
+    U+A720-A7FF;
+}
+
+/* 2. Tokens -------------------------------------------------------------- */
+
+:root {
+  /* Ink ramp. Every surface is a step on one tinted neutral, never a hue. */
+  --av-deep: #060809;
+  --av-bg: #080b0c;
+  --av-panel: #0d1112;
+  --av-raised: #141a1b;
+  --av-raised-2: #1a2122;
+  --av-line: rgba(233, 239, 236, 0.075);
+  --av-line-strong: rgba(233, 239, 236, 0.145);
+  --av-line-bright: rgba(233, 239, 236, 0.24);
+  --av-text: #e9efec;
+  --av-text-2: #9ca8a3;
+  --av-muted: #74807b;
+
+  /* One signal accent, drawn from the mint instrument lamp. */
+  --av-accent: #9fe6cf;
+  --av-accent-strong: #7bd8ba;
+  --av-accent-ink: #07130f;
+  --av-accent-soft: rgba(159, 230, 207, 0.075);
+  --av-accent-line: rgba(159, 230, 207, 0.32);
+
+  /* Semantic tones, muted into the ramp. */
+  --av-amber: #d7b078;
+  --av-amber-soft: rgba(215, 176, 120, 0.08);
+  --av-rose: #e08d8d;
+  --av-rose-soft: rgba(224, 141, 141, 0.075);
+  --av-positive: #86d3ab;
+
+  --av-sans: "Geist", "Segoe UI", "Helvetica Neue", Arial, system-ui, sans-serif;
+  --av-mono: "Geist Mono", "Cascadia Mono", "SFMono-Regular", Consolas,
+    "Liberation Mono", monospace;
+
+  /* Spacing steps. Everything composes from these. */
+  --av-1: 4px;
+  --av-2: 8px;
+  --av-3: 12px;
+  --av-4: 16px;
+  --av-5: 20px;
+  --av-6: 24px;
+  --av-8: 32px;
+  --av-10: 40px;
+  --av-12: 48px;
+  --av-16: 64px;
+  --av-20: 80px;
+  --av-24: 96px;
+  --av-32: 128px;
+
+  --av-r-xs: 4px;
+  --av-r-sm: 6px;
+  --av-r-md: 9px;
+  --av-r-lg: 13px;
+  --av-r-xl: 18px;
+
+  --av-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --av-dur-press: 120ms;
+  --av-dur-hover: 160ms;
+  --av-dur-menu: 200ms;
+  --av-dur-enter: 420ms;
+  --av-dur-slow: 620ms;
+
+  --av-shadow-window: 0 1px 0 rgba(255, 255, 255, 0.035) inset,
+    0 24px 64px -24px rgba(0, 0, 0, 0.7);
+  --av-focus: 0 0 0 2px var(--av-bg), 0 0 0 4px var(--av-accent);
+
+  color-scheme: dark;
+}
+
+/* 3. Motion primitives --------------------------------------------------- */
+
+html.av-motion-ready {
+  --av-motion: 1;
+}
+
+/* Entrance: one short fade and rise, never a different direction per card. */
+html.av-motion-ready [data-reveal] {
+  opacity: 0;
+  transform: translate3d(0, 10px, 0);
+}
+html.av-motion-ready [data-reveal].av-in {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity var(--av-dur-enter) var(--av-ease),
+    transform var(--av-dur-enter) var(--av-ease);
+  transition-delay: var(--av-delay, 0ms);
+}
+
+html.av-motion-ready [data-reveal-group] > * {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0);
+}
+html.av-motion-ready [data-reveal-group].av-in > * {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity var(--av-dur-enter) var(--av-ease),
+    transform var(--av-dur-enter) var(--av-ease);
+  transition-delay: calc(var(--av-delay, 0ms) + var(--av-i, 0) * 45ms);
+}
+
+[data-reveal],
+[data-reveal-group] > * {
+  will-change: auto;
+}
+
+/* A route change, for surfaces that do not use the View Transitions API. */
+.av-page-enter {
+  animation: av-page-in 260ms var(--av-ease) both;
+}
+@keyframes av-page-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* View Transitions: a quiet crossfade with 4px of travel. */
+::view-transition-old(root) {
+  animation: av-vt-out 180ms var(--av-ease) both;
+}
+::view-transition-new(root) {
+  animation: av-vt-in 260ms var(--av-ease) both;
+}
+@keyframes av-vt-out {
+  to {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+}
+@keyframes av-vt-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+}
+
+/* Press feedback: a 2% scale down, nothing bouncy. */
+.av-press {
+  transition:
+    transform var(--av-dur-press) var(--av-ease),
+    color var(--av-dur-hover) var(--av-ease),
+    background-color var(--av-dur-hover) var(--av-ease),
+    border-color var(--av-dur-hover) var(--av-ease);
+}
+.av-press:active {
+  transform: scale(0.98);
+}
+
+/* Indeterminate progress. Transform only, so it stays on the compositor. */
+.av-progress {
+  position: relative;
+  height: 1px;
+  overflow: hidden;
+  background: var(--av-line);
+}
+.av-progress::after {
+  position: absolute;
+  inset: 0;
+  width: 36%;
+  background: var(--av-accent);
+  content: "";
+  transform: translateX(-110%);
+  animation: av-progress 1.15s var(--av-ease) infinite;
+}
+@keyframes av-progress {
+  0% {
+    transform: translateX(-110%);
+  }
+  60%,
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+/* 4. Shared details ------------------------------------------------------ */
+
+.av-mono {
+  font-family: var(--av-mono);
+  font-variant-numeric: tabular-nums;
+}
+.av-tabular {
+  font-variant-numeric: tabular-nums;
+}
+.av-kicker {
+  color: var(--av-muted);
+  font-family: var(--av-mono);
+  font-size: 10px;
+  letter-spacing: 0;
+  line-height: 1.4;
+}
+.av-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--av-line);
+  border-radius: var(--av-r-xs);
+  color: var(--av-muted);
+  font-family: var(--av-mono);
+  font-size: 9px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.av-key {
+  display: inline-grid;
+  min-width: 18px;
+  height: 18px;
+  place-items: center;
+  padding: 0 4px;
+  border: 1px solid var(--av-line-strong);
+  border-bottom-color: rgba(233, 239, 236, 0.24);
+  border-radius: 4px;
+  color: var(--av-muted);
+  background: var(--av-raised);
+  font-family: var(--av-mono);
+  font-size: 9px;
+  line-height: 1;
+}
+.av-dot {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  flex: 0 0 5px;
+  border-radius: 50%;
+  background: var(--av-muted);
+}
+.av-dot.working,
+.av-dot.active,
+.av-dot.completed {
+  background: var(--av-positive);
+}
+.av-dot.attention,
+.av-dot.needs_approval {
+  background: var(--av-amber);
+}
+.av-dot.failed,
+.av-dot.paused {
+  background: var(--av-rose);
+}
+.av-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Tooltip used by the chart and the network. */
+.av-tip {
+  position: absolute;
+  z-index: 4;
+  max-width: 220px;
+  padding: 7px 9px;
+  border: 1px solid var(--av-line-strong);
+  border-radius: var(--av-r-sm);
+  color: var(--av-text);
+  background: var(--av-raised-2);
+  box-shadow: 0 12px 28px -12px rgba(0, 0, 0, 0.7);
+  font-family: var(--av-mono);
+  font-size: 10px;
+  line-height: 1.5;
+  pointer-events: none;
+  transform: translate(-50%, -100%);
+  transition:
+    opacity var(--av-dur-hover) var(--av-ease),
+    transform var(--av-dur-hover) var(--av-ease);
+}
+.av-tip[hidden] {
+  display: block !important;
+  opacity: 0;
+  transform: translate(-50%, calc(-100% + 4px));
+}
+
+/* 5. Agent network ------------------------------------------------------ */
+
+.av-net {
+  position: relative;
+  min-height: 640px;
+  isolation: isolate;
+}
+.av-net::before {
+  position: absolute;
+  z-index: -1;
+  inset: 12% 8%;
+  border-radius: 50%;
+  background: radial-gradient(
+    closest-side,
+    rgba(159, 230, 207, 0.035),
+    transparent 72%
+  );
+  content: "";
+  pointer-events: none;
+}
+.av-net-canvas {
+  position: absolute;
+  inset: 0;
+}
+.av-net-edges {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.av-edge {
+  fill: none;
+  stroke: var(--av-line-strong);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+  transition: stroke 320ms var(--av-ease);
+}
+.av-edge.is-active {
+  stroke: var(--av-accent-line);
+  stroke-dasharray: 3 6;
+  animation: av-flow 1.4s linear infinite;
+}
+.av-edge.is-attention {
+  stroke: rgba(215, 176, 120, 0.38);
+  stroke-dasharray: 3 6;
+  animation: av-flow 2.1s linear infinite;
+}
+.av-edge.is-paused {
+  stroke: rgba(224, 141, 141, 0.24);
+  stroke-dasharray: 1 5;
+}
+.av-edge.is-dim {
+  stroke: rgba(233, 239, 236, 0.055);
+}
+.av-edge.is-selected {
+  stroke: var(--av-accent);
+  stroke-width: 1.4;
+}
+@keyframes av-flow {
+  to {
+    stroke-dashoffset: -36;
+  }
+}
+
+/* Traveling pulse: a single dot on a path that carries real work. */
+.av-pulse {
+  fill: var(--av-accent);
+  opacity: 0.9;
+}
+.av-pulse.is-attention {
+  fill: var(--av-amber);
+}
+
+.av-net-core {
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  top: 50%;
+  display: grid;
+  width: 216px;
+  min-height: 104px;
+  place-content: center;
+  justify-items: center;
+  padding: 16px 20px;
+  border: 1px solid var(--av-line-bright);
+  border-radius: var(--av-r-lg);
+  color: var(--av-text);
+  background: linear-gradient(
+    180deg,
+    rgba(26, 33, 34, 0.96),
+    rgba(13, 17, 18, 0.98)
+  );
+  box-shadow: var(--av-shadow-window);
+  text-align: center;
+  transform: translate(-50%, -50%);
+}
+.av-net-core::after {
+  position: absolute;
+  inset: 6px;
+  border: 1px solid rgba(233, 239, 236, 0.045);
+  border-radius: calc(var(--av-r-lg) - 6px);
+  content: "";
+  pointer-events: none;
+}
+.av-core-mark {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  place-items: center;
+  border: 1px solid var(--av-line-bright);
+  border-radius: var(--av-r-sm);
+  color: var(--av-accent);
+  font-family: var(--av-mono);
+  font-size: 12px;
+}
+.av-core-name {
+  display: block;
+  overflow: hidden;
+  max-width: 180px;
+  margin-top: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.av-core-meta {
+  display: block;
+  margin-top: 3px;
+  color: var(--av-muted);
+  font-family: var(--av-mono);
+  font-size: 9px;
+  line-height: 1.5;
+}
+.av-core-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--av-line);
+  color: var(--av-text-2);
+  font-family: var(--av-mono);
+  font-size: 9px;
+}
+
+/* A department label is a station on the ring, not a glowing hub. */
+.av-dept {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px;
+  border: 1px solid var(--av-line);
+  border-radius: var(--av-r-xs);
+  color: var(--av-muted);
+  background: var(--av-bg);
+  font-family: var(--av-mono);
+  font-size: 9px;
+  line-height: 1.4;
+  white-space: nowrap;
+  transform: translate(-50%, -50%);
+}
+.av-dept b {
+  color: var(--av-text-2);
+  font-weight: 400;
+}
+.av-dept.is-empty {
+  border-style: dashed;
+  color: rgba(116, 128, 123, 0.7);
+}
+.av-dept.is-lit {
+  border-color: var(--av-accent-line);
+  color: var(--av-text-2);
+}
+
+/* Agent node: a compact instrument card at its ring position. */
+.av-node {
+  position: absolute;
+  z-index: 3;
+  display: grid;
+  width: 176px;
+  min-height: 54px;
+  grid-template-columns: 28px minmax(0, 1fr) 8px;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 9px;
+  border: 1px solid var(--av-line-strong);
+  border-radius: var(--av-r-md);
+  color: var(--av-text);
+  background: rgba(13, 17, 18, 0.96);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  text-align: left;
+  transform: translate(-50%, -50%);
+  transition:
+    border-color 220ms var(--av-ease),
+    background-color 220ms var(--av-ease),
+    box-shadow 220ms var(--av-ease),
+    opacity 220ms var(--av-ease);
+}
+.av-node:hover {
+  border-color: var(--av-line-bright);
+  background: var(--av-raised);
+}
+.av-node:focus-visible {
+  outline: 0;
+  box-shadow: var(--av-focus);
+}
+.av-node.is-selected {
+  border-color: rgba(159, 230, 207, 0.55);
+  background: #101918;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.045) inset,
+    0 0 0 1px rgba(159, 230, 207, 0.12);
+}
+.av-node-glyph {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border: 1px solid var(--av-line-strong);
+  border-radius: var(--av-r-sm);
+  color: var(--av-text-2);
+  background: var(--av-panel);
+  font-family: var(--av-mono);
+  font-size: 9px;
+}
+.av-node.working .av-node-glyph {
+  border-color: rgba(134, 211, 171, 0.32);
+  color: var(--av-positive);
+}
+.av-node.attention .av-node-glyph {
+  border-color: rgba(215, 176, 120, 0.36);
+  color: var(--av-amber);
+}
+.av-node.paused .av-node-glyph {
+  border-color: rgba(224, 141, 141, 0.3);
+  color: var(--av-rose);
+}
+.av-node-copy {
+  min-width: 0;
+}
+.av-node-copy strong {
+  display: block;
+  overflow: hidden;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.av-node-copy span {
+  display: block;
+  overflow: hidden;
+  margin-top: 2px;
+  color: var(--av-muted);
+  font-family: var(--av-mono);
+  font-size: 8.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.av-node-state {
+  position: relative;
+  display: grid;
+  width: 8px;
+  height: 8px;
+  place-items: center;
+}
+.av-node-state i {
+  display: block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--av-muted);
+}
+.av-node.working .av-node-state i {
+  background: var(--av-positive);
+}
+.av-node.attention .av-node-state i {
+  background: var(--av-amber);
+}
+.av-node.paused .av-node-state i {
+  background: var(--av-rose);
+}
+/* Live rings only for agents the backend reports as working or waiting. */
+.av-node.working .av-node-state::after,
+.av-node.attention .av-node-state::after {
+  position: absolute;
+  inset: -3px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  color: inherit;
+  content: "";
+  opacity: 0;
+  animation: av-live 2.6s var(--av-ease) infinite;
+}
+.av-node.working .av-node-state::after {
+  color: rgba(134, 211, 171, 0.5);
+}
+.av-node.attention .av-node-state::after {
+  color: rgba(215, 176, 120, 0.55);
+}
+@keyframes av-live {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.6);
+  }
+  70%,
+  100% {
+    opacity: 0;
+    transform: scale(2.4);
+  }
+}
+.av-node.is-dimmed {
+  opacity: 0.46;
+}
+.av-node.is-dimmed:hover,
+.av-node.is-dimmed:focus-visible {
+  opacity: 1;
+}
+
+/* Systems owned by the tenant, drawn as small satellites near the core. */
+.av-system {
+  position: absolute;
+  z-index: 2;
+  display: grid;
+  width: 128px;
+  gap: 1px;
+  padding: 7px 9px;
+  border: 1px solid var(--av-line);
+  border-radius: var(--av-r-sm);
+  color: var(--av-muted);
+  background: var(--av-panel);
+  font-family: var(--av-mono);
+  font-size: 8.5px;
+  line-height: 1.45;
+  transform: translate(-50%, -50%);
+}
+.av-system b {
+  color: var(--av-text-2);
+  font-family: var(--av-sans);
+  font-size: 11px;
+  font-weight: 500;
+}
+.av-system.is-connected {
+  border-color: rgba(159, 230, 207, 0.22);
+}
+
+.av-net-empty {
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  bottom: 18px;
+  color: var(--av-muted);
+  font-family: var(--av-mono);
+  font-size: 9px;
+  text-align: center;
+  transform: translateX(-50%);
+}
+
+/* The accessible, mobile-first representation of the same data. */
+.av-net-rail {
+  display: none;
+}
+.av-net-rail-group {
+  position: relative;
+  padding: 0 0 18px 20px;
+}
+.av-net-rail-group::before {
+  position: absolute;
+  top: 6px;
+  bottom: -6px;
+  left: 5px;
+  width: 1px;
+  background: var(--av-line-strong);
+  content: "";
+}
+.av-net-rail-group:last-child::before {
+  bottom: auto;
+  height: 6px;
+}
+.av-net-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  color: var(--av-text-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.av-net-rail-head span {
+  color: var(--av-muted);
+  font-family: var(--av-mono);
+  font-size: 9px;
+  font-weight: 400;
+}
+.av-net-rail-item {
+  position: relative;
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border: 1px solid var(--av-line);
+  border-radius: var(--av-r-sm);
+  color: var(--av-text);
+  background: var(--av-panel);
+  text-align: left;
+}
+.av-net-rail-item + .av-net-rail-item {
+  margin-top: 6px;
+}
+.av-net-rail-item::before {
+  position: absolute;
+  top: 50%;
+  left: -15px;
+  width: 15px;
+  height: 1px;
+  background: var(--av-line-strong);
+  content: "";
+}
+.av-net-rail-item .av-node-glyph {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  font-size: 8px;
+}
+.av-net-rail-empty {
+  padding: 2px 0 0 2px;
+  color: var(--av-muted);
+  font-family: var(--av-mono);
+  font-size: 9px;
+}
+
+/* 6. Charts ------------------------------------------------------------- */
+
+.av-chart {
+  position: relative;
+  width: 100%;
+}
+.av-chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.av-chart .grid-line {
+  stroke: var(--av-line);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.av-chart .axis-label {
+  fill: var(--av-muted);
+  font-family: var(--av-mono);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+.av-chart .trace-area {
+  fill: rgba(159, 230, 207, 0.07);
+  stroke: none;
+}
+.av-chart .trace-line {
+  fill: none;
+  stroke: var(--av-accent);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.av-chart .trace-dot {
+  fill: var(--av-bg);
+  stroke: var(--av-accent);
+  stroke-width: 1.6;
+  vector-effect: non-scaling-stroke;
+}
+.av-chart .trace-dot.is-last {
+  fill: var(--av-accent);
+}
+.av-chart .crosshair {
+  stroke: var(--av-line-bright);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.av-chart .hit {
+  fill: transparent;
+  cursor: crosshair;
+}
+.av-chart .av-bar {
+  fill: rgba(159, 230, 207, 0.2);
+  transform-box: fill-box;
+  transform-origin: bottom;
+  transition: fill var(--av-dur-hover) var(--av-ease);
+}
+.av-chart .av-bar.is-accent {
+  fill: var(--av-accent);
+}
+.av-chart .av-bar:hover {
+  fill: rgba(159, 230, 207, 0.42);
+}
+.av-chart .bar-label {
+  fill: var(--av-muted);
+  font-family: var(--av-mono);
+  font-size: 9px;
+}
+.av-chart-figure {
+  color: var(--av-text);
+  font-family: var(--av-mono);
+  font-size: 26px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+  line-height: 1;
+}
+
+.av-meter {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--av-raised-2);
+}
+.av-meter > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--av-accent);
+  transform: scaleX(var(--v, 0));
+  transform-origin: left;
+  transition: transform 520ms var(--av-ease);
+}
+
+/* 7. Reduced motion ----------------------------------------------------- */
+
+@media (max-width: 760px) {
+  .av-net {
+    min-height: 0;
+  }
+  .av-net-canvas {
+    display: none;
+  }
+  .av-net-rail {
+    display: block;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.av-motion-ready [data-reveal],
+  html.av-motion-ready [data-reveal-group] > * {
+    opacity: 1;
+    transform: none;
+  }
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none;
+  }
+  .av-edge.is-active,
+  .av-edge.is-attention,
+  .av-progress::after,
+  .av-node.working .av-node-state::after,
+  .av-node.attention .av-node-state::after {
+    animation: none;
+  }
+  .av-edge.is-active,
+  .av-edge.is-attention {
+    stroke-dasharray: 4 4;
+  }
+}
