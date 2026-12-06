@@ -736,6 +736,21 @@ async function executePlan({
   if (!leased) {
     return detail(store, membership.business_id, run.id);
   }
+  /* A provider call can outlive one step boundary. Renew while a step is in
+     flight so a watcher cannot steal the run in the middle of a provider or
+     tool call and execute the same work twice. */
+  const heartbeat = setInterval(() => {
+    store
+      .renewExecutionLease({
+        kind: "orchestration",
+        runId: run.id,
+        businessId: membership.business_id,
+        token: leaseToken,
+        until: new Date(Date.now() + 300 * 1000).toISOString(),
+        now: new Date().toISOString(),
+      })
+      .catch(() => null);
+  }, 60_000);
 
   try {
   for (let index = startIndex; index < steps.length; index += 1) {
@@ -1280,6 +1295,7 @@ async function executePlan({
     options,
   });
   } finally {
+    clearInterval(heartbeat);
     await store
       .releaseExecutionLease({
         kind: "orchestration",

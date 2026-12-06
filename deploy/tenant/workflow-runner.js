@@ -235,6 +235,18 @@ async function executeSteps({
     now: new Date().toISOString(),
   });
   if (!leased) return detail(store, businessId, run.id);
+  const heartbeat = setInterval(() => {
+    store
+      .renewExecutionLease({
+        kind: "workflow",
+        runId: run.id,
+        businessId,
+        token: leaseToken,
+        until: new Date(Date.now() + 300 * 1000).toISOString(),
+        now: new Date().toISOString(),
+      })
+      .catch(() => null);
+  }, 60_000);
 
   try {
   for (let index = startIndex; index < workflow.steps.length; index += 1) {
@@ -459,6 +471,7 @@ async function executeSteps({
   });
   return detail(store, businessId, run.id);
   } finally {
+    clearInterval(heartbeat);
     await store
       .releaseExecutionLease({
         kind: "workflow",
