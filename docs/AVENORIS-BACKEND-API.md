@@ -1529,17 +1529,21 @@ workspace's Sites list, so publication from here is not possible. See
 - No email verification, password reset or invitation consent flow.
 - Rate limits are isolate-local and reset on isolate recycling.
 - AI telemetry is isolate-local; durable usage is stored per business in D1.
-- Integrations have a schema table but no API endpoints yet.
 - Workflow execution is synchronous: a run makes up to six provider calls in
   one request. Runs that stay `running` for more than 15 minutes are closed as
   failed (with their step and task) when the overview, task list or workflow
-  list is next loaded, and the closure is audited; there is no background queue.
+  list is next loaded, and the closure is audited. Durable `background_jobs`
+  rows exist for follow-up work, but the AI executor does not run on that queue
+  yet.
 - Orchestration is also synchronous: one run can make up to eight provider
   calls (planner, six specialists, verifier). Stale `planning` or `running` runs
-  are closed with their queued steps and tasks by the same sweep. There is no
-  background queue or resumable worker yet.
-- There is no agent enable/disable or configuration endpoint yet; `agents.manage`
-  is reserved and Bot City is read-only.
+  are closed with their queued steps and tasks by the same sweep. A resume
+  endpoint continues an interrupted run from persisted output; running the
+  executor itself as a durable worker is still future work.
+- The platform endpoints for integrations, documents, tools, n8n, monitoring,
+  export and account management are documented separately in
+  [`PLATFORM-API.md`](./PLATFORM-API.md). They exist and are tested against
+  mocks; live external services still require the owner's credentials.
 - There is no generic manual task-creation endpoint and no task-detail endpoint.
   Tasks are created by AI execution; use the task list and decision route.
 - Tasks have no priority, progress percentage or per-agent activity events.

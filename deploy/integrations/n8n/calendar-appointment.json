@@ -1,0 +1,72 @@
+{
+  "name": "Avenoris · Calendar appointment",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "avenoris-calendar-appointment",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "2a7b2e6f-5e8b-4d2f-8b21-calendar0001",
+      "name": "Avenoris webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "webhookId": "avenoris-calendar-appointment"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "b1", "name": "executionId", "value": "={{ $json.body.executionId }}", "type": "string" },
+            { "id": "b2", "name": "summary", "value": "={{ $json.body.payload.summary }}", "type": "string" },
+            { "id": "b3", "name": "start", "value": "={{ $json.body.payload.start }}", "type": "string" },
+            { "id": "b4", "name": "end", "value": "={{ $json.body.payload.end }}", "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "2a7b2e6f-5e8b-4d2f-8b21-calendar0002",
+      "name": "Normalise Avenoris payload",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "calendar": "primary",
+        "start": "={{ $json.start }}",
+        "end": "={{ $json.end }}",
+        "additionalFields": { "summary": "={{ $json.summary }}" }
+      },
+      "id": "2a7b2e6f-5e8b-4d2f-8b21-calendar0003",
+      "name": "Create event (connect Google Calendar)",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [460, 0],
+      "credentials": {}
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"ok\": true, \"executionId\": $('Normalise Avenoris payload').item.json.executionId } }}"
+      },
+      "id": "2a7b2e6f-5e8b-4d2f-8b21-calendar0004",
+      "name": "Acknowledge",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 0]
+    }
+  ],
+  "connections": {
+    "Avenoris webhook": { "main": [[{ "node": "Normalise Avenoris payload", "type": "main", "index": 0 }]] },
+    "Normalise Avenoris payload": { "main": [[{ "node": "Create event (connect Google Calendar)", "type": "main", "index": 0 }]] },
+    "Create event (connect Google Calendar)": { "main": [[{ "node": "Acknowledge", "type": "main", "index": 0 }]] }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": ["avenoris"]
+}

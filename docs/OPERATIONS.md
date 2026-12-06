@@ -1,0 +1,151 @@
+# Operations
+
+This is the runbook for the platform layer. Nothing in this document was
+executed against production; no deployment, remote migration or DNS change was
+performed.
+
+## Environment
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `DB` | yes | D1 binding for all tenant data |
+| `APP_ORIGIN` | yes | Exact public origin; origin checks and OAuth callback |
+| `INTEGRATION_ENCRYPTION_KEY` | for integrations | 32-byte base64/hex master key, or passphrase |
+| `FILES` | optional | R2 binding for documents above 1.2 MB |
+| `AI_PROVIDER` | optional | `cloudflare-workers-ai` (default), `groq`, `gemini`, `omniroute` |
+| `AI_FALLBACK_PROVIDERS` | optional | Comma-separated provider ids, tried in order |
+| `AI_MODEL` | optional | Must be on the selected provider's allowlist |
+| `AI_RETRY_PER_PROVIDER` | optional | 0–3, default 1 |
+| `AI_TIMEOUT_MS` | optional | 3000–60000, default 25000 |
+| `GROQ_API_KEY` | for Groq | server only |
+| `GEMINI_API_KEY` | for Gemini | server only |
+| `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_AI_TOKEN` | for Workers AI REST | not needed when the `AI` binding exists |
+| `OMNIROUTE_BASE_URL` + `OMNIROUTE_API_KEY` + `OMNIROUTE_MODELS` | for OmniRoute | OpenAI-compatible endpoint and allowlist |
+| `AI_PRICE_<PROVIDER>_INPUT_PER_MTOK` / `..._OUTPUT_PER_MTOK` | optional | USD per 1M tokens; without it cost is `null` |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | for Google OAuth | callback `${APP_ORIGIN}/api/integrations/callback` |
+| `HUBSPOT_CLIENT_ID` / `HUBSPOT_CLIENT_SECRET` | for HubSpot OAuth | same callback |
+| `AVENORIS_AI_TOKEN` | legacy route only | server-to-server bearer gate |
+| `AVENORIS_LEGACY_AI_ENABLED` | legacy route only | must be exactly `true` |
+
+Never put any of these in `deploy/os` or `deploy/public`.
+
+## Migrations
+
+| File | Contents |
+| --- | --- |
+| `0001_multitenant.sql` | accounts, tenants, sessions, agents, tasks, usage, audit |
+| `0002_onboarding.sql` | workspace requests, invitations |
+| `0003_business_memory.sql` | business knowledge |
+| `0004_workflow_runs.sql` | workflow runs and steps |
+| `0005_legacy_knowledge_permissions.sql` | legacy knowledge grants |
+| `0006_orchestrator.sql` | orchestrator runs, steps, messages, usage attribution |
+| `0007_platform.sql` | documents, integration credentials, n8n, tools, jobs, errors, cost |
+
+Apply them in order. `0007` is additive: it adds columns to `ai_usage` and
+`integrations` and creates new tables.
+
+```bash
+# remote D1, with authorization
+bunx wrangler d1 execute <database> --remote --file=deploy/db/migrations/0007_platform.sql
+```
+
+Local development applies every file automatically to an in-memory database.
+
+## Deploy sequence (authorized only)
+
+1. Run `bun run check`.
+2. Apply any new migrations.
+3. Set `APP_ORIGIN`, `INTEGRATION_ENCRYPTION_KEY` and one AI credential as
+   Worker secrets.
+4. `bun run build:deploy`.
+5. Deploy with `sites.manifest.json`.
+6. Enable a cron trigger if the host supports `scheduled()`:
+
+```toml
+[triggers]
+crons = ["*/5 * * * *"]
+```
+
+7. Open `/api/health` and confirm `runtime.database`, `runtime.objectStorage`,
+   `runtime.encryption` and the provider chain.
+8. Sign in, connect one provider, run one tool, approve it and inspect
+   `GET /api/business/monitoring`.
+
+If the host does not invoke `scheduled()`, jobs still run through `waitUntil`
+from the request that enqueues them; a periodic external trigger should be added
+later to drain jobs after a restart.
+
+## Background jobs
+
+- Table: `background_jobs`.
+- Kinds: `n8n.trigger`, `document.process` (enqueued by the helper; uploads
+  currently process synchronously), `tool.execute`.
+- Claim: one row at a time, `status = running`, `lease_until = now + 2 min`.
+- Retry: up to `max_attempts` (3 for n8n), with a growing delay.
+- Recovery: an expired lease is requeued by `runDueJobs`; after the last attempt
+  the job is `failed` and an `error_events` row is written.
+
+Manual inspection:
+
+```sql
+SELECT id, kind, status, attempts, run_at, lease_until, last_error
+FROM background_jobs ORDER BY created_at DESC LIMIT 50;
+```
+
+## Recovery runbook
+
+| Symptom | Check | Action |
+| --- | --- | --- |
+| Orchestration stuck in `needs_approval` | task row and `orchestrator_steps` | Approve/reject the task; if the decision was recorded but resume failed, `POST /api/business/orchestrations/:id/resume` |
+| Workflow run stuck | `workflow_runs.status`, step rows | The task decision resumes it; stale runs are closed by the sweeper on task/workflow reads |
+| Job stuck `running` | `lease_until` in the past | Next pump requeues it; no manual update needed |
+| Integration `error` | `integrations.health_json` | Re-check health, then reconnect |
+| n8n `error` | `n8n_connections.health_json` | `POST /n8n/connection/test`, then update the key |
+| AI `AI_NOT_CONFIGURED` | `/api/ai/status` | Add a provider credential; no call is made without one |
+| AI fallback used | `ai_usage.provider_attempts_json` | Expected during a primary outage |
+
+## Backups
+
+- Application backup: `.backups/avenoris-2026-12-03-pre-backend-only.tar.gz`
+  (repository files only, not the database).
+- D1 has no automatic backup in this project. Before a migration, export:
+
+```bash
+bunx wrangler d1 export <database> --remote --output=backup-$(date +%F).sql
+```
+
+- Restore by importing into a fresh database and pointing `DB` at it.
+- Test the restore procedure on a staging database before relying on it.
+- There is no down-migration. Roll back by restoring the export and deploying the
+  previous Worker bundle.
+
+## Monitoring
+
+- `GET /api/business/monitoring` — tasks, tools, jobs, errors, usage, documents,
+  integration health, attention counters.
+- `GET /api/business/errors` — sanitized stored errors.
+- `GET /api/owner/monitoring` — platform totals (platform owner only).
+- `GET /api/owner/jobs` — recent jobs across tenants (platform owner only).
+- Structured logs are single-line JSON on stdout; route them to the host's log
+  drain. They never contain prompts, document text, cookies or tokens.
+
+## Key rotation
+
+1. Generate a new 32-byte key.
+2. Read every encrypted row with the old key and re-seal it with the new key
+   (a small admin script, run once, outside the Worker).
+3. Deploy the new `INTEGRATION_ENCRYPTION_KEY`.
+4. Verify one health check per provider.
+
+Rotating without re-sealing makes existing credentials unreadable; the affected
+connections must be reconnected.
+
+## Local development
+
+```bash
+PORT=8787 bun run dev
+```
+
+The dev harness applies all migrations to in-memory SQLite, sets a local-only
+encryption key, and deliberately configures no AI provider. Files up to 1.2 MB
+are stored in D1; object storage is absent.

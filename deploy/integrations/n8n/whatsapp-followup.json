@@ -1,0 +1,74 @@
+{
+  "name": "Avenoris · WhatsApp follow-up",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "avenoris-whatsapp-followup",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "3b8c3f70-6f9c-4e30-9c32-whatsapp0001",
+      "name": "Avenoris webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "webhookId": "avenoris-whatsapp-followup"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "c1", "name": "executionId", "value": "={{ $json.body.executionId }}", "type": "string" },
+            { "id": "c2", "name": "to", "value": "={{ $json.body.payload.to }}", "type": "string" },
+            { "id": "c3", "name": "templateName", "value": "={{ $json.body.payload.templateName }}", "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "3b8c3f70-6f9c-4e30-9c32-whatsapp0002",
+      "name": "Normalise Avenoris payload",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v20.0/REPLACE_PHONE_NUMBER_ID/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { \"messaging_product\": \"whatsapp\", \"to\": $json.to, \"type\": \"template\", \"template\": { \"name\": $json.templateName, \"language\": { \"code\": \"en\" } } } }}",
+        "options": {}
+      },
+      "id": "3b8c3f70-6f9c-4e30-9c32-whatsapp0003",
+      "name": "Send template (connect Meta token)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 0],
+      "credentials": {}
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"ok\": true, \"executionId\": $('Normalise Avenoris payload').item.json.executionId } }}"
+      },
+      "id": "3b8c3f70-6f9c-4e30-9c32-whatsapp0004",
+      "name": "Acknowledge",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 0]
+    }
+  ],
+  "connections": {
+    "Avenoris webhook": { "main": [[{ "node": "Normalise Avenoris payload", "type": "main", "index": 0 }]] },
+    "Normalise Avenoris payload": { "main": [[{ "node": "Send template (connect Meta token)", "type": "main", "index": 0 }]] },
+    "Send template (connect Meta token)": { "main": [[{ "node": "Acknowledge", "type": "main", "index": 0 }]] }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": ["avenoris"]
+}

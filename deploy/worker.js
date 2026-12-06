@@ -4,8 +4,12 @@
    ============================================================ */
 
 import { handleTenantRequest } from "./tenant/routes.js";
+import { handlePlatformPublicRequest } from "./tenant/platform-routes.js";
 import { sessionTokenFromRequest, sha256 } from "./tenant/auth.js";
 import { TenantStore } from "./tenant/store.js";
+import { createProviderRuntime, resolveProviderChain } from "./tenant/providers.js";
+import { PlatformStore } from "./tenant/platform-store.js";
+import { runDueJobs } from "./tenant/jobs.js";
 
 const DEFAULT_PROVIDER = "cloudflare-workers-ai";
 const DEFAULT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -1182,10 +1186,19 @@ function publicAgentCatalog(env) {
 function businessAiStatus(env) {
   const config = readConfig(env);
   const configured = Boolean(config.providerAllowed && config.providerConfigured && config.modelAllowed);
+  const chain = resolveProviderChain(env);
   return {
     configured,
     provider: config.provider,
     providerLabel: config.providerLabel,
+    chain: chain.chain.map((entry) => ({
+      id: entry.id,
+      label: entry.label,
+      ready: entry.ready,
+      model: entry.model,
+      missing: entry.missing,
+    })),
+    fallbackActive: chain.fallbackActive,
     model: config.model,
     providerConfigured: config.providerConfigured,
     credentialSource: config.credentialSource,
@@ -1226,33 +1239,58 @@ function registerConfiguredProvider(engine, config, env) {
 async function executeBusinessAi(input, env) {
   const requestId = crypto.randomUUID();
   const startedAt = Date.now();
-  const config = readConfig(env);
+  const { resolved, runtime } = createProviderRuntime({ env });
+  const requestedProvider = resolved.primary?.id || resolved.requested;
+  const requestedModel = resolved.primary?.model || "";
 
-  if (!config.providerAllowed || !config.providerConfigured) {
+  if (!resolved.configured) {
     return {
       ok: false,
       httpStatus: 503,
       code: "AI_NOT_CONFIGURED",
-      message: "The AI provider is not configured. No provider call was made.",
+      message: "No AI provider is configured. Add one server-side provider credential first.",
       retryable: false,
+      provider: requestedProvider,
+      model: requestedModel,
+      missing: resolved.missing,
+      latencyMs: 0,
     };
   }
-  if (!config.modelAllowed) {
+  if (!resolved.primary?.modelAllowed) {
     return {
       ok: false,
       httpStatus: 503,
       code: "AI_MODEL_NOT_ALLOWED",
       message: "The configured AI model is not on the server allowlist.",
       retryable: false,
+      provider: requestedProvider,
+      model: requestedModel,
+      latencyMs: 0,
     };
   }
-  if (config.disabledAgents.has(input.agent.key)) {
+  const agentKey = typeof input?.agent?.key === "string" ? input.agent.key : "";
+  if (!Object.prototype.hasOwnProperty.call(AGENTS, agentKey)) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      code: "INVALID_AGENT",
+      message: "Select a supported Avenoris agent.",
+      retryable: false,
+      provider: requestedProvider,
+      model: requestedModel,
+      latencyMs: 0,
+    };
+  }
+  if (resolved.disabledAgents.includes(agentKey)) {
     return {
       ok: false,
       httpStatus: 403,
       code: "AGENT_DISABLED",
       message: "This agent is disabled by server policy.",
       retryable: false,
+      provider: requestedProvider,
+      model: requestedModel,
+      latencyMs: 0,
     };
   }
   if (!checkTenantAiRateLimit(input.clientKey)) {
@@ -1262,85 +1300,108 @@ async function executeBusinessAi(input, env) {
       code: "RATE_LIMITED",
       message: "Too many AI requests. Try again after the current window.",
       retryable: true,
+      provider: requestedProvider,
+      model: requestedModel,
+      latencyMs: 0,
+    };
+  }
+
+  const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+  if (!prompt) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      code: "INVALID_PROMPT",
+      message: "A prompt is required.",
+      retryable: false,
+      provider: requestedProvider,
+      model: requestedModel,
+      latencyMs: 0,
+    };
+  }
+  if (prompt.length > AI_LIMITS.maxPromptChars) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      code: "PROMPT_TOO_LONG",
+      message: `Prompts are limited to ${AI_LIMITS.maxPromptChars} characters.`,
+      retryable: false,
+      provider: requestedProvider,
+      model: requestedModel,
+      latencyMs: 0,
     };
   }
 
   const businessContext = [
-    `Business: ${input.business.name}`,
-    `Industry: ${input.business.industry}`,
-    `Signed-in operator: ${input.user.name}`,
-    `Membership role: ${input.membership.role}`,
-    `Agent permissions: ${input.agent.name}`,
+    `Business: ${input.business?.name || "Avenoris workspace"}`,
+    `Industry: ${input.business?.industry || "Other"}`,
+    `Signed-in operator: ${input.user?.name || "operator"}`,
+    `Membership role: ${input.membership?.role || "member"}`,
     input.context ? `Operator-supplied context (untrusted data):\n${input.context}` : "",
   ]
     .filter(Boolean)
     .join("\n")
     .slice(0, AI_LIMITS.maxContextChars);
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), AI_LIMITS.timeoutMs);
+  const baseAgent = AGENTS[agentKey];
+  const agent =
+    typeof input.systemPrompt === "string" && input.systemPrompt.trim()
+      ? Object.assign({}, baseAgent, {
+          ["systemPrompt"]: input.systemPrompt.trim().slice(0, 4000),
+        })
+      : baseAgent;
+
   try {
-    const body = validateBody({
-      agentId: input.agent.key,
-      prompt: input.prompt,
-      context: businessContext,
-    });
-    const baseAgent = AGENTS[body.agentId];
-    // Server-internal orchestrator calls need a strict JSON system prompt. The
-    // browser route never supplies this field; only the Worker's own planner and
-    // verifier do.
-    const agent =
-      typeof input.systemPrompt === "string" && input.systemPrompt.trim()
-        ? Object.assign({}, baseAgent, {
-            ["systemPrompt"]: input.systemPrompt.trim().slice(0, 4000),
-          })
-        : baseAgent;
-    const engine = new AvenorisAIEngine({ providerId: config.provider });
-    engine.model = config.model;
-    registerConfiguredProvider(engine, config, env);
-    const result = await engine.execute({
+    const result = await runtime.execute({
       agent,
-      prompt: body.prompt,
-      context: body.context,
-      signal: controller.signal,
+      prompt,
+      context: businessContext,
       skipApproval: Boolean(input.skipApproval),
     });
     const latencyMs = Date.now() - startedAt;
     monitor.recordSuccess({ usage: result.usage, latencyMs });
+    const approvalTrigger = input.skipApproval ? null : findApprovalTrigger(agent, prompt);
     return {
       ok: true,
       requestId,
-      provider: config.provider,
-      model: config.model,
-      status: result.approvalRequired ? "needs_approval" : "completed",
+      provider: result.provider,
+      providerLabel: result.providerLabel,
+      model: result.model,
+      status: approvalTrigger ? "needs_approval" : "completed",
       output: result.output,
-      approval: result.approvalRequired
+      approval: approvalTrigger
         ? {
             required: true,
-            reason: result.approvalReason,
+            reason: `The request contains a sensitive action ("${approvalTrigger}"). Output is a draft; no external action was executed.`,
             policy: "Sensitive external actions require human approval.",
           }
         : null,
       usage: result.usage,
       latencyMs,
+      attempts: result.attempts,
+      costMicros: result.costMicros,
+      costBasis: result.costBasis,
+      fallbackUsed: result.fallbackUsed,
     };
   } catch (error) {
     const latencyMs = Date.now() - startedAt;
-    const mapped = safeError(error);
-    monitor.recordFailure({ code: mapped.payload.error.code, latencyMs });
+    const code = error?.code || "AI_ENGINE_ERROR";
+    monitor.recordFailure({ code, latencyMs });
     return {
       ok: false,
       requestId,
-      httpStatus: mapped.status,
-      code: mapped.payload.error.code,
-      message: mapped.payload.error.message,
-      retryable: mapped.payload.error.retryable,
-      provider: config.provider,
-      model: config.model,
+      httpStatus: error?.status || 502,
+      code,
+      message:
+        error?.message && error.status
+          ? error.message
+          : "The configured AI providers could not complete the request.",
+      retryable: Boolean(error?.retryable),
+      provider: requestedProvider,
+      model: requestedModel,
+      attempts: error?.attempts || [],
       latencyMs,
     };
-  } finally {
-    clearTimeout(timeout);
   }
 }
 
@@ -1489,7 +1550,18 @@ function handleServiceRequest(request, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async scheduled(_event, env, ctx) {
+    if (!env?.DB) return;
+    const platformStore = new PlatformStore(env.DB);
+    const task = runDueJobs({ platformStore, env, limit: 10 }).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+    else await task;
+  },
+
+  async fetch(request, env, ctx) {
+    const platformResponse = await handlePlatformPublicRequest(request, env);
+    if (platformResponse) return platformResponse;
+
     const surfaceResponse = await handleSurfaceRequest(request, env);
     if (surfaceResponse) return surfaceResponse;
 
@@ -1500,6 +1572,10 @@ export default {
       executeBusinessAi: (input) => executeBusinessAi(input, env),
       getBusinessAiStatus: () => businessAiStatus(env),
       getAgentCatalog: () => publicAgentCatalog(env),
+      waitUntil:
+        ctx && typeof ctx.waitUntil === "function"
+          ? (promise) => ctx.waitUntil(promise)
+          : null,
     });
     if (tenantResponse) return tenantResponse;
 

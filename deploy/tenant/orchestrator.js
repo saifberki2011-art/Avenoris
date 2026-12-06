@@ -310,6 +310,9 @@ async function recordUsage(store, { businessId, userId, agentId, result, status,
     status,
     requestId: result.requestId,
     orchestratorRunId: runId || null,
+    costMicros: result.costMicros ?? null,
+    costBasis: result.costBasis ?? null,
+    attempts: result.attempts ?? null,
     now,
   });
 }

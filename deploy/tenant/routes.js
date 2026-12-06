@@ -40,6 +40,9 @@ import {
   templateById,
   validateWorkflowSteps,
 } from "./workflow-runner.js";
+import { PlatformStore } from "./platform-store.js";
+import { handlePlatformTenantRequest } from "./platform-routes.js";
+import { denyApprovedTool, executeApprovedTool } from "./tools.js";
 import {
   OrchestratorError,
   getOrchestration,
@@ -628,6 +631,9 @@ async function handleBusinessAi(request, store, context, options) {
         latencyMs: result.latencyMs ?? null,
         status: "failed",
         requestId: result.requestId,
+        costMicros: result.costMicros ?? null,
+        costBasis: result.costBasis ?? null,
+        attempts: result.attempts ?? null,
         now: nowIso(),
       });
     }
@@ -673,6 +679,9 @@ async function handleBusinessAi(request, store, context, options) {
     latencyMs: result.latencyMs ?? null,
     status: taskStatus,
     requestId: result.requestId,
+    costMicros: result.costMicros ?? null,
+    costBasis: result.costBasis ?? null,
+    attempts: result.attempts ?? null,
     now: nowIso(),
   });
   await store.addActivity({
@@ -693,6 +702,12 @@ async function handleBusinessAi(request, store, context, options) {
     approval: result.approval ?? null,
     usage: result.usage,
     latencyMs: result.latencyMs,
+    provider: result.provider,
+    providerLabel: result.providerLabel ?? null,
+    model: result.model,
+    fallbackUsed: Boolean(result.fallbackUsed),
+    costMicros: result.costMicros ?? null,
+    attempts: result.attempts ?? [],
   });
 }
 
@@ -1178,7 +1193,7 @@ async function handleBusinessTasks(request, store, context) {
   });
 }
 
-async function decideTask({ request, store, context, membership, task, options, scope }) {
+async function decideTask({ request, store, env, context, membership, task, options, scope }) {
   const body = await readJson(request);
   const decision = body.decision === "approve" || body.decision === "reject" ? body.decision : "";
   if (!decision) throw new TenantError("INVALID_DECISION", "Choose approve or reject.", 400);
@@ -1336,7 +1351,52 @@ async function decideTask({ request, store, context, membership, task, options, 
       }
     }
   }
-  return { status, workflowRun, orchestration };
+  // A tool approval is enforced here, at the execution boundary. The decision
+  // is already persisted; the tool runs exactly once and its real result is
+  // recorded on the execution row.
+  let toolExecution = null;
+  const platformStore = new PlatformStore(store.db);
+  const pendingTool = await platformStore
+    .findToolExecutionByApprovalTask(membership.business_id, task.id)
+    .catch(() => null);
+  if (pendingTool) {
+    try {
+      toolExecution =
+        decision === "approve"
+          ? await executeApprovedTool({
+              platformStore,
+              env,
+              businessId: membership.business_id,
+              userId: context.user.id,
+              approvalTaskId: task.id,
+              now: nowIso(),
+            })
+          : await denyApprovedTool({
+              platformStore,
+              businessId: membership.business_id,
+              approvalTaskId: task.id,
+              now: nowIso(),
+            });
+    } catch (error) {
+      toolExecution = {
+        id: pendingTool.id,
+        tool: pendingTool.tool,
+        status: "failed",
+        error: String(error?.message || "The approved tool failed."),
+      };
+      await store.updateTaskStatus(task.id, membership.business_id, "failed", nowIso());
+      await store.addActivity({
+        businessId: membership.business_id,
+        actorUserId: context.user.id,
+        kind: "error",
+        detail: `${pendingTool.tool} failed after approval (${error?.code || "TOOL_FAILED"})`,
+        now: nowIso(),
+      });
+    }
+  }
+  const finalStatus =
+    decision === "approve" && toolExecution?.status === "failed" ? "failed" : status;
+  return { status: finalStatus, workflowRun, orchestration, toolExecution };
 }
 
 async function handleBusinessTaskDecision(request, store, context, taskId, options) {
@@ -1348,9 +1408,10 @@ async function handleBusinessTaskDecision(request, store, context, taskId, optio
   if (task.status !== "needs_approval") {
     throw new TenantError("TASK_NOT_AWAITING_APPROVAL", "This task is not awaiting approval.", 409);
   }
-  const { status, workflowRun, orchestration } = await decideTask({
+  const { status, workflowRun, orchestration, toolExecution } = await decideTask({
     request,
     store,
+    env: options.env,
     context,
     membership,
     task,
@@ -1368,6 +1429,14 @@ async function handleBusinessTaskDecision(request, store, context, taskId, optio
           id: orchestration.id,
           status: orchestration.status,
           error: orchestration.error || null,
+        }
+      : null,
+    tool: toolExecution
+      ? {
+          id: toolExecution.id,
+          tool: toolExecution.tool,
+          status: toolExecution.status,
+          error: toolExecution.error || null,
         }
       : null,
   });
@@ -1517,9 +1586,10 @@ async function handleOwnerTaskDecision(request, store, context, businessId, task
     status: "active",
     permissions_json: JSON.stringify(permissionsForRole("owner")),
   };
-  const { status, workflowRun, orchestration } = await decideTask({
+  const { status, workflowRun, orchestration, toolExecution } = await decideTask({
     request,
     store,
+    env: options.env,
     context,
     membership,
     task,
@@ -1537,6 +1607,14 @@ async function handleOwnerTaskDecision(request, store, context, businessId, task
           id: orchestration.id,
           status: orchestration.status,
           error: orchestration.error || null,
+        }
+      : null,
+    tool: toolExecution
+      ? {
+          id: toolExecution.id,
+          tool: toolExecution.tool,
+          status: toolExecution.status,
+          error: toolExecution.error || null,
         }
       : null,
   });
@@ -1642,6 +1720,8 @@ export async function handleTenantRequest(request, env, options = {}) {
   }
 
   const store = new TenantStore(env.DB);
+  // Bind env for handlers that receive the shared option bag instead of env.
+  options = { ...options, env };
   const methods = new Map([
     ["/api/auth/register", ["POST"]],
     ["/api/auth/login", ["POST"]],
@@ -1726,6 +1806,15 @@ export async function handleTenantRequest(request, env, options = {}) {
     }
 
     const context = await requireSession(request, store);
+
+    // Platform completion routes live in their own module. They run after the
+    // session is verified and never bypass tenant membership or CSRF checks.
+    const platformResponse = await handlePlatformTenantRequest(request, env, {
+      store,
+      context,
+      options,
+    });
+    if (platformResponse) return platformResponse;
 
     if (path === "/api/business/onboard") {
       return await handleOnboard(request, store, context);

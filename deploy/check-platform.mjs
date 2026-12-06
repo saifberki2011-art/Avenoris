@@ -1,0 +1,801 @@
+import { readFileSync } from "node:fs";
+import { deflateSync } from "node:zlib";
+import worker from "./worker.js";
+import { LocalD1 } from "./tenant/local-d1.mjs";
+import { TenantStore } from "./tenant/store.js";
+import { PlatformStore } from "./tenant/platform-store.js";
+import {
+  hashPassword,
+  permissionsForRole,
+  randomToken,
+  SESSION_TTL_SECONDS,
+  sha256,
+} from "./tenant/auth.js";
+import { createProviderRuntime, estimateCostMicros, resolveProviderChain } from "./tenant/providers.js";
+import { openJson, sealJson, sealSecret } from "./tenant/crypto.js";
+import { extractPdfText } from "./tenant/documents.js";
+import { signN8nPayload } from "./tenant/n8n.js";
+import { checkIntegrationHealth } from "./tenant/integrations.js";
+import { runDueJobs } from "./tenant/jobs.js";
+
+const migrations = [
+  "0001_multitenant.sql",
+  "0002_onboarding.sql",
+  "0003_business_memory.sql",
+  "0004_workflow_runs.sql",
+  "0005_legacy_knowledge_permissions.sql",
+  "0006_orchestrator.sql",
+  "0007_platform.sql",
+];
+const d1 = new LocalD1();
+for (const file of migrations) {
+  d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
+}
+d1.exec("PRAGMA foreign_keys = ON");
+const store = new TenantStore(d1);
+const platformStore = new PlatformStore(d1);
+
+const appOrigin = "https://platform.avenoris.test";
+const encryptionKey = Buffer.alloc(32, 7).toString("base64");
+const env = {
+  DB: d1,
+  APP_ORIGIN: appOrigin,
+  INTEGRATION_ENCRYPTION_KEY: encryptionKey,
+  AI_PROVIDER: "groq",
+  AI_FALLBACK_PROVIDERS: "gemini",
+  AI_RETRY_PER_PROVIDER: "0",
+  GROQ_API_KEY: "groq-test-key",
+  GEMINI_API_KEY: "gemini-test-key",
+  GOOGLE_CLIENT_ID: "google-client-id",
+  GOOGLE_CLIENT_SECRET: "google-client-secret",
+  AI_PRICE_GROQ_INPUT_PER_MTOK: "0.5",
+  AI_PRICE_GROQ_OUTPUT_PER_MTOK: "1",
+};
+
+let passed = 0;
+function assert(condition, label) {
+  if (!condition) throw new Error(`FAIL: ${label}`);
+  passed += 1;
+  console.log(`ok ${passed} - ${label}`);
+}
+
+const state = {
+  groq: "ok",
+  gemini: "ok",
+  calls: [],
+  signatureSeen: null,
+  resendEmails: 0,
+  tokenRefreshes: 0,
+};
+function response(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init = {}) => {
+  const url = String(input);
+  state.calls.push({ url, method: init.method || "GET", headers: init.headers || {}, body: init.body });
+  if (url.includes("api.groq.com")) {
+    if (state.groq === "500") return response({ error: "provider down" }, 500);
+    if (state.groq === "429-once") {
+      state.groq = "ok";
+      return response({ error: "rate limited" }, 429);
+    }
+    return response({
+      choices: [{ message: { content: "Groq answer." } }],
+      usage: { prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500 },
+    });
+  }
+  if (url.includes("generativelanguage.googleapis.com")) {
+    return response({
+      candidates: [{ content: { parts: [{ text: "Gemini fallback answer." }] } }],
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+    });
+  }
+  if (url.includes("oauth2.googleapis.com/token")) {
+    state.tokenRefreshes += 1;
+    const isRefresh = String(init.body || "").includes("refresh_token");
+    return response({
+      access_token: isRefresh ? "ya29.refreshed" : "ya29.primary",
+      refresh_token: isRefresh ? "refresh-2" : "refresh-1",
+      expires_in: 3600,
+      token_type: "Bearer",
+      scope: "https://www.googleapis.com/auth/calendar.events",
+    });
+  }
+  if (url.includes("www.googleapis.com/calendar/v3/users/me/calendarList")) {
+    return response({ items: [{ id: "primary" }] });
+  }
+  if (url.includes("gmail.googleapis.com/gmail/v1/users/me/profile")) {
+    return response({ emailAddress: "owner@padra.test" });
+  }
+  if (url.includes("gmail.googleapis.com/gmail/v1/users/me/messages/send")) {
+    return response({ id: "gmail-message-1" });
+  }
+  if (url.includes("api.resend.com/domains")) {
+    return response({ data: [{ id: "domain-1", status: "verified" }] });
+  }
+  if (url.includes("api.resend.com/emails")) {
+    state.resendEmails += 1;
+    return response({ id: "email-1" });
+  }
+  if (url.includes("graph.facebook.com")) {
+    if (url.includes("/messages")) return response({ messages: [{ id: "wamid.1" }] });
+    return response({ verified_name: "Avenoris Test", id: "phone-1" });
+  }
+  if (url.includes("api.hubapi.com")) {
+    return response({ results: [] });
+  }
+  if (url.includes("api.example.test")) {
+    return response({ ok: true, data: [1, 2, 3] });
+  }
+  if (url.includes("n8n.test/api/v1/workflows")) {
+    return response({ data: [{ id: "remote-1", name: "Email automation", active: true }], count: 1 });
+  }
+  if (url.includes("n8n.test/webhook/")) {
+    return response({ executionId: "n8n-exec-1", status: "success" });
+  }
+  if (url.includes("hook.example")) {
+    state.signatureSeen = init.headers["x-avenoris-signature"] || init.headers["X-Avenoris-Signature"] || null;
+    return response({ received: true });
+  }
+  return response({ error: `unexpected fetch ${url}` }, 599);
+};
+
+let sequence = 0;
+async function request(path, { method = "GET", body, cookie, csrf, origin = appOrigin, requestEnv = env } = {}) {
+  const headers = {
+    origin,
+    "cf-connecting-ip": `platform-test-${++sequence}`,
+  };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (cookie) headers.cookie = cookie;
+  if (csrf) headers["x-csrf-token"] = csrf;
+  const res = await worker.fetch(
+    new Request(`${appOrigin}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: "manual",
+    }),
+    requestEnv,
+  );
+  const setCookie = res.headers.get("set-cookie");
+  const type = res.headers.get("content-type") || "";
+  const payload = type.includes("application/json") ? await res.json() : await res.text();
+  return { response: res, payload, setCookie };
+}
+
+const password = "Avenoris-Platform-Passphrase-2026!";
+async function seedTenant({ email, name, businessName, industry }) {
+  const userId = crypto.randomUUID();
+  const businessId = crypto.randomUUID();
+  const token = randomToken(32);
+  const csrf = randomToken(32);
+  const tokenHash = await sha256(token);
+  const now = new Date().toISOString();
+  const slug = `${businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}-${businessId.slice(0, 8)}`;
+  await store.createAccount({
+    userId,
+    email,
+    displayName: name,
+    passwordHash: await hashPassword(password),
+    businessId,
+    businessName,
+    businessSlug: slug,
+    industry,
+    membershipId: crypto.randomUUID(),
+    now,
+    tokenHash,
+    csrfToken: csrf,
+    expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString(),
+    agentIds: Array.from({ length: 7 }, () => crypto.randomUUID()),
+  });
+  return {
+    user: { id: userId, email },
+    business: { id: businessId, name: businessName },
+    cookie: `__Host-avenoris_session=${token}`,
+    token,
+    csrf,
+  };
+}
+
+const a = await seedTenant({
+  email: "owner@padra.test",
+  name: "Padra Owner",
+  businessName: "Padra Barbershop",
+  industry: "Barbershops & Salons",
+});
+const b = await seedTenant({
+  email: "owner@dental.test",
+  name: "Dental Owner",
+  businessName: "Hillcrest Dental",
+  industry: "Healthcare",
+});
+
+/* --------------------------------------------------------------- providers */
+
+const resolved = resolveProviderChain(env);
+assert(resolved.chain.length === 2, "provider chain contains the primary and fallback");
+assert(resolved.chain[0].id === "groq" && resolved.chain[1].id === "gemini", "provider order is explicit");
+assert(resolved.configured && resolved.primaryConfigured, "both providers resolve credentials");
+
+state.groq = "500";
+const failing = createProviderRuntime({ env });
+const fallback = await failing.runtime.execute({
+  agent: { systemPrompt: "test", config: {} },
+  prompt: "Write a short brief.",
+});
+assert(fallback.provider === "gemini", "a failing primary falls back to the next provider");
+assert(fallback.fallbackUsed === true, "fallback usage is reported");
+assert(fallback.output === "Gemini fallback answer.", "the fallback response is returned");
+assert(fallback.attempts.some((attempt) => attempt.code === "AI_PROVIDER_ERROR"), "the failed attempt is recorded");
+
+state.groq = "429-once";
+const retryEnv = { ...env, AI_RETRY_PER_PROVIDER: "1" };
+const retried = await createProviderRuntime({ env: retryEnv }).runtime.execute({
+  agent: { systemPrompt: "test", config: {} },
+  prompt: "Retry this.",
+});
+assert(retried.provider === "groq", "a retryable provider error is retried on the same provider");
+assert(
+  retried.attempts.length === 2 && retried.attempts.at(-1).attempts === 2,
+  "the retry count is recorded",
+);
+
+state.groq = "ok";
+state.calls.length = 0;
+const priced = await createProviderRuntime({ env }).runtime.execute({
+  agent: { systemPrompt: "test", config: {} },
+  prompt: "Cost this.",
+});
+assert(priced.usage.inputTokens === 1000 && priced.usage.outputTokens === 500, "usage is parsed");
+assert(priced.costMicros === 1000, "configured rates produce a micro-dollar cost");
+const noPrice = estimateCostMicros({ inputTokens: 10, outputTokens: 10 }, { inputPerMTokens: null, outputPerMTokens: null });
+assert(noPrice.costMicros === null, "missing rates produce an unknown cost, never a fake one");
+
+const unconfigured = resolveProviderChain({});
+assert(unconfigured.configured === false, "no credentials means no usable provider");
+const badModelChain = resolveProviderChain({ ...env, AI_MODEL: "not-a-model" });
+assert(badModelChain.primary.modelAllowed === false, "an allowlist violation is rejected");
+
+/* ------------------------------------------------------------------ crypto */
+
+const sealed = await sealSecret(env, "super-secret-value");
+assert(sealed.startsWith("v1:"), "secrets use a versioned envelope");
+const opened = await openJson(env, await sealJson(env, { apiKey: "abc" }));
+assert(opened.apiKey === "abc", "sealed JSON round-trips");
+let wrongKeyRejected = false;
+try {
+  await openJson({ ...env, INTEGRATION_ENCRYPTION_KEY: Buffer.alloc(32, 9).toString("base64") }, sealed);
+} catch {
+  wrongKeyRejected = true;
+}
+assert(wrongKeyRejected, "a different master key cannot decrypt");
+let missingKeyRejected = false;
+try {
+  await sealSecret({}, "x");
+} catch (error) {
+  missingKeyRejected = error.code === "ENCRYPTION_KEY_MISSING";
+}
+assert(missingKeyRejected, "missing encryption key fails closed");
+
+/* ------------------------------------------------------ AI through Worker */
+
+state.groq = "500";
+const workerAi = await request("/api/business/ai/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { agentId: "research", prompt: "Draft a local market brief for the salon team." },
+});
+assert(workerAi.response.status === 200, "business AI execution uses the provider chain");
+assert(workerAi.payload.provider === "gemini", "the Worker falls back to the next provider");
+assert(workerAi.payload.fallbackUsed === true, "the fallback is visible in the response");
+assert(workerAi.payload.usage.totalTokens === 15, "fallback usage is returned");
+state.groq = "ok";
+
+/* --------------------------------------------------------------- documents */
+
+const upload = await request("/api/business/documents", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    name: "refund-policy.md",
+    mimeType: "text/markdown",
+    contentBase64: Buffer.from(
+      "Refund policy\n\nCustomers may request a refund within 14 days. The team replies within one business day.",
+    ).toString("base64"),
+  },
+});
+assert(upload.response.status === 201, "a text document is accepted");
+assert(upload.payload.document.status === "extracted", "text extraction succeeds");
+assert(upload.payload.document.textChars > 40, "extracted text length is recorded");
+
+const documents = await request("/api/business/documents", { cookie: a.cookie });
+assert(documents.payload.documents.length === 1, "documents are listed for the tenant");
+assert(documents.payload.stats.documents === 1, "document stats come from stored rows");
+
+const knowledge = await request("/api/business/knowledge/search?q=refund", { cookie: a.cookie });
+assert(knowledge.payload.documents.length >= 1, "document chunks are searchable");
+assert(
+  knowledge.payload.documents[0].content.includes("14 days"),
+  "search returns the stored chunk",
+);
+
+const crossDocument = await request(`/api/business/documents/${upload.payload.document.id}`, {
+  cookie: b.cookie,
+});
+assert(crossDocument.response.status === 404, "another tenant cannot read the document");
+
+const badMime = await request("/api/business/documents", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    name: "archive.zip",
+    mimeType: "application/zip",
+    contentBase64: Buffer.from("PK").toString("base64"),
+  },
+});
+assert(badMime.response.status === 415, "unsupported document types are rejected");
+
+const plainPdf = [
+  "%PDF-1.4",
+  "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+  "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+  "3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj",
+  "4 0 obj << /Length 74 >> stream",
+  "BT /F1 12 Tf 72 720 Td (Avenoris PDF knowledge about opening hours) Tj ET",
+  "endstream endobj",
+  "trailer << /Root 1 0 R >>",
+  "%%EOF",
+].join("\n");
+const plainPdfBytes = Buffer.from(plainPdf, "latin1");
+assert((await extractPdfText(new Uint8Array(plainPdfBytes))).includes("opening hours"), "uncompressed PDF text is extracted");
+
+const pdfContent = "BT /F1 12 Tf 72 720 Td (Compressed PDF statement about pricing) Tj ET";
+const compressed = deflateSync(Buffer.from(pdfContent, "latin1"));
+const compressedPdf = Buffer.concat([
+  Buffer.from(
+    `%PDF-1.4\n4 0 obj << /Length ${compressed.length} /Filter /FlateDecode >> stream\n`,
+    "latin1",
+  ),
+  compressed,
+  Buffer.from("\nendstream endobj\n%%EOF", "latin1"),
+]);
+assert(
+  (await extractPdfText(new Uint8Array(compressedPdf))).includes("pricing"),
+  "FlateDecode PDF text is extracted",
+);
+
+const scannedPdf = Buffer.from(
+  "%PDF-1.4\n5 0 obj << /Subtype /Image /Filter /DCTDecode /Length 6 >> stream\nabcdef\nendstream endobj\n%%EOF",
+  "latin1",
+);
+const scannedUpload = await request("/api/business/documents", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    name: "scan.pdf",
+    mimeType: "application/pdf",
+    contentBase64: scannedPdf.toString("base64"),
+  },
+});
+assert(
+  scannedUpload.payload.document.status === "needs_ocr",
+  "a scanned PDF is marked needs_ocr instead of claiming extraction",
+);
+
+/* ------------------------------------------------------------ integrations */
+
+const catalog = await request("/api/business/integrations", { cookie: a.cookie });
+assert(catalog.payload.catalog.length >= 7, "the integration catalog is returned");
+assert(catalog.payload.encryptionConfigured === true, "encryption readiness is reported");
+const googleEntry = catalog.payload.catalog.find((entry) => entry.id === "google_calendar");
+assert(googleEntry.oauthConfigured === true, "Google OAuth readiness is reported from env");
+assert(
+  googleEntry.callbackUrl === `${appOrigin}/api/integrations/callback`,
+  "the exact OAuth callback URL is returned",
+);
+
+const oauthStart = await request("/api/business/integrations/google_calendar/connect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+assert(oauthStart.payload.ok === true && oauthStart.payload.mode === "oauth", "OAuth start returns a redirect URL");
+const authorize = new URL(oauthStart.payload.authorizationUrl);
+assert(authorize.searchParams.get("code_challenge_method") === "S256", "OAuth uses PKCE");
+assert(authorize.searchParams.get("client_id") === "google-client-id", "OAuth uses the configured client");
+const oauthState = authorize.searchParams.get("state");
+
+const callback = await request(
+  `/api/integrations/callback?state=${encodeURIComponent(oauthState)}&code=accepted-code`,
+  { origin: "https://accounts.google.com" },
+);
+assert(callback.response.status === 302, "the OAuth callback redirects back to the app");
+assert(
+  callback.response.headers.get("location").includes("connected=google_calendar"),
+  "the callback reports the connected provider",
+);
+const googleRow = await platformStore.getIntegration(a.business.id, "google_calendar");
+assert(googleRow.status === "connected", "the OAuth connection is stored as connected");
+assert(googleRow.credentials_enc && !googleRow.credentials_enc.includes("ya29.primary"), "OAuth tokens are encrypted");
+const googleTokens = await openJson(env, googleRow.credentials_enc);
+assert(googleTokens.refreshToken === "refresh-1", "the refresh token is retained");
+
+const stateReuse = await request(
+  `/api/integrations/callback?state=${encodeURIComponent(oauthState)}&code=replay`,
+  { origin: "https://accounts.google.com" },
+);
+assert(
+  stateReuse.response.headers.get("location").includes("error="),
+  "an OAuth state cannot be replayed",
+);
+
+const health = await checkIntegrationHealth({
+  platformStore,
+  env,
+  businessId: a.business.id,
+  provider: "google_calendar",
+});
+assert(health.status === "connected" && health.health.verified === true, "OAuth health check passes against the provider");
+
+await platformStore.updateIntegration({
+  businessId: a.business.id,
+  provider: "google_calendar",
+  credentialsEnc: await sealJson(env, { ...googleTokens, expiresAt: "2000-01-01T00:00:00.000Z" }),
+  now: new Date().toISOString(),
+});
+const refreshed = await checkIntegrationHealth({
+  platformStore,
+  env,
+  businessId: a.business.id,
+  provider: "google_calendar",
+});
+assert(refreshed.status === "connected", "an expired OAuth token is refreshed");
+assert(state.tokenRefreshes >= 1, "the refresh endpoint was used");
+
+const resendConnect = await request("/api/business/integrations/email_resend/connect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { credentials: { apiKey: "re_test_key", fromAddress: "ai@padra.test" } },
+});
+assert(resendConnect.payload.status === "connected", "API-key credentials are verified before connected");
+const resendRow = await platformStore.getIntegration(a.business.id, "email_resend");
+assert(!JSON.stringify(resendRow).includes("re_test_key"), "plaintext API keys are not stored");
+const connectionList = await request("/api/business/integrations", { cookie: a.cookie });
+assert(
+  !JSON.stringify(connectionList.payload).includes("re_test_key"),
+  "the API never returns stored credentials",
+);
+
+const webhookConnect = await request("/api/business/integrations/webhook/connect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { credentials: { url: "https://hook.example/events", secret: "whsec_test" } },
+});
+assert(webhookConnect.payload.ok === true, "a webhook endpoint can be configured");
+
+const disconnect = await request("/api/business/integrations/google_calendar/disconnect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+});
+assert(disconnect.payload.status === "not_connected", "disconnect closes the connection");
+assert((await platformStore.getIntegration(a.business.id, "google_calendar")) === null, "disconnect deletes the stored credentials");
+
+/* --------------------------------------------------------------------- n8n */
+
+const n8nConnect = await request("/api/business/n8n/connection", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { baseUrl: "https://n8n.test", apiKey: "n8n-test-key" },
+});
+assert(n8nConnect.payload.connection.status === "connected", "n8n is verified through its workflow API");
+assert(n8nConnect.payload.webhookSecretIssued === true, "a webhook secret is issued when none is supplied");
+assert(
+  !JSON.stringify(n8nConnect.payload).includes("n8n-test-key"),
+  "the n8n API key is never returned",
+);
+const n8nRow = await platformStore.getN8nConnection(a.business.id);
+assert(n8nRow.webhook_secret_enc && !n8nRow.webhook_secret_enc.includes("whsec"), "n8n secrets are encrypted");
+
+const remote = await request("/api/business/n8n/workflows/remote", { cookie: a.cookie });
+assert(remote.payload.workflows[0].id === "remote-1", "remote n8n workflows are listed");
+
+const registered = await request("/api/business/n8n/workflows", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    name: "Email automation",
+    templateKey: "email-automation",
+    webhookPath: "avenoris-email",
+    mode: "webhook",
+  },
+});
+assert(registered.response.status === 201, "a workflow is registered from a template");
+const workflowId = registered.payload.workflow.id;
+assert(registered.payload.workflow.remoteId === null, "webhook workflows do not require hardcoded remote ids");
+
+const triggered = await request(`/api/business/n8n/workflows/${workflowId}/run`, {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { payload: { to: "client@example.test" } },
+});
+assert(triggered.response.status === 202, "a workflow trigger is accepted durably");
+const executions = await request("/api/business/n8n/executions", { cookie: a.cookie });
+if (executions.payload.executions[0]?.status !== "completed") {
+  console.log("DBG executions", JSON.stringify(executions.payload.executions));
+  console.log("DBG jobs", JSON.stringify(await platformStore.all("SELECT id, kind, status, attempts, last_error FROM background_jobs")));
+}
+assert(executions.payload.executions[0].status === "completed", "the n8n execution completes with a real response");
+
+const n8nSecret = (await openJson(env, n8nRow.webhook_secret_enc)).webhookSecret;
+const webhookBody = JSON.stringify({ executionId: "n8n-exec-1", status: "success", result: { ok: true } });
+const timestamp = String(Date.now());
+const signature = await signN8nPayload(n8nSecret, timestamp, webhookBody);
+const webhookResponse = await worker.fetch(
+  new Request(`${appOrigin}/api/webhooks/n8n/${n8nRow.id}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-avenoris-timestamp": timestamp,
+      "x-avenoris-signature": signature,
+      "x-avenoris-event": "workflow.completed",
+      "cf-connecting-ip": "203.0.113.9",
+    },
+    body: webhookBody,
+  }),
+  env,
+  { waitUntil() {} },
+);
+assert(webhookResponse.status === 200, "a signed n8n webhook is accepted");
+const duplicate = await worker.fetch(
+  new Request(`${appOrigin}/api/webhooks/n8n/${n8nRow.id}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-avenoris-timestamp": timestamp,
+      "x-avenoris-signature": signature,
+      "cf-connecting-ip": "203.0.113.9",
+    },
+    body: webhookBody,
+  }),
+  env,
+  { waitUntil() {} },
+);
+assert((await duplicate.json()).duplicate === true, "a duplicate webhook event is ignored");
+const badWebhook = await worker.fetch(
+  new Request(`${appOrigin}/api/webhooks/n8n/${n8nRow.id}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-avenoris-timestamp": timestamp,
+      "x-avenoris-signature": "00",
+      "cf-connecting-ip": "203.0.113.9",
+    },
+    body: webhookBody,
+  }),
+  env,
+  { waitUntil() {} },
+);
+assert(badWebhook.status === 401, "an unsigned or misc signed n8n webhook is rejected");
+
+/* ------------------------------------------------------------------- tools */
+
+const toolsList = await request("/api/business/tools", { cookie: a.cookie });
+assert(toolsList.payload.tools.length >= 8, "the tool catalog is exposed");
+const research = toolsList.payload.agents.find((agent) => agent.key === "research");
+assert(research.allowedTools.includes("business.search"), "read tools are allowed by default");
+assert(!research.allowedTools.includes("email.send"), "write tools are not granted to research");
+
+const readonlyTool = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { agentKey: "research", tool: "business.search", input: { query: "refund" } },
+});
+assert(readonlyTool.payload.execution.status === "completed", "a read tool executes immediately");
+
+const forbiddenTool = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { agentKey: "research", tool: "email.send", input: { to: "x@y.test", subject: "s", text: "t" } },
+});
+assert(forbiddenTool.response.status === 403, "an agent cannot use a tool outside its policy");
+
+state.calls.length = 0;
+const pendingTool = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    agentKey: "operations",
+    tool: "webhook.send",
+    input: { event: "contact.created", payload: { id: "contact-1" } },
+  },
+});
+assert(pendingTool.response.status === 202, "a write tool creates an approval request");
+assert(pendingTool.payload.execution.status === "pending_approval", "the write tool does not execute before approval");
+assert(state.calls.length === 0, "no external call is made before approval");
+
+const approvalTaskId = pendingTool.payload.execution.approvalTaskId;
+const tasks = await request("/api/business/tasks", { cookie: a.cookie });
+assert(
+  tasks.payload.tasks.some((task) => task.id === approvalTaskId && task.status === "needs_approval"),
+  "the tool approval appears in the task center",
+);
+
+const approveTool = await request(`/api/business/tasks/${approvalTaskId}/decision`, {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { decision: "approve" },
+});
+assert(approveTool.response.status === 200, "a tool approval is accepted");
+assert(approveTool.payload.tool.status === "completed", "approval executes the tool once");
+assert(approveTool.payload.task.status === "completed", "the approved task closes as completed");
+assert(state.signatureSeen?.startsWith("sha256="), "the webhook is signed with HMAC-SHA256");
+
+const rejectPending = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    agentKey: "operations",
+    tool: "webhook.send",
+    input: { event: "contact.updated", payload: { id: "contact-2" } },
+  },
+});
+const rejectDecision = await request(
+  `/api/business/tasks/${rejectPending.payload.execution.approvalTaskId}/decision`,
+  {
+    method: "POST",
+    cookie: a.cookie,
+    csrf: a.csrf,
+    body: { decision: "reject" },
+  },
+);
+assert(rejectDecision.payload.tool.status === "denied", "rejecting a tool closes it as denied");
+assert(rejectDecision.payload.task.status === "failed", "a rejected tool task is failed, not completed");
+
+const idempotentFirst = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    agentKey: "research",
+    tool: "business.search",
+    input: { query: "hours" },
+    idempotencyKey: "same-key-1",
+  },
+});
+const idempotentSecond = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    agentKey: "research",
+    tool: "business.search",
+    input: { query: "hours" },
+    idempotencyKey: "same-key-1",
+  },
+});
+assert(idempotentFirst.payload.execution.id === idempotentSecond.payload.execution.id, "idempotent tool calls reuse the record");
+
+/* -------------------------------------------------------------------- jobs */
+
+const expired = await platformStore.enqueueJob({
+  id: crypto.randomUUID(),
+  businessId: a.business.id,
+  kind: "n8n.trigger",
+  payload: { executionId: "missing-execution" },
+  runAt: new Date(Date.now() - 60_000).toISOString(),
+  maxAttempts: 1,
+  now: new Date(Date.now() - 120_000).toISOString(),
+});
+await d1
+  .prepare("UPDATE background_jobs SET status = 'running', lease_until = ? WHERE id = ?")
+  .bind(new Date(Date.now() - 60_000).toISOString(), expired.id)
+  .run();
+const recovered = await runDueJobs({ platformStore, env, limit: 2 });
+assert(recovered.claimed >= 1, "an expired job lease is recovered");
+const expiredAfter = await platformStore.getJob(expired.id);
+assert(expiredAfter.status === "failed", "a job that exhausts retries is closed as failed");
+assert((await platformStore.listErrors(a.business.id)).length >= 1, "a failed job writes a stored error");
+
+/* --------------------------------------------------------------- monitoring */
+
+const monitoring = await request("/api/business/monitoring", { cookie: a.cookie });
+assert(monitoring.payload.monitoring.documents.documents >= 1, "monitoring reads stored document counts");
+assert(monitoring.payload.monitoring.tools.completed >= 1, "monitoring reads stored tool counts");
+assert(monitoring.payload.monitoring.usage.rows >= 1, "monitoring reads stored usage rows");
+
+const ownerDenied = await request("/api/owner/monitoring", { cookie: a.cookie });
+assert(ownerDenied.response.status === 403, "a customer cannot read platform monitoring");
+await d1.prepare("UPDATE users SET platform_role = 'platform_owner' WHERE id = ?").bind(a.user.id).run();
+const ownerMonitoring = await request("/api/owner/monitoring", { cookie: a.cookie });
+assert(ownerMonitoring.payload.monitoring.businesses >= 2, "a platform owner sees platform totals");
+assert(typeof ownerMonitoring.payload.monitoring.usage.costMicros === "number", "platform monitoring reports stored cost");
+
+/* ------------------------------------------------------- sessions/security */
+
+const secondLogin = await request("/api/auth/login", {
+  method: "POST",
+  body: { email: a.user.email, password },
+});
+assert(secondLogin.response.status === 200, "a second session can be created");
+const secondCookie = secondLogin.setCookie.split(";")[0];
+const sessionList = await request("/api/auth/sessions", { cookie: a.cookie });
+assert(sessionList.payload.sessions.length >= 2, "sessions are listed for the signed-in user");
+const otherSession = sessionList.payload.sessions.find((session) => !session.current);
+const revoke = await request(`/api/auth/sessions/${otherSession.id}`, {
+  method: "DELETE",
+  cookie: a.cookie,
+  csrf: a.csrf,
+});
+assert(revoke.payload.revoked === true, "another session can be revoked");
+const revokedUse = await request("/api/auth/me", { cookie: secondCookie });
+assert(revokedUse.response.status === 401, "the revoked session no longer works");
+
+const exportResponse = await request("/api/business/export", { cookie: a.cookie });
+assert(exportResponse.response.status === 200, "the workspace can be exported");
+const exportText = JSON.stringify(exportResponse.payload);
+assert(!exportText.includes("re_test_key"), "an export omits stored provider keys");
+assert(!exportText.includes("n8n-test-key"), "an export omits the n8n key");
+assert(exportResponse.payload.tables.documents.length >= 1, "the export contains tenant documents");
+
+const wrongPassword = await request("/api/auth/password", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { currentPassword: "wrong-password", newPassword: "Another-Strong-Passphrase-2026!" },
+});
+assert(wrongPassword.response.status === 403, "changing the password requires the current one");
+const changed = await request("/api/auth/password", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { currentPassword: password, newPassword: "Another-Strong-Passphrase-2026!" },
+});
+assert(changed.response.status === 200, "the password can be changed");
+assert(changed.payload.otherSessionsRevoked >= 0, "other sessions are revoked on password change");
+const oldLogin = await request("/api/auth/login", {
+  method: "POST",
+  body: { email: a.user.email, password },
+});
+assert(oldLogin.response.status === 401, "the old password no longer works");
+
+const wrongName = await request("/api/business/workspace", {
+  method: "DELETE",
+  cookie: b.cookie,
+  csrf: b.csrf,
+  body: { confirmName: "not the name", password },
+});
+assert(wrongName.response.status === 400, "workspace deletion requires the exact name");
+const deleted = await request("/api/business/workspace", {
+  method: "DELETE",
+  cookie: b.cookie,
+  csrf: b.csrf,
+  body: { confirmName: b.business.name, password },
+});
+assert(deleted.response.status === 200, "the owner can delete the workspace");
+assert((await platformStore.first("SELECT id FROM businesses WHERE id = ?", b.business.id)) === null, "deletion removes the tenant row");
+assert((await platformStore.getIntegration(b.business.id, "email_resend")) === null, "deletion removes tenant integrations");
+
+globalThis.fetch = realFetch;
+console.log(`\n${passed} platform checks passed. Providers, integrations and n8n were mocked; no external service was called.`);

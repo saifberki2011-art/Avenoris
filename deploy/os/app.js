@@ -113,7 +113,8 @@ const NAV_GROUPS = [
     label: 'Connections',
     items: [
       { id: 'ai-engine', label: 'AI engine', icon: 'ai' },
-      { id: 'integrations', label: 'Integrations', icon: 'integrations' }
+      { id: 'integrations', label: 'Integrations', icon: 'integrations' },
+      { id: 'n8n', label: 'n8n workflows', icon: 'workflows' }
     ]
   },
   {
@@ -121,7 +122,8 @@ const NAV_GROUPS = [
     items: [
       { id: 'activity', label: 'Activity', icon: 'activity' },
       { id: 'usage', label: 'Usage and costs', icon: 'usage' },
-      { id: 'analytics', label: 'Analytics', icon: 'analytics' }
+      { id: 'analytics', label: 'Analytics', icon: 'analytics' },
+      { id: 'monitoring', label: 'Monitoring', icon: 'activity' }
     ]
   },
   {
@@ -129,7 +131,8 @@ const NAV_GROUPS = [
     items: [
       { id: 'team', label: 'Team', icon: 'team' },
       { id: 'settings', label: 'Settings', icon: 'settings' },
-      { id: 'memory', label: 'Shared memory', icon: 'memory' }
+      { id: 'memory', label: 'Shared memory', icon: 'memory' },
+      { id: 'knowledge', label: 'Business brain', icon: 'memory' }
     ]
   },
   {
@@ -539,18 +542,24 @@ async function loadWorkspace() {
       api('/api/business/ai/status'),
       optional('/api/health')
     ]);
-    const [usage, team, memory, workflows, orchestrations, owner, ownerAudit, ownerRequests] = await Promise.all([
+    const [usage, team, memory, workflows, orchestrations, integrations, documents, tools, monitoring, n8n, errors, owner, ownerAudit, ownerRequests] = await Promise.all([
       optional('/api/business/ai-usage'),
       optional('/api/business/team'),
       optional('/api/business/memory'),
       optional('/api/business/workflows'),
       optional('/api/business/orchestrations'),
+      optional('/api/business/integrations'),
+      optional('/api/business/documents'),
+      optional('/api/business/tools'),
+      optional('/api/business/monitoring'),
+      optional('/api/business/n8n'),
+      optional('/api/business/errors'),
       isPlatformOwner() ? optional('/api/owner/overview') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/audit') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/requests') : Promise.resolve(null)
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, memory, workflows, orchestrations, owner, ownerRequests };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, memory, workflows, orchestrations, integrations, documents, tools, monitoring, n8n, errors, owner, ownerRequests };
     state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
@@ -705,10 +714,13 @@ function renderPage() {
     workflows: renderWorkflowsPage,
     orchestrator: renderOrchestratorPage,
     integrations: renderIntegrationsPage,
+    n8n: renderN8nPage,
     'ai-engine': renderAiEnginePage,
     activity: renderActivityPage,
     usage: renderUsagePage,
     analytics: renderAnalyticsPage,
+    monitoring: renderMonitoringPage,
+    knowledge: renderKnowledgePage,
     team: renderTeamPage,
     settings: renderSettingsPage,
     memory: renderMemoryPage,
@@ -1406,67 +1418,218 @@ function integrationCard(item) {
   </article>`;
 }
 
+function integrationTone(status) {
+  if (status === 'connected') return 'live';
+  if (status === 'error') return 'attention';
+  return 'paused';
+}
+
+function integrationLabel(status) {
+  if (status === 'connected') return 'Connected';
+  if (status === 'error') return 'Needs attention';
+  return 'Not connected';
+}
+
+function integrationCard(entry, connection) {
+  const status = connection?.status || 'not_connected';
+  const health = connection?.health || {};
+  const fields = entry.fields || [];
+  const formId = `integration-form-${entry.id}`;
+  return `<article class="panel integration-card">
+    <div class="integration-top">
+      <span class="integration-mark">${icon(entry.category === 'CRM' ? 'hubspot' : entry.category === 'Calendar' ? 'calendar' : entry.category === 'Email' ? 'gmail' : entry.category === 'Messaging' ? 'whatsapp' : 'webhook')}</span>
+      <span class="state ${integrationTone(status)}">${statusDot(status === 'connected' ? 'live' : status === 'error' ? 'attention' : 'idle')}${esc(integrationLabel(status))}</span>
+    </div>
+    <div><div class="integration-name">${esc(entry.label)}</div><div class="integration-kind">${esc(entry.category)} · ${esc(entry.auth === 'oauth2' ? 'OAuth 2.0' : entry.auth === 'webhook' ? 'Signed webhook' : 'API credential')}</div></div>
+    <p class="integration-copy">${esc(entry.setup)}</p>
+    ${connection ? `<div class="fact-list">
+      ${health.note ? `<div class="fact-row"><span>Health</span><strong>${esc(short(health.note, 60))}</strong></div>` : ''}
+      <div class="fact-row"><span>Checked</span><strong>${connection.lastCheckedAt ? esc(timeFormat.format(new Date(connection.lastCheckedAt))) : 'never'}</strong></div>
+      <div class="fact-row"><span>Credentials</span><strong>${connection.hasCredentials ? 'stored (encrypted)' : 'none'}</strong></div>
+    </div>` : ''}
+    ${entry.auth === 'oauth2'
+      ? `<div class="form-actions">
+          ${entry.oauthConfigured
+            ? `<button class="button small primary" type="button" data-integration-oauth="${esc(entry.id)}">${connection ? 'Reconnect' : 'Connect'} ${esc(entry.label)}</button>`
+            : `<span class="panel-meta">OAuth app missing: ${esc((entry.oauthMissing || []).join(', ') || 'not configured')}</span>`}
+        </div>
+        ${entry.oauthConfigured ? `<p class="section-note">Callback URL: <code>${esc(entry.callbackUrl)}</code></p>` : ''}`
+      : `<form id="${formId}" data-integration-form="${esc(entry.id)}" class="stack" style="gap:10px;margin-top:10px">
+          ${fields.map((field) => `<label class="field"><span>${esc(field.label)}</span><input name="${esc(field.key)}" type="${field.secret ? 'password' : 'text'}" autocomplete="off" ${field.required ? 'required' : ''} placeholder="${field.secret ? 'Stored encrypted' : ''}"></label>`).join('')}
+          <div class="form-actions"><button class="button small primary" type="submit">Save and verify</button></div>
+        </form>`}
+    ${connection ? `<div class="form-actions" style="margin-top:10px">
+      <button class="button small secondary" type="button" data-integration-health="${esc(entry.id)}">Check health</button>
+      <button class="button small secondary" type="button" data-integration-disconnect="${esc(entry.id)}">Disconnect</button>
+    </div>` : ''}
+  </article>`;
+}
+
 function renderIntegrationsPage() {
-  const counts = state.data.overview?.counts || {};
-  const records = Number(counts.integrations || 0);
-  const connectedRecords = Number(counts.integrationsConnected || 0);
+  const envelope = state.data.integrations;
+  const unavailable = envelope?.__unavailable;
+  const catalog = envelope?.catalog || [];
+  const connections = envelope?.connections || [];
+  const byProvider = new Map(connections.map((row) => [row.provider, row]));
   const ai = state.data.ai?.ai || {};
-  const provider = providerLabel(ai.provider);
-  const providerConfigured = Boolean(ai.configured);
-  const catalogue = [
-    {
-      name: provider, kind: ai.freeTier ? 'Cloud AI · free tier' : 'Cloud AI engine', logo: 'cloud', tone: 'provider', featured: true,
-      state: providerConfigured ? 'configured' : 'available',
-      stateLabel: providerConfigured ? 'Configured' : 'Not connected',
-      copy: providerConfigured
-        ? `${provider} is configured server-side. The browser cannot read the key or change the model. ${ai.freeTier || ''}`.trim()
-        : 'No cloud provider credentials are configured on this Worker. Add a free Cloudflare Workers AI, Groq or Gemini credential server-side; the browser cannot add a key.',
-      route: 'ai-engine', routeLabel: 'Engine details'
-    },
-    { name: 'Google Calendar', kind: 'Scheduling', logo: 'calendar', copy: 'Read availability and draft calendar changes for approval.' },
-    { name: 'Gmail', kind: 'Email', logo: 'gmail', copy: 'Triage an inbox and prepare replies without sending them.' },
-    { name: 'Slack', kind: 'Team messaging', logo: 'slack', copy: 'Post approved handoffs into a team channel.' },
-    { name: 'Microsoft 365', kind: 'Outlook and Teams', logo: 'microsoft', copy: 'Work with mail, calendar and team conversations.' },
-    { name: 'WhatsApp', kind: 'Customer conversations', logo: 'whatsapp', copy: 'Draft customer replies and escalate to a person.' },
-    { name: 'HubSpot', kind: 'CRM', logo: 'hubspot', copy: 'Read pipeline context and prepare record updates.' },
-    { name: 'Webhooks', kind: 'APIs', logo: 'webhook', copy: 'Deliver approved events to a service you operate.' }
-  ].map((item) => item.featured ? item : ({
-    ...item,
-    state: connectedRecords ? 'unverified' : 'available',
-    stateLabel: connectedRecords ? 'Unverified' : 'Not connected',
-    copy: item.copy,
-    note: connectedRecords ? 'Inspect unavailable' : 'Requires integration API'
-  }));
+  const chain = ai.chain || [];
+  const n8n = state.data.n8n && !state.data.n8n.__unavailable ? state.data.n8n : null;
+  const connected = connections.filter((row) => row.status === 'connected').length;
 
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Connections', 'Integrations', 'Every connection below is shown with its real verification state. This build exposes no integration endpoint, so nothing is presented as connected.', `<span class="head-meta">${connectedRecords} connected records</span>`)}
-    ${notice('No integration API is exposed by the runtime. A connection is never marked connected from a logo, a stored row or an assumption.', 'warning', 'lock')}
-    ${connectedRecords ? `<div style="margin-top:10px">${notice(`${number(connectedRecords)} integration row${connectedRecords === 1 ? '' : 's'} in storage report a connection. This build cannot inspect or verify them, so they are labelled unverified.`, '', 'alert')}</div>` : ''}
+    ${pageHead('Workspace / Connections', 'Integrations', 'Real connection state, encrypted credentials and a health check per provider. Nothing is marked connected until the provider answers.', `<span class="head-meta">${connected} connected · ${connections.length} configured</span>`)}
+    ${unavailable ? notice(`The integration API is unavailable (${envelope.code || envelope.status}). No connection state is inferred.`, 'bad') : ''}
+    ${!envelope?.encryptionConfigured ? notice('INTEGRATION_ENCRYPTION_KEY is not configured on the server. Credentials cannot be stored until it is set.', 'warning', 'lock') : ''}
     <section class="section">
-      <div class="section-head"><div><h2 class="section-title">AI engine</h2><p class="section-note">The reasoning provider behind the seven specialists.</p></div><span class="head-meta">${esc(provider)}</span></div>
-      <div class="integration-grid">${integrationCard(catalogue[0])}<section class="panel engine-summary">
-        <div class="panel-head"><h2>Provider today</h2><span class="panel-meta">server owned</span></div>
-        <div class="panel-body"><div class="fact-list">
-          <div class="fact-row"><span>Configured provider</span><strong>${esc(providerLabel(state.data.ai?.ai?.provider))}</strong></div>
-          <div class="fact-row"><span>Runtime model</span><strong>${esc(short(state.data.ai?.ai?.model || '—', 30))}</strong></div>
-          <div class="fact-row"><span>Execution</span><strong>${esc(state.data.ai?.ai?.executionMode || 'disabled')}</strong></div>
-          <div class="fact-row"><span>Provider switching</span><strong>not exposed</strong></div>
-        </div><p class="section-note" style="margin-top:12px">Provider keys and model allowlists stay on the Worker. The browser cannot add a provider key or select a different engine.</p></div>
-      </section></div>
-    </section>
-    <section class="section">
-      <div class="section-head"><div><h2 class="section-title">Workspace tools</h2><p class="section-note">Connections that would let specialists act on the systems a business already uses.</p></div><span class="head-meta">${records} storage rows</span></div>
-      <div class="integration-grid">${catalogue.slice(1).map(integrationCard).join('')}</div>
-    </section>
-    <div class="panel" style="margin-top:18px"><div class="panel-body">
+      <div class="section-head"><div><h2 class="section-title">AI provider chain</h2><p class="section-note">The primary provider is tried first. A retryable outage moves to the next configured provider.</p></div><span class="head-meta">${chain.filter((entry) => entry.ready).length} ready</span></div>
       <div class="fact-list">
-        <div class="fact-row"><span>Integration endpoint</span><strong>not exposed</strong></div>
-        <div class="fact-row"><span>Verification method</span><strong>none in this build</strong></div>
-        <div class="fact-row"><span>Stored integration rows</span><strong>${number(records)}</strong></div>
-        <div class="fact-row"><span>Rows reporting connected</span><strong>${number(connectedRecords)}</strong></div>
+        ${chain.length ? chain.map((entry) => `<div class="fact-row"><span>${esc(entry.label)}${entry.ready ? '' : ' · missing ' + esc((entry.missing || []).join(', '))}</span><strong>${entry.ready ? esc(short(entry.model || '—', 34)) : 'not ready'}</strong></div>`).join('') : '<div class="fact-row"><span>Provider chain</span><strong>No provider configured</strong></div>'}
+        <div class="fact-row"><span>Automatic fallback</span><strong>${ai.fallbackActive ? 'active' : 'configured'}</strong></div>
       </div>
-      <p class="section-note" style="margin-top:12px">A future integration API must verify a provider handshake before this surface marks a tool connected. No credential is stored in the browser.</p>
-    </div></div>`;
+      <p class="section-note">Provider keys stay server-side. Add AI_PROVIDER, AI_FALLBACK_PROVIDERS and one free credential per provider.</p>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Provider connections</h2><p class="section-note">OAuth tokens and API keys are encrypted with the server key before storage.</p></div><span class="head-meta">${catalog.length} providers</span></div>
+      <div class="integration-grid">${catalog.map((entry) => integrationCard(entry, byProvider.get(entry.id))).join('') || '<div class="small-empty">No provider catalog returned.</div>'}</div>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">n8n</h2><p class="section-note">Workflow automation stays in n8n; Avenoris owns the tenant mapping, approval and execution record.</p></div><span class="head-meta">${n8n?.connection ? esc(n8n.connection.status) : 'not connected'}</span></div>
+      <div class="panel"><div class="panel-body">
+        <div class="fact-list">
+          <div class="fact-row"><span>Connection</span><strong>${n8n?.connection ? esc(n8n.connection.baseUrl) : 'not configured'}</strong></div>
+          <div class="fact-row"><span>Workflows mapped</span><strong>${number(n8n?.workflows?.length || 0)}</strong></div>
+        </div>
+        <div class="form-actions" style="margin-top:12px"><button class="button secondary" type="button" data-route="n8n">Open n8n workflows ${icon('arrow')}</button></div>
+      </div></div>
+    </section>`;
+}
+
+function statusPill(value) {
+  const tones = {
+    completed: 'live', connected: 'live', extracted: 'live', running: 'live',
+    failed: 'failed', denied: 'failed', error: 'attention', needs_ocr: 'attention',
+    pending_approval: 'attention', queued: 'idle', stored: 'idle'
+  };
+  const tone = tones[value] || 'idle';
+  const dot = tone === 'live' ? 'running' : tone === 'failed' ? 'failed' : tone === 'attention' ? 'attention' : 'queued';
+  return `<span class="state ${tone}">${statusDot(dot)}${esc(String(value || 'unknown').replaceAll('_', ' '))}</span>`;
+}
+
+function renderKnowledgePage() {
+  const envelope = state.data.documents;
+  const unavailable = envelope?.__unavailable;
+  const documents = envelope?.documents || [];
+  const stats = envelope?.stats || {};
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Business brain', 'Business brain', 'Documents are tenant-scoped, extracted server-side and searchable. Scanned PDFs are marked needs_ocr instead of pretending to be readable.', `<span class="head-meta">${number(stats.documents || 0)} documents</span>`)}
+    ${unavailable ? notice(`The document API is unavailable (${envelope.code || envelope.status}).`, 'bad') : ''}
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Upload knowledge</h2><p class="section-note">Text, Markdown, CSV, JSON, HTML or a text-based PDF up to 5 MB. Files above 1.2 MB need object storage.</p></div><span class="head-meta">${number(stats.textChars || 0)} characters</span></div>
+      <form id="document-form" class="panel"><div class="panel-body stack" style="gap:12px">
+        <label class="field"><span>File</span><input id="document-file" name="file" type="file" accept=".txt,.md,.markdown,.csv,.json,.html,.htm,.xml,.pdf" required></label>
+        <label class="field"><span>Name</span><input id="document-name" name="name" type="text" maxlength="160" placeholder="Refund policy"></label>
+        <div class="form-actions"><button class="button primary" type="submit">Upload and extract</button><span class="panel-meta">${envelope?.objectStorage ? 'Object storage configured' : 'D1 storage (≤ 1.2 MB per file)'}</span></div>
+      </div></form>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Search</h2><p class="section-note">Searches stored business memory and extracted document chunks.</p></div></div>
+      <form id="knowledge-search-form" class="form-row"><label class="field grow"><span>Query</span><input name="query" type="search" maxlength="200" placeholder="refund policy"></label><button class="button secondary" type="submit">Search</button></form>
+      <div id="knowledge-results" class="stack" style="gap:8px"></div>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Documents</h2><p class="section-note">${number(stats.bytes || 0)} bytes stored.</p></div></div>
+      <div class="table-wrap"><table><thead><tr><th>Name</th><th>Status</th><th>Chars</th><th>Storage</th><th>Uploaded</th><th></th></tr></thead><tbody>
+        ${documents.map((doc) => `<tr><td>${esc(doc.name)}</td><td>${statusPill(doc.status)}</td><td>${number(doc.textChars)}</td><td>${esc(doc.storage)}</td><td>${esc(timeFormat.format(new Date(doc.createdAt)))}</td><td><button class="text-link" type="button" data-document-delete="${esc(doc.id)}">Delete</button></td></tr>`).join('') || '<tr><td colspan="6"><div class="small-empty">No documents yet.</div></td></tr>'}
+      </tbody></table></div>
+    </section>`;
+}
+
+function renderMonitoringPage() {
+  const envelope = state.data.monitoring;
+  const unavailable = envelope?.__unavailable;
+  const m = envelope?.monitoring || {};
+  const attention = m.attention || {};
+  const errors = (state.data.errors && !state.data.errors.__unavailable ? state.data.errors.errors : []) || [];
+  const usage = m.usage || {};
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Operations', 'Monitoring', 'Counts come from stored rows: tasks, tool executions, jobs, errors and usage. Nothing is simulated.', `<span class="head-meta">${esc(m.generatedAt ? timeFormat.format(new Date(m.generatedAt)) : 'not synced')}</span>`)}
+    ${unavailable ? notice(`Monitoring is unavailable (${envelope.code || envelope.status}).`, 'bad') : ''}
+    <section class="section">${metrics([
+      { label: 'Failed tasks', count: Number(attention.failedTasks || 0), note: 'stored task rows' },
+      { label: 'Pending tools', count: Number(attention.pendingTools || 0), note: 'awaiting approval', signal: true },
+      { label: 'Failed jobs', count: Number(attention.failedJobs || 0), note: 'durable jobs' },
+      { label: 'Errors', count: Number(attention.errors || 0), note: 'stored error events' }
+    ])}</section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Usage and cost</h2><p class="section-note">A cost is shown only when a per-token rate is configured for the provider.</p></div></div>
+      <div class="fact-list">
+        <div class="fact-row"><span>Usage rows</span><strong>${number(usage.rows || 0)}</strong></div>
+        <div class="fact-row"><span>Tokens</span><strong>${number(usage.tokens || 0)}</strong></div>
+        <div class="fact-row"><span>Cost recorded</span><strong>${usage.costMicros ? `$${(usage.costMicros / 1e6).toFixed(4)}` : 'unknown (no rate configured)'}</strong></div>
+        <div class="fact-row"><span>Unpriced rows</span><strong>${number(usage.unpricedRows || 0)}</strong></div>
+      </div>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Integrations</h2><p class="section-note">Verification state per connected provider.</p></div></div>
+      <div class="fact-list">${(m.integrations || []).map((row) => `<div class="fact-row"><span>${esc(row.provider)}</span><strong>${esc(row.status)}${row.verified ? ' · verified' : ''}</strong></div>`).join('') || '<div class="fact-row"><span>Integrations</span><strong>none configured</strong></div>'}</div>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Recent errors</h2><p class="section-note">Sanitized codes and messages, no prompts or credentials.</p></div></div>
+      <div class="table-wrap"><table><thead><tr><th>Source</th><th>Code</th><th>Message</th><th>At</th></tr></thead><tbody>
+        ${errors.map((row) => `<tr><td>${esc(row.source)}</td><td><code>${esc(row.code)}</code></td><td>${esc(short(row.message, 90))}</td><td>${esc(timeFormat.format(new Date(row.created_at)))}</td></tr>`).join('') || '<tr><td colspan="4"><div class="small-empty">No stored errors.</div></td></tr>'}
+      </tbody></table></div>
+    </section>`;
+}
+
+function renderN8nPage() {
+  const envelope = state.data.n8n;
+  const unavailable = envelope?.__unavailable;
+  const connection = envelope?.connection || null;
+  const workflows = envelope?.workflows || [];
+  const executions = envelope?.executions || [];
+  const templates = envelope?.templates || [];
+  $('#view').innerHTML = `
+    ${pageHead('Connections / Automation', 'n8n workflows', 'n8n owns the automation graph. Avenoris stores the tenant mapping, triggers it durably and records every execution.', `<span class="head-meta">${esc(connection?.status || 'not connected')}</span>`)}
+    ${unavailable ? notice(`The n8n API is unavailable (${envelope.code || envelope.status}).`, 'bad') : ''}
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Connection</h2><p class="section-note">API key and webhook secret are encrypted before storage and never returned.</p></div></div>
+      <form id="n8n-connection-form" class="panel"><div class="panel-body stack" style="gap:12px">
+        <label class="field"><span>n8n base URL</span><input name="baseUrl" type="url" required placeholder="https://n8n.example.com" value="${esc(connection?.baseUrl || '')}"></label>
+        <label class="field"><span>API key</span><input name="apiKey" type="password" autocomplete="off" placeholder="${connection?.hasApiKey ? 'Stored — leave empty to keep' : 'n8n API key'}"></label>
+        <label class="field"><span>Webhook signing secret (optional)</span><input name="webhookSecret" type="password" autocomplete="off" placeholder="Generated when empty"></label>
+        <div class="form-actions"><button class="button primary" type="submit">${connection ? 'Update connection' : 'Connect n8n'}</button>
+        ${connection ? `<button class="button secondary" type="button" data-n8n-test>Test connection</button><button class="button secondary" type="button" data-n8n-disconnect>Disconnect</button>` : ''}</div>
+      </div></form>
+      ${connection ? `<div class="fact-list" style="margin-top:12px">
+        <div class="fact-row"><span>Health</span><strong>${esc(connection.health?.note || 'not checked')}</strong></div>
+        <div class="fact-row"><span>Webhook receiver</span><strong><code>${esc(connection.webhookUrl)}</code></strong></div>
+        <div class="fact-row"><span>Last checked</span><strong>${connection.lastCheckedAt ? esc(timeFormat.format(new Date(connection.lastCheckedAt))) : 'never'}</strong></div>
+      </div>` : ''}
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Register a workflow</h2><p class="section-note">Start from a prepared template. The n8n workflow itself is imported in n8n.</p></div><span class="head-meta">${templates.length} templates</span></div>
+      <form id="n8n-workflow-form" class="panel"><div class="panel-body stack" style="gap:12px">
+        <div class="form-row">
+          <label class="field grow"><span>Name</span><input name="name" type="text" required maxlength="120" placeholder="Email automation"></label>
+          <label class="field grow"><span>Template</span><select name="templateKey" required>${templates.map((template) => `<option value="${esc(template.key)}">${esc(template.name)}</option>`).join('')}</select></label>
+        </div>
+        <div class="form-row">
+          <label class="field grow"><span>Webhook path</span><input name="webhookPath" type="text" placeholder="avenoris-email"></label>
+          <label class="field grow"><span>Mode</span><select name="mode"><option value="webhook">Webhook (recommended)</option><option value="api">API run</option></select></label>
+        </div>
+        <div class="form-actions"><button class="button primary" type="submit">Register workflow</button><button class="button secondary" type="button" data-n8n-remote>List remote workflows</button></div>
+        <div id="n8n-remote-list" class="stack" style="gap:6px"></div>
+      </div></form>
+      <div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>Workflow</th><th>Mode</th><th>Mapping</th><th>Active</th><th></th></tr></thead><tbody>
+        ${workflows.map((workflow) => `<tr><td>${esc(workflow.name)}</td><td>${esc(workflow.mode)}</td><td>${esc(workflow.webhookPath || workflow.remoteId || '—')}</td><td>${workflow.active ? 'yes' : 'no'}</td><td><button class="text-link" type="button" data-n8n-run="${esc(workflow.id)}">Run</button> · <button class="text-link" type="button" data-n8n-delete="${esc(workflow.id)}">Delete</button></td></tr>`).join('') || '<tr><td colspan="5"><div class="small-empty">No workflows registered.</div></td></tr>'}
+      </tbody></table></div>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Executions</h2><p class="section-note">Queued, completed or failed against the configured n8n instance.</p></div><span class="head-meta">${executions.length} recent</span></div>
+      <div class="table-wrap"><table><thead><tr><th>Status</th><th>Trigger</th><th>Attempts</th><th>Remote id</th><th>Started</th><th>Error</th></tr></thead><tbody>
+        ${executions.map((execution) => `<tr><td>${statusPill(execution.status)}</td><td>${esc(execution.trigger)}</td><td>${number(execution.attempts)}</td><td>${esc(short(execution.remoteExecutionId || '—', 22))}</td><td>${esc(timeFormat.format(new Date(execution.createdAt)))}</td><td>${esc(short(execution.error || '—', 60))}</td></tr>`).join('') || '<tr><td colspan="6"><div class="small-empty">No executions yet.</div></td></tr>'}
+      </tbody></table></div>
+    </section>`;
 }
 
 /* — AI engine — */
@@ -2038,6 +2201,9 @@ function renderAgentDetail(agent) {
   const agentUsage = usage.filter((row) => row.agent_id === agent.id);
   const tokens = agentUsage.reduce((sum, row) => sum + Number(row.total_tokens || 0), 0);
   const ai = state.data.ai?.ai || {};
+  const toolsAgent = (state.data.tools && !state.data.tools.__unavailable
+    ? (state.data.tools.agents || []).find((row) => row.key === agent.key)
+    : null);
   const department = departmentFor(agent.key);
   const meta = statusMeta(agent.status);
   return `
@@ -2065,7 +2231,17 @@ function renderAgentDetail(agent) {
       <div class="detail-field"><span>Tokens</span><strong>${number(tokens)}</strong></div>
     </div><p class="chart-caption">Every specialist shares the runtime model. No per-agent model is exposed by the backend.</p></section>
     <section class="detail-section"><h3>Stored configuration</h3><pre class="code-block">${esc(raw?.config_json || '{}')}</pre></section>
-    <div style="margin-top:18px">${notice('Agent controls are read-only. The backend exposes no enable, disable or configuration endpoint.', 'warning', 'lock')}</div>`;
+    <section class="detail-section"><h3>Tenant configuration</h3>
+      <form id="agent-config-form" data-agent-key="${esc(agent.key)}" class="stack" style="gap:12px">
+        <label class="field"><span>Additional instructions (max 2000 characters)</span><textarea name="instructions" maxlength="2000" rows="4" placeholder="How this specialist should work for this business">${esc(toolsAgent?.instructions || '')}</textarea></label>
+        <div><span class="panel-meta">Allowed tools</span>
+          <div class="fact-list" style="margin-top:6px">${(toolsAgent?.platformTools || []).map((tool) => `<label class="fact-row"><span><input type="checkbox" name="tools" value="${esc(tool)}" ${(toolsAgent?.allowedTools || []).includes(tool) ? 'checked' : ''}> ${esc(tool)}</span><strong>${(toolsAgent?.allowedTools || []).includes(tool) ? 'allowed' : 'off'}</strong></label>`).join('') || '<div class="fact-row"><span>No tool policy returned</span><strong>read-only</strong></div>'}</div>
+        </div>
+        <label class="memory-check"><input type="checkbox" name="enabled" ${agent.enabled ? 'checked' : ''}> Agent enabled</label>
+        <div class="form-actions"><button class="button small primary" type="submit">Save agent</button></div>
+      </form>
+      <p class="section-note">Tenant instructions are appended server-side. Tool permissions can only be narrowed from the platform policy, and every write tool still requires human approval.</p>
+    </section>`;
 }
 
 function renderTaskDetail(task) {
@@ -2408,6 +2584,212 @@ async function refresh() {
 }
 
 /* — Events — */
+/* — Platform actions — */
+function csrfJson() {
+  return { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken };
+}
+
+async function connectIntegrationOAuth(provider) {
+  try {
+    const result = await api(`/api/business/integrations/${provider}/connect`, {
+      method: 'POST', headers: csrfJson(), body: '{}'
+    });
+    if (result?.authorizationUrl) { location.href = result.authorizationUrl; return; }
+    toast('The server returned no authorization URL.');
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function submitIntegrationForm(provider, form) {
+  const credentials = Object.fromEntries(new FormData(form).entries());
+  try {
+    const result = await api(`/api/business/integrations/${provider}/connect`, {
+      method: 'POST', headers: csrfJson(), body: JSON.stringify({ credentials })
+    });
+    toast(result.status === 'connected' ? `${provider} verified and connected.` : `${provider} saved; health check failed: ${result.health?.note || 'unknown'}`);
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function checkIntegration(provider) {
+  try {
+    const result = await api(`/api/business/integrations/${provider}/health`, {
+      method: 'POST', headers: csrfJson(), body: '{}'
+    });
+    toast(`${provider}: ${result.status}${result.health?.note ? ` · ${result.health.note}` : ''}`);
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function disconnectIntegration(provider) {
+  try {
+    await api(`/api/business/integrations/${provider}/disconnect`, { method: 'POST', headers: csrfJson(), body: '{}' });
+    toast(`${provider} disconnected.`);
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+    reader.onerror = () => reject(new Error('The file could not be read.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadDocument(form) {
+  const file = form.querySelector('input[type="file"]')?.files?.[0];
+  if (!file) { toast('Choose a file first.'); return; }
+  if (file.size > 5 * 1024 * 1024) { toast('Documents are limited to 5 MB.'); return; }
+  try {
+    const contentBase64 = await readFileBase64(file);
+    const name = String(form.elements.name?.value || '').trim() || file.name;
+    const result = await api('/api/business/documents', {
+      method: 'POST', headers: csrfJson(),
+      body: JSON.stringify({ name, mimeType: file.type || 'text/plain', contentBase64 })
+    });
+    toast(`${result.document.name}: ${result.document.status}`);
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function deleteDocument(id) {
+  try {
+    await api(`/api/business/documents/${id}`, { method: 'DELETE', headers: { 'x-csrf-token': state.me.csrfToken } });
+    toast('Document deleted.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function searchKnowledge(form) {
+  const query = String(form.elements.query?.value || '').trim();
+  const results = $('#knowledge-results');
+  if (!query) { results.innerHTML = ''; return; }
+  try {
+    const result = await api(`/api/business/knowledge/search?q=${encodeURIComponent(query)}`);
+    const memory = (result.memory || []).map((row) => `<div class="panel"><div class="panel-body"><strong>${esc(row.title)}</strong><p class="section-note">${esc(short(row.content, 240))}</p><span class="panel-meta">memory · ${esc(row.kind)}</span></div></div>`);
+    const documents = (result.documents || []).map((row) => `<div class="panel"><div class="panel-body"><strong>${esc(row.name)}</strong><p class="section-note">${esc(short(row.content, 300))}</p><span class="panel-meta">document chunk ${number(row.chunk_index)}</span></div></div>`);
+    results.innerHTML = [...memory, ...documents].join('') || '<div class="small-empty">No stored knowledge matches this query.</div>';
+  } catch (error) {
+    results.innerHTML = `<div class="small-empty">${esc(error.message)}</div>`;
+  }
+}
+
+async function saveAgentConfig(form) {
+  const key = form.dataset.agentKey;
+  const tools = [...form.querySelectorAll('input[name="tools"]:checked')].map((input) => input.value);
+  try {
+    await api(`/api/business/agents/${key}`, {
+      method: 'PUT', headers: csrfJson(),
+      body: JSON.stringify({
+        instructions: form.elements.instructions?.value || '',
+        allowedTools: tools,
+        enabled: Boolean(form.elements.enabled?.checked)
+      })
+    });
+    toast(`${key} configuration saved.`);
+    closeInspector();
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function saveN8nConnection(form) {
+  try {
+    const body = {
+      baseUrl: form.elements.baseUrl?.value || '',
+      apiKey: form.elements.apiKey?.value || '',
+      webhookSecret: form.elements.webhookSecret?.value || ''
+    };
+    const result = await api('/api/business/n8n/connection', { method: 'POST', headers: csrfJson(), body: JSON.stringify(body) });
+    toast(result.connection?.status === 'connected' ? 'n8n connected and verified.' : `n8n saved: ${result.connection?.health?.note || 'unverified'}`);
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function testN8n() {
+  try {
+    const result = await api('/api/business/n8n/connection/test', { method: 'POST', headers: csrfJson(), body: '{}' });
+    toast(result.health?.verified ? 'n8n answered the workflow API.' : `n8n: ${result.health?.note || 'unverified'}`);
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function disconnectN8n() {
+  try {
+    await api('/api/business/n8n/connection/disconnect', { method: 'POST', headers: csrfJson(), body: '{}' });
+    toast('n8n disconnected.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function registerN8nWorkflow(form) {
+  try {
+    await api('/api/business/n8n/workflows', {
+      method: 'POST', headers: csrfJson(),
+      body: JSON.stringify({
+        name: form.elements.name?.value || '',
+        templateKey: form.elements.templateKey?.value || '',
+        webhookPath: form.elements.webhookPath?.value || '',
+        mode: form.elements.mode?.value || 'webhook'
+      })
+    });
+    toast('Workflow registered.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function runN8nWorkflow(id) {
+  try {
+    await api(`/api/business/n8n/workflows/${id}/run`, { method: 'POST', headers: csrfJson(), body: '{}' });
+    toast('Workflow queued; refreshing the execution record.');
+    setTimeout(() => loadWorkspace(), 700);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function deleteN8nWorkflow(id) {
+  try {
+    await api(`/api/business/n8n/workflows/${id}`, { method: 'DELETE', headers: { 'x-csrf-token': state.me.csrfToken } });
+    toast('Workflow mapping removed.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function listRemoteN8n() {
+  const target = $('#n8n-remote-list');
+  try {
+    const result = await api('/api/business/n8n/workflows/remote');
+    target.innerHTML = (result.workflows || []).map((workflow) => `<div class="fact-row"><span>${esc(workflow.name)}</span><strong>${esc(workflow.id)} · ${workflow.active ? 'active' : 'inactive'}</strong></div>`).join('') || '<div class="small-empty">No remote workflows returned.</div>';
+  } catch (error) {
+    target.innerHTML = `<div class="small-empty">${esc(error.message)}</div>`;
+  }
+}
+
 function init() {
   $('#open-nav').innerHTML = icon('menu');
   $('#open-nav').setAttribute('aria-expanded', 'false');
@@ -2440,6 +2822,24 @@ function init() {
     if (verifyRun) { event.preventDefault(); retryOrchestrationVerification(verifyRun.dataset.orchestrationVerify); return; }
     const openRun = target.closest('[data-orchestration-open]');
     if (openRun) { event.preventDefault(); openOrchestration(openRun.dataset.orchestrationOpen); return; }
+    const integrationOauth = target.closest('[data-integration-oauth]');
+    if (integrationOauth) { event.preventDefault(); connectIntegrationOAuth(integrationOauth.dataset.integrationOauth); return; }
+    const integrationHealth = target.closest('[data-integration-health]');
+    if (integrationHealth) { event.preventDefault(); checkIntegration(integrationHealth.dataset.integrationHealth); return; }
+    const integrationDisconnect = target.closest('[data-integration-disconnect]');
+    if (integrationDisconnect) { event.preventDefault(); disconnectIntegration(integrationDisconnect.dataset.integrationDisconnect); return; }
+    const documentDelete = target.closest('[data-document-delete]');
+    if (documentDelete) { event.preventDefault(); deleteDocument(documentDelete.dataset.documentDelete); return; }
+    const n8nTest = target.closest('[data-n8n-test]');
+    if (n8nTest) { event.preventDefault(); testN8n(); return; }
+    const n8nDisconnect = target.closest('[data-n8n-disconnect]');
+    if (n8nDisconnect) { event.preventDefault(); disconnectN8n(); return; }
+    const n8nRemote = target.closest('[data-n8n-remote]');
+    if (n8nRemote) { event.preventDefault(); listRemoteN8n(); return; }
+    const n8nRun = target.closest('[data-n8n-run]');
+    if (n8nRun) { event.preventDefault(); runN8nWorkflow(n8nRun.dataset.n8nRun); return; }
+    const n8nDelete = target.closest('[data-n8n-delete]');
+    if (n8nDelete) { event.preventDefault(); deleteN8nWorkflow(n8nDelete.dataset.n8nDelete); return; }
     const route = target.closest('[data-route]');
     if (route) { event.preventDefault(); navigate(route.dataset.route); return; }
     const agent = target.closest('[data-agent]');
@@ -2479,6 +2879,12 @@ function init() {
     if (event.target.id === 'settings-form') { event.preventDefault(); submitSettings(event.target); }
     if (event.target.id === 'memory-form') { event.preventDefault(); submitMemory(event.target); }
     if (event.target.id === 'orchestration-form') { event.preventDefault(); startOrchestration(event.target); }
+    if (event.target.dataset.integrationForm) { event.preventDefault(); submitIntegrationForm(event.target.dataset.integrationForm, event.target); }
+    if (event.target.id === 'document-form') { event.preventDefault(); uploadDocument(event.target); }
+    if (event.target.id === 'knowledge-search-form') { event.preventDefault(); searchKnowledge(event.target); }
+    if (event.target.id === 'agent-config-form') { event.preventDefault(); saveAgentConfig(event.target); }
+    if (event.target.id === 'n8n-connection-form') { event.preventDefault(); saveN8nConnection(event.target); }
+    if (event.target.id === 'n8n-workflow-form') { event.preventDefault(); registerN8nWorkflow(event.target); }
   });
 
   $('#view').addEventListener('input', (event) => {

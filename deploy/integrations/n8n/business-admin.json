@@ -1,0 +1,75 @@
+{
+  "name": "Avenoris · Business administration",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "avenoris-business-admin",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "6e1f6293-92cf-4143-8f65-admin00000001",
+      "name": "Avenoris webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "webhookId": "avenoris-business-admin"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "f1", "name": "executionId", "value": "={{ $json.body.executionId }}", "type": "string" },
+            { "id": "f2", "name": "event", "value": "={{ $json.body.payload.event }}", "type": "string" },
+            { "id": "f3", "name": "amount", "value": "={{ $json.body.payload.amount }}", "type": "number" },
+            { "id": "f4", "name": "reference", "value": "={{ $json.body.payload.reference }}", "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "6e1f6293-92cf-4143-8f65-admin00000002",
+      "name": "Normalise Avenoris payload",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://REPLACE_WITH_BOOKKEEPING_API/v1/entries",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { \"reference\": $json.reference, \"amount\": $json.amount, \"event\": $json.event, \"source\": \"avenoris\" } }}",
+        "options": {}
+      },
+      "id": "6e1f6293-92cf-4143-8f65-admin00000003",
+      "name": "Write entry (connect bookkeeping API)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 0],
+      "credentials": {}
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"ok\": true, \"executionId\": $('Normalise Avenoris payload').item.json.executionId } }}"
+      },
+      "id": "6e1f6293-92cf-4143-8f65-admin00000004",
+      "name": "Acknowledge",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 0]
+    }
+  ],
+  "connections": {
+    "Avenoris webhook": { "main": [[{ "node": "Normalise Avenoris payload", "type": "main", "index": 0 }]] },
+    "Normalise Avenoris payload": { "main": [[{ "node": "Write entry (connect bookkeeping API)", "type": "main", "index": 0 }]] },
+    "Write entry (connect bookkeeping API)": { "main": [[{ "node": "Acknowledge", "type": "main", "index": 0 }]] }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": ["avenoris"]
+}

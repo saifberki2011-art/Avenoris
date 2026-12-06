@@ -1,0 +1,234 @@
+# Integrations, tools and n8n
+
+This document describes what is implemented, what is only connection-ready and
+what is deliberately not claimed. Credentials for every provider were mocked in
+the automated suite; no live provider was called.
+
+## Status vocabulary
+
+| Status | Meaning |
+| --- | --- |
+| `not_connected` | No usable credentials are stored for this tenant. |
+| `connected` | A provider read succeeded with the stored credentials. |
+| `error` | Credentials exist but the last health check failed, or a webhook endpoint is configured but cannot be pre-verified. |
+| `pending` | Only used for an n8n connection row before a successful check. |
+
+The API never reports `connected` from the presence of a database row alone.
+`GET /api/business/integrations` returns the catalog, the tenant connections and
+the last 15 connection events.
+
+## Credential encryption
+
+- Master key: `INTEGRATION_ENCRYPTION_KEY` (32 random bytes as base64/hex, or a
+  passphrase that is hashed once with SHA-256).
+- Cipher: AES-256-GCM, random 12-byte IV, versioned envelope `v1:<iv>:<ciphertext>`.
+- Stored columns: `integrations.credentials_enc`, `n8n_connections.api_key_enc`,
+  `n8n_connections.webhook_secret_enc`, `oauth_states.verifier_enc`.
+- The API never returns a stored secret. An export removes `credentials_enc`,
+  `api_key_enc`, `webhook_secret_enc`, `content_b64` and password/session hashes.
+- A different key cannot decrypt existing rows. Rotating the key requires
+  reading each row with the old key and re-sealing it with the new one; there is
+  no automatic rotation job.
+
+## Provider catalog
+
+| Provider | Auth | Capabilities | App credentials |
+| --- | --- | --- | --- |
+| `google_calendar` | OAuth 2.0 + PKCE | calendar read/create | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` |
+| `google_gmail` | OAuth 2.0 + PKCE | email send/read | same Google app |
+| `email_resend` | API key | email send | none; tenant key |
+| `whatsapp_cloud` | API key | WhatsApp template send | none; tenant token + phone number id |
+| `hubspot` | API key / OAuth | CRM read/upsert | `HUBSPOT_CLIENT_ID`, `HUBSPOT_CLIENT_SECRET` for OAuth; private token otherwise |
+| `pipedrive` | API key | CRM read/upsert | none; tenant token |
+| `custom_api` | Bearer token | HTTP request to a fixed host | none |
+| `webhook` | HMAC signing secret | outbound signed events | none |
+
+OAuth redirects use the exact URL returned by the API:
+
+```
+${APP_ORIGIN}/api/integrations/callback
+```
+
+Register that URL in the provider's OAuth application. The callback validates a
+single-use state stored in `oauth_states` (10-minute expiry) and a PKCE
+`S256` verifier, then exchanges the code server-side. The browser never sees a
+client secret or a refresh token.
+
+A missing OAuth app returns `503 OAUTH_NOT_CONFIGURED` with the exact missing
+environment variables and the callback URL. It does not redirect anywhere.
+
+### Connect a provider
+
+API key / token providers:
+
+```bash
+curl -X POST "$ORIGIN/api/business/integrations/email_resend/connect" \
+  -H "origin: $ORIGIN" -H "cookie: $SESSION" -H "x-csrf-token: $CSRF" \
+  -H "content-type: application/json" \
+  -d '{"credentials":{"apiKey":"re_...","fromAddress":"ai@example.com"}}'
+```
+
+OAuth providers:
+
+```bash
+curl -X POST "$ORIGIN/api/business/integrations/google_calendar/connect" \
+  -H "origin: $ORIGIN" -H "cookie: $SESSION" -H "x-csrf-token: $CSRF" \
+  -H "content-type: application/json" -d '{}'
+# Response: { "authorizationUrl": "https://accounts.google.com/..." }
+```
+
+Open that URL in a browser. On return, the connection is stored and the UI shows
+`connected` only after a provider read succeeds.
+
+### Health and refresh
+
+`POST /api/business/integrations/:provider/health` performs a real provider
+read. OAuth access tokens within 60 seconds of expiry are refreshed with the
+stored refresh token before the check. A failed check marks the row `error` and
+stores a sanitized note.
+
+### Disconnect
+
+`POST /api/business/integrations/:provider/disconnect` deletes the encrypted
+credentials, writes an audit row and an integration event. It does not call the
+provider's revocation endpoint.
+
+## Tool framework
+
+Tools are the only execution boundary. The AI runtime itself has no tools.
+
+| Tool | Risk | Approval | Connected system |
+| --- | --- | --- | --- |
+| `business.search` | read | never | tenant memory + document chunks |
+| `business.profile` | read | never | tenant profile + counts |
+| `webhook.send` | write | always | outbound webhook |
+| `email.send` | write | always | Resend or Gmail |
+| `calendar.create_event` | write | always | Google Calendar |
+| `crm.upsert_contact` | write | always | HubSpot or Pipedrive |
+| `whatsapp.send_template` | write | always | WhatsApp Cloud API |
+| `n8n.trigger` | write | always | tenant-mapped n8n workflow |
+| `http.request` | high | always | `custom_api` host only |
+
+Platform policy per agent lives in `AGENT_TOOL_DEFAULTS`
+(`deploy/tenant/tools.js`). A tenant configuration can only narrow that list.
+Read tools run immediately and are recorded. A write tool creates:
+
+1. a `tool_executions` row in `pending_approval`,
+2. a task in `needs_approval` with the tool, risk and input,
+3. an activity event.
+
+Approving the task executes the tool once and stores the real result; rejecting
+it marks the execution `denied` and the task `failed`. A tool failure after
+approval is recorded and the task is closed as `failed`, never as completed.
+
+Every tool call is tenant-scoped and supports an idempotency key per agent.
+
+## n8n
+
+n8n owns the automation graph. Avenoris owns the tenant mapping, the trigger,
+the approval decision and the execution record.
+
+### Connect
+
+`POST /api/business/n8n/connection`
+
+```json
+{ "baseUrl": "https://n8n.example.com", "apiKey": "...", "webhookSecret": "optional" }
+```
+
+- The base URL must be HTTPS and must not contain credentials.
+- If an API key is supplied, Avenoris calls
+  `GET /api/v1/workflows?limit=1` and stores `connected` only if n8n accepts it.
+- A webhook secret is generated when none is supplied. It is returned only as
+  "issued", never as a value.
+- The API key and secret are encrypted with the server key.
+
+`POST /api/business/n8n/connection/test` re-runs the check.
+
+### Map a workflow
+
+`POST /api/business/n8n/workflows`
+
+```json
+{
+  "name": "Email automation",
+  "templateKey": "email-automation",
+  "webhookPath": "avenoris-email-automation",
+  "mode": "webhook"
+}
+```
+
+- `templateKey` must be one of the six prepared templates.
+- `mode: "webhook"` needs a webhook path; `mode: "api"` needs a remote id.
+- No n8n workflow id is hardcoded in application code.
+- `GET /api/business/n8n/workflows/remote` lists the tenant's n8n workflows.
+
+### Trigger
+
+`POST /api/business/n8n/workflows/:id/run` creates an `n8n_executions` row and a
+durable `background_jobs` row. The job posts the signed payload to:
+
+```
+${baseUrl}/webhook/${webhookPath}
+```
+
+or, in API mode, attempts `${baseUrl}/api/v1/workflows/${remoteId}/run`. A
+non-2xx response closes the execution as `failed` with the HTTP status. A 2xx
+response stores the returned execution id and closes it as `completed`.
+
+The job retries up to three times with a growing delay. A lease older than two
+minutes is requeued by the next pump, so a killed invocation cannot strand it.
+
+### Inbound webhook
+
+n8n calls:
+
+```
+POST ${APP_ORIGIN}/api/webhooks/n8n/:connectionId
+```
+
+Headers:
+
+| Header | Value |
+| --- | --- |
+| `x-avenoris-timestamp` | Unix milliseconds |
+| `x-avenoris-signature` | HMAC-SHA256 hex of `${timestamp}.${rawBody}` |
+| `x-avenoris-event` | Optional event label |
+| `content-type` | `application/json` |
+
+- The timestamp must be within five minutes.
+- The signature is compared in constant time.
+- The body is capped at 256 KiB and the route is rate-limited per IP.
+- `(business_id, provider, event_id)` is unique, so a retry with the same
+  `eventId` / `executionId` returns `duplicate: true` and changes nothing.
+- A matching local execution is updated with the result.
+
+There is no inbound WhatsApp or generic provider webhook yet; only the n8n
+receiver is implemented.
+
+### Templates
+
+Importable starting points live in `deploy/integrations/n8n/`:
+
+| File | Purpose |
+| --- | --- |
+| `email-automation.json` | Webhook → SMTP send |
+| `calendar-appointment.json` | Webhook → Google Calendar create |
+| `whatsapp-followup.json` | Webhook → Meta Cloud API template |
+| `crm-update.json` | Webhook → HubSpot contact upsert |
+| `customer-support.json` | Webhook → refund routing branch |
+| `business-admin.json` | Webhook → bookkeeping API entry |
+
+In n8n: **Workflows → Import from File**, then set the credentials on the
+provider node. The webhook path in each template matches its key. These files
+were validated as JSON and bundled as documentation; they were **not** imported
+into a live n8n instance because none is connected.
+
+## What is not implemented
+
+- Provider token revocation on disconnect.
+- A scheduled token-refresh job (refresh happens lazily on use).
+- Inbound provider webhooks other than n8n.
+- Conflict handling for CRM updates (create-or-match only).
+- Automatic n8n workflow creation through the n8n API; templates are imported
+  manually.

@@ -37,6 +37,9 @@ const osAssets = new Map([
 const env = {
   DB: db,
   APP_ORIGIN: origin,
+  // Local-only key so the integration credential UI can be exercised without
+  // a real secret. It is never used by a deployment and is not a provider key.
+  INTEGRATION_ENCRYPTION_KEY: "avenoris-local-development-integration-key",
   // Provider credentials are deliberately absent. The AI runtime reports
   // itself as disabled and never calls an external service in local mode.
 };

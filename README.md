@@ -9,7 +9,8 @@ Avenoris is an AI agency platform with three separate surfaces:
 
 This repository contains all three surfaces and the multi-tenant API Worker
 that owns authentication, gated onboarding, tenancy, agents, tasks, approvals,
-AI execution, D1 persistence and the read-only Bot City projection.
+AI execution, tools, documents, integrations, n8n orchestration, durable jobs,
+D1 persistence and the read-only Bot City projection.
 
 The product client lives in [`deploy/os/`](deploy/os/). It is a dependency-free
 vanilla HTML/CSS/JavaScript application with self-hosted Geist and Geist Mono
@@ -25,13 +26,29 @@ remains available only in the backup described below.
 ## What is preserved
 
 - Central AI Engine with a provider registry, Cloudflare Workers AI binding/REST
-  adapter, free-tier Groq and Gemini adapters, model allowlists, validation,
-  output limits, timeout, rate limiting and safe error handling. No local model
-  and no provider key in the browser.
+  adapter, free-tier Groq and Gemini adapters, an OpenAI-compatible OmniRoute
+  adapter, a configurable fallback chain, bounded retries, model allowlists,
+  validation, output limits, timeout, rate limiting and safe error handling. No
+  local model and no provider key in the browser.
 - Seven agents: Research, Assistant, Sales, Operations, Developer, Support and
   Scheduling, with server-side roles, capabilities, permissions, system prompts
-  and approval policies.
+  and approval policies, plus tenant-scoped agent configuration.
 - Task creation, execution, status history, approval gates and failure closure.
+- A tool execution boundary: read tools run immediately, write tools create a
+  `tool_executions` row and an approval task, and an approved write runs exactly
+  once. The AI runtime itself still only drafts text; tools are the only path to
+  an external effect.
+- Documents and the business brain: tenant-scoped uploads, text and PDF text
+  extraction (compressed streams included), chunking, retrieval-augmented
+  search, and an honest `needs_ocr` result for scanned PDFs.
+- Integration layer with encrypted credentials, OAuth 2.0 + PKCE, API-key
+  connections, health checks, lazy token refresh and disconnect. No fabricated
+  connection is ever reported as live.
+- n8n abstraction with tenant-scoped connections, explicit workflow mapping,
+  HMAC-signed inbound webhooks with replay protection, execution tracking and
+  importable workflow templates. No hardcoded n8n workflow IDs.
+- Durable background jobs in D1 with leases, retries, attempt limits and
+  recovery of expired leases, drained by `scheduled()` and `waitUntil`.
 - Gated onboarding: a public request creates no account or workspace; a
   platform owner approves it, and a single-use invitation activates the tenant
   and creates the customer owner account.
@@ -51,8 +68,9 @@ remains available only in the backup described below.
 - `/app/` — customer entry. The Worker redirects anonymous visitors to
   `/login/` and signed-in customers to `/os/#command`.
 - `/os/` — the authenticated product client: Mission control, Agent center, Bot
-  City, Departments, Task center, Approvals, Workflows, Integrations, AI engine,
-  Usage and costs, Analytics, Activity, Team, Settings, Business knowledge, and
+  City, Departments, Task center, Approvals, Workflows, Orchestrator, AI engine,
+  Integrations, n8n workflows, Activity, Usage and costs, Analytics, Monitoring,
+  Team, Settings, Shared memory, Business brain (documents and knowledge), and
   the platform-owner-only Agency center.
 - `/agency/` — Worker-gated Agency Center entry. Anonymous `401`, customer `403`,
   platform owner `302` to `/os/#platform`.
@@ -143,7 +161,17 @@ honest result is `AI_NOT_CONFIGURED` with no fabricated plan.
   versus partial features, security findings, licensing and the port map.
 - `docs/FREE-HOSTING.md` — the €0 hosting investigation and exact limits.
 - `docs/CUA-SETUP.md` — CUA Driver installation, agent connection, verification
-  evidence and security boundary.
+  evidence, the proposed local bridge architecture and its security boundary.
+- `docs/PLATFORM-API.md` — endpoints for integrations, documents, tools, n8n and
+  operations.
+- `docs/INTEGRATIONS.md` — encryption, OAuth, provider actions, n8n procedures
+  and template list.
+- `docs/OPERATIONS.md` — environment variables, migrations, jobs, monitoring,
+  backup and recovery.
+- `docs/SECURITY-REVIEW.md` — the platform-layer security review with severity
+  and status; it is not a legal compliance claim.
+- `docs/CLAUDE-CODE.md` — what is prepared for Claude Code and the exact steps to
+  connect it later. No Claude Code subscription is assumed or used.
 
 ## Run locally
 
@@ -183,6 +211,7 @@ bun run check:onboarding # public request, approval, invitation, surface and iso
 bun run check:tenant    # 128 tenant, auth, knowledge, approval and isolation checks
 bun run check:workflows # 53 workflow execution, chaining, concurrency, stale-run and approval checks
 bun run check:orchestrator # 58 planner, delegation, retry, verification, recovery, approval and isolation checks
+bun run check:platform  # 109 provider-chain, document, integration, n8n, tool, job, monitoring and account checks
 bun run check:ai        # 80 AI engine, provider adapter, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
 bun run build           # bundles the backend Worker graph to build/worker.js
@@ -216,13 +245,25 @@ deploy/
   tenant/store.js           tenant-scoped D1 access layer
   tenant/workflow-runner.js durable multi-step executor and templates
   tenant/orchestrator.js    validated planner, delegation executor, approvals and verifier
+  tenant/providers.js       provider registry, fallback chain, retries, cost metering
+  tenant/tools.js           tool catalog, permissions, approval execution, SSRF guard
+  tenant/documents.js       upload, text/PDF extraction, chunking and retrieval
+  tenant/integrations.js    OAuth/PKCE, encrypted credentials, health, provider actions
+  tenant/n8n.js             connections, workflow mapping, signed webhooks, executions
+  tenant/jobs.js            durable D1 job queue with leases and retries
+  tenant/monitor.js         structured error events and operational counters
+  tenant/crypto.js          AES-256-GCM credential encryption
+  tenant/platform-store.js  tenant-scoped queries for the platform tables
+  tenant/platform-routes.js platform, owner and public webhook/OAuth routes
   tenant/local-d1.mjs       shared local SQLite D1 adapter (dev/tests only)
   empty-assets/             legacy sentinel, no longer used by the manifest
-  db/migrations/            0001 schema, 0002 onboarding, 0003 knowledge, 0004 runs, 0005 legacy grants, 0006 orchestrator
+  db/migrations/            0001 schema through 0006, plus 0007 platform tables
+  integrations/n8n/         six importable n8n workflow templates (JSON)
   check-onboarding.mjs      end-to-end onboarding and access-boundary checks
   check-tenant.mjs          tenant/auth/API integration checks
   check-ai.mjs              AI Engine checks
   check-orchestrator.mjs    multi-agent plan, execution, verification and isolation checks
+  check-platform.mjs        providers, documents, integrations, n8n, tools, jobs, account checks
   check-backend.mjs         backend integrity/typecheck
   check-dashboard.mjs       local dashboard HTTP smoke check
   check-unslop.mjs          UI/design checks
@@ -232,13 +273,28 @@ deploy/
   check-live.mjs            live smoke test
 docs/
   AVENORIS-BACKEND-API.md   frontend contract
-  MULTITENANT.md            preserved tenant notes
-  AI-ENGINE.md              preserved engine notes
+  PLATFORM-API.md           platform-layer endpoint reference
+  INTEGRATIONS.md           integrations, n8n and webhook procedures
+  OPERATIONS.md             environment, migrations, jobs, backup and runbook
+  SECURITY-REVIEW.md        security findings and remaining risks
+  CLAUDE-CODE.md            Claude Code connection procedure (not connected)
+  MULTITENANT.md            tenant and isolation notes
+  AI-ENGINE.md              engine, provider and tool notes
 sites.manifest.json         points at build/deploy after `bun run build:deploy`
 ```
 
 ## Security boundaries
 
+- Integration credentials are encrypted with AES-256-GCM under
+  `INTEGRATION_ENCRYPTION_KEY`; no plaintext credential is returned by any API
+  or export, and exports are explicitly sanitized.
+- OAuth uses state + PKCE and a signed, expiring state value; the callback route
+  is public by necessity and validates state before storing anything.
+- n8n inbound webhooks require an HMAC signature, a bounded timestamp and a
+  unique event id; replays are ignored.
+- Tools are permission-checked per agent and per tenant. A write tool cannot run
+  from an AI call directly; it needs an approval decision, and that execution is
+  idempotent.
 - A public workspace request is inert. Approval creates an onboarding tenant
   plus a single-use invitation; the customer account exists only after setup.
 - The active tenant comes from the server session's `active_business_id`, never

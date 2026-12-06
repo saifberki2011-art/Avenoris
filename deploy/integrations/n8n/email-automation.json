@@ -1,0 +1,72 @@
+{
+  "name": "Avenoris · Email automation",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "avenoris-email-automation",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "1f6a1d5e-4d7a-4c1e-9a10-email000001",
+      "name": "Avenoris webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "webhookId": "avenoris-email-automation"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "a1", "name": "executionId", "value": "={{ $json.body.executionId }}", "type": "string" },
+            { "id": "a2", "name": "to", "value": "={{ $json.body.payload.to }}", "type": "string" },
+            { "id": "a3", "name": "subject", "value": "={{ $json.body.payload.subject }}", "type": "string" },
+            { "id": "a4", "name": "text", "value": "={{ $json.body.payload.text }}", "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "1f6a1d5e-4d7a-4c1e-9a10-email000002",
+      "name": "Normalise Avenoris payload",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "fromEmail": "REPLACE_WITH_VERIFIED_SENDER",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "text": "={{ $json.text }}",
+        "options": {}
+      },
+      "id": "1f6a1d5e-4d7a-4c1e-9a10-email000003",
+      "name": "Send email (connect SMTP credential)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [460, 0],
+      "credentials": {}
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"ok\": true, \"executionId\": $('Normalise Avenoris payload').item.json.executionId } }}"
+      },
+      "id": "1f6a1d5e-4d7a-4c1e-9a10-email000004",
+      "name": "Acknowledge",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, 0]
+    }
+  ],
+  "connections": {
+    "Avenoris webhook": { "main": [[{ "node": "Normalise Avenoris payload", "type": "main", "index": 0 }]] },
+    "Normalise Avenoris payload": { "main": [[{ "node": "Send email (connect SMTP credential)", "type": "main", "index": 0 }]] },
+    "Send email (connect SMTP credential)": { "main": [[{ "node": "Acknowledge", "type": "main", "index": 0 }]] }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": ["avenoris"]
+}

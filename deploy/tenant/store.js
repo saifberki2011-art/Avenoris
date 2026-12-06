@@ -1282,13 +1282,17 @@ export class TenantStore {
     status,
     requestId,
     orchestratorRunId,
+    costMicros,
+    costBasis,
+    attempts,
     now,
   }) {
     await this.run(
       `INSERT INTO ai_usage
         (id, business_id, user_id, agent_id, provider, model, input_tokens, output_tokens,
-         total_tokens, latency_ms, status, request_id, orchestrator_run_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         total_tokens, latency_ms, status, request_id, orchestrator_run_id, cost_micros,
+         cost_basis, provider_attempts_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       crypto.randomUUID(),
       businessId,
       userId,
@@ -1302,6 +1306,9 @@ export class TenantStore {
       status,
       requestId,
       orchestratorRunId ?? null,
+      costMicros ?? null,
+      costBasis ?? null,
+      JSON.stringify(attempts || []),
       now,
     );
   }

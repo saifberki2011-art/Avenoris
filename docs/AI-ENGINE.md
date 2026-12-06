@@ -1,22 +1,43 @@
 # Avenoris AI Engine
 
-The Avenoris AI Engine is a server-side, tool-free text runtime. It is preserved
-after the frontend separation and is reachable from the new frontend only through
+The Avenoris AI Engine is a server-side text runtime with a separate tool
+execution boundary. The model itself has no tools; a tool call can only run
+through `deploy/tenant/tools.js`, which enforces its own permissions, tenant
+scope and approval gate. The engine is reachable from the frontend only through
 the authenticated tenant API. The frontend never receives provider keys, system
 prompts or direct D1 access. The full HTTP contract is in
-[`AVENORIS-BACKEND-API.md`](./AVENORIS-BACKEND-API.md).
+[`AVENORIS-BACKEND-API.md`](./AVENORIS-BACKEND-API.md); the newer platform
+endpoints are in [`PLATFORM-API.md`](./PLATFORM-API.md).
 
 ## Implemented
 
 - Central `AvenorisAIEngine` in `deploy/worker.js`.
-- Provider registry with Cloudflare Workers AI binding/REST, Groq and Gemini
-  adapters. No local model is supported or started.
+- Provider registry with Cloudflare Workers AI binding/REST, Groq, Gemini and
+  an OpenAI-compatible OmniRoute adapter. No local model is supported or
+  started.
 - Per-provider server-side model allowlists and shared output/input limits.
+- Provider selection from `AI_PROVIDER` plus an ordered
+  `AI_FALLBACK_PROVIDERS` chain. A fallback is attempted only for retryable
+  failures (timeout, 429, 5xx, network); a 4xx contract error is not retried
+  against every provider. All attempts are recorded in
+  `ai_usage.provider_attempts_json`.
+- Bounded retry per provider (`AI_RETRY_PER_PROVIDER`, 0–3), one total timeout
+  budget per attempt, response shape validation, and a normalized error code.
+- Cost metering in `ai_usage.cost_micros` with a `cost_basis` label. Cost is
+  computed only when a matching `AI_PRICE_*` value exists; otherwise it stays
+  `null` instead of being invented.
 - Seven agent profiles with their own system prompts, capabilities,
-  permissions, temperature/output configuration and approval triggers:
+  permissions, temperature/output configuration and   approval triggers:
   Research, Assistant, Sales, Operations, Developer, Support and Scheduling.
-- Every agent has `allowedTools: []`. The runtime cannot send, book, deploy,
-  merge, refund or mutate an external system; it produces drafts.
+- Every agent has an explicit `allowedTools` list. The model runtime itself
+  cannot send, book, deploy, merge, refund or mutate an external system; it
+  produces drafts. A real effect requires a tool execution, which is a separate
+  authenticated call with its own permission check and, for writes, a human
+  approval.
+- `GET /api/business/tools` lists the catalog with per-agent permissions;
+  `POST /api/business/tools/execute` runs a read tool immediately or parks a
+  write tool as `pending_approval` and creates the approval task.
+  `GET /api/business/tools/executions` returns tenant-scoped execution history.
 - `POST /api/business/ai/execute` is the browser-facing execution route. It
   requires a session, active membership, `ai.execute`, CSRF and an enabled agent
   belonging to that business.
@@ -79,8 +100,15 @@ All values are server-side. Never put them in frontend code or public assets.
 | `CLOUDFLARE_AI_TOKEN` | Least-privilege Workers AI token |
 | `GROQ_API_KEY` | Groq free-tier key, server-side only |
 | `GEMINI_API_KEY` | Gemini free-tier key, server-side only |
+| `OMNIROUTE_BASE_URL` | OpenAI-compatible OmniRoute endpoint |
+| `OMNIROUTE_API_KEY` | OmniRoute key, server-side only |
+| `OMNIROUTE_MODELS` | Optional comma-separated model allowlist |
 | `AVENORIS_AI_TOKEN` | Legacy server-to-server operator bearer gate |
-| `AI_PROVIDER` | Optional; `cloudflare-workers-ai`, `groq` or `gemini` |
+| `AI_PROVIDER` | Optional; `cloudflare-workers-ai`, `groq`, `gemini` or `omniroute` |
+| `AI_FALLBACK_PROVIDERS` | Optional ordered fallback list, e.g. `groq,gemini` |
+| `AI_RETRY_PER_PROVIDER` | Optional 0–3, default 1 |
+| `AI_TIMEOUT_MS` | Optional 3000–60000, default 25000 |
+| `AI_PRICE_<PROVIDER>_INPUT_PER_MTOK` / `..._OUTPUT_PER_MTOK` | Optional USD per 1M tokens; without it cost is `null` |
 | `AI_MODEL` | Optional; must remain on the selected provider's allowlist |
 | `AI_DISABLED_AGENTS` | Optional comma-separated agent IDs disabled by policy |
 | `AVENORIS_LEGACY_AI_ENABLED` | Must be exactly `true` for the legacy route |
@@ -96,6 +124,11 @@ The default allowlisted model is
 For Freebuff Sites, store token values through Sites → Secrets or
 `sites_set_secret`; never commit, log or expose them. `CLOUDFLARE_ACCOUNT_ID` is
 not a secret by itself but remains server-side.
+
+No provider has a paid plan attached. The free-tier limits named in this
+document are provider-owned and can change; this repository does not claim that
+any tier is unlimited. The automated tests use a fake provider, so no provider
+was billed during development.
 
 The test suite never calls a provider. The local development server makes no
 provider call until a key or binding is configured; once configured, a real run
@@ -136,17 +169,21 @@ actions and adds an approval policy. The task is stored as `needs_approval` and
 the response includes `approval.required: true` and a reason. A business owner
 must approve or reject it through
 `POST /api/business/tasks/:id/decision`. Rejecting closes the task as `failed`.
-The runtime has no tools, so approval cannot itself send or mutate anything; a
-future tool adapter must apply the same gate at the execution boundary.
+The model runtime has no tools, so an approval never lets a prompt send or
+mutate anything by itself. The tool layer applies the same gate at the
+execution boundary: a write tool creates a `pending_approval` execution and an
+approval task, and only the decision route can execute it, once.
 
 ## Verification
 
 ```bash
 bun run check:ai
 bun run check:tenant
+bun run check:platform
 ```
 
 `check:ai` uses a fake provider and asserts allowlist, input/output limits,
 origin/auth gates, approval matching, duplicate protection, timeout handling,
-error sanitization, telemetry and all seven agent profiles. No external request
-is made.
+error sanitization, telemetry and all seven agent profiles. `check:platform`
+adds provider fallback, retry, timeout, per-attempt usage and cost metering
+against a mocked fetch router. No external request is made by either suite.

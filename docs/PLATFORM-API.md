@@ -1,0 +1,111 @@
+# Platform API reference
+
+Additions from the December 2026 completion pass. The preserved contract remains
+in [AVENORIS-BACKEND-API.md](./AVENORIS-BACKEND-API.md). All tenant routes require
+a session cookie and resolve the tenant from it. Mutations also require
+`x-csrf-token` and an exact `Origin`.
+
+## Integrations
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/business/integrations` | catalog, connections, encryption readiness, events |
+| `POST` | `/api/business/integrations/:provider/connect` | start OAuth or store API credentials |
+| `POST` | `/api/business/integrations/:provider/health` | provider read + token refresh |
+| `POST` | `/api/business/integrations/:provider/disconnect` | delete credentials |
+| `GET` | `/api/integrations/callback?code&state` | public OAuth callback (state is the authority) |
+
+## Documents and knowledge
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/business/documents` | list, stats, limits |
+| `POST` | `/api/business/documents` | base64 upload + extraction |
+| `GET` | `/api/business/documents/:id` | metadata + first chunks |
+| `POST` | `/api/business/documents/:id/reprocess` | re-extract |
+| `DELETE` | `/api/business/documents/:id` | delete row, chunks and object |
+| `GET` | `/api/business/knowledge/search?q=` | memory + document chunk search |
+
+Upload body:
+
+```json
+{ "name": "policy.md", "mimeType": "text/markdown", "contentBase64": "..." }
+```
+
+Limits: 5 MB, text/Markdown/CSV/JSON/HTML/XML/PDF. Files above 1.2 MB require a
+`FILES` (R2) binding; otherwise the API returns `503 STORAGE_NOT_CONFIGURED`.
+
+## Tools and agents
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/business/tools` | tool catalog + per-agent policy |
+| `POST` | `/api/business/tools/execute` | run a read tool or request approval for a write tool |
+| `GET` | `/api/business/tools/executions` | execution history |
+| `GET` | `/api/business/agents/:key` | agent config + effective tools |
+| `PUT` | `/api/business/agents/:key` | instructions (≤ 2000), tool subset, enabled |
+
+`POST /api/business/tools/execute`
+
+```json
+{ "agentKey": "operations", "tool": "webhook.send",
+  "input": { "event": "contact.created", "payload": {} },
+  "idempotencyKey": "optional" }
+```
+
+Returns `202` with `status: "pending_approval"` and an `approvalTaskId` for a
+write tool. Approving that task through
+`POST /api/business/tasks/:id/decision` executes it; the response includes a
+`tool` object with the real result.
+
+## n8n
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/business/n8n` | connection, templates, workflows, recent executions |
+| `POST` | `/api/business/n8n/connection` | save/update connection, verify |
+| `POST` | `/api/business/n8n/connection/test` | re-check |
+| `POST` | `/api/business/n8n/connection/disconnect` | delete credentials |
+| `GET` | `/api/business/n8n/workflows` | local mappings + templates |
+| `GET` | `/api/business/n8n/workflows/remote` | workflows from n8n |
+| `POST` | `/api/business/n8n/workflows` | register a mapping |
+| `PATCH` | `/api/business/n8n/workflows/:id` | update mapping |
+| `DELETE` | `/api/business/n8n/workflows/:id` | delete mapping |
+| `POST` | `/api/business/n8n/workflows/:id/run` | enqueue a trigger |
+| `GET` | `/api/business/n8n/executions` | execution history |
+| `POST` | `/api/webhooks/n8n/:connectionId` | public signed webhook |
+
+## Operations and account
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/business/monitoring` | stored task/tool/job/error/usage counts |
+| `GET` | `/api/business/errors` | sanitized error rows |
+| `GET` | `/api/business/export` | tenant JSON export (secrets removed) |
+| `DELETE` | `/api/business/workspace` | confirmed cascade delete |
+| `GET` | `/api/auth/sessions` | active sessions |
+| `DELETE` | `/api/auth/sessions/:prefix` | revoke another session |
+| `POST` | `/api/auth/password` | change password, revoke other sessions |
+| `GET` | `/api/owner/monitoring` | platform totals (platform owner) |
+| `GET` | `/api/owner/jobs` | recent jobs (platform owner) |
+
+## Error codes
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `AI_NOT_CONFIGURED` | 503 | no provider credential or allowlisted model |
+| `AI_MODEL_NOT_ALLOWED` | 503 | model outside the allowlist |
+| `AI_PROVIDER_*` | 4xx/5xx | sanitized provider failure |
+| `ENCRYPTION_KEY_MISSING` | 503 | `INTEGRATION_ENCRYPTION_KEY` absent |
+| `OAUTH_NOT_CONFIGURED` | 503 | provider client id/secret absent |
+| `OAUTH_STATE_INVALID` | 400 | expired or reused state |
+| `INTEGRATION_NOT_CONNECTED` | 409 | no usable credentials |
+| `TOOL_NOT_PERMITTED` | 403 | agent policy excludes the tool |
+| `TOOL_DENIED` | 409 | a rejected approval was executed |
+| `N8N_NOT_CONNECTED` | 409 | no n8n connection |
+| `N8N_SIGNATURE_INVALID` | 401 | bad webhook signature |
+| `STORAGE_NOT_CONFIGURED` | 503 | document needs R2 |
+| `RATE_LIMITED` | 429 | durable bucket exhausted |
+
+Provider, tool and webhook failures are sanitized; prompts, document text and
+credentials are never returned in an error.

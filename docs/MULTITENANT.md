@@ -29,7 +29,21 @@ same-origin product client is in `deploy/os`. The frontend contract is
   `ai.execute`, CSRF and an enabled agent row. It creates and audits a task
   before the provider call, records success/failure usage per business, closes
   failed tasks and preserves approval gates. `GET /api/business/ai/status`
-  returns only safe configuration metadata.
+  returns only safe configuration metadata. Provider fallback attempts and
+  optional cost are stored on the same usage row.
+- **Tools**: `deploy/tenant/tools.js` is the only execution boundary. A read
+  tool needs `tools.execute`; a write tool additionally needs an owner decision
+  and produces `pending_approval` until then. Execution rows carry
+  `business_id`, so a foreign execution id returns 404.
+- **Documents and knowledge**: uploads, extracted text, chunks and knowledge
+  entries are business-scoped tables. Search filters by the session's business
+  before ranking; another tenant's document is never returned.
+- **Integrations and n8n**: credentials are encrypted per business and never
+  returned. Connection records, mapped workflows, executions, webhook events
+  and tool executions all carry `business_id` and a business-leading index.
+- **Durable work**: `background_jobs` rows are business-scoped. A lease is only
+  honored for the owning job; an expired lease is recoverable, so an interrupted
+  request cannot leave a job permanently `running`.
 - **Bot City**: `GET /api/business/bot-city` is a read-only projection of stored
   agents and tasks. It documents unavailable measurements (progress, per-agent
   activity, movement) instead of simulating them.
@@ -93,10 +107,21 @@ and failure-closed behavior without a D1 binding.
 - Rate limiting is isolate-local memory. Production needs a durable limiter.
 - The platform owner has aggregate business visibility and status management,
   but not account administration or tenant impersonation.
-- Workflows are tenant-scoped, owner-managed and execute real AI steps with
-  durable runs, atomic approval decisions and stale-run closure. Execution is
-  synchronous, not a background queue. Integrations remain schema-only; external
-  connectors are not implemented.
+- Workflow and orchestrator execution is still synchronous inside the request:
+  a long run occupies one Worker invocation. Stale runs are closed by a sweep and
+  `needs_review` is used instead of a silent pass. `background_jobs` exists for
+  durable follow-up work (webhook processing, retries) but the AI executor is not
+  yet moved onto it; that is the next reliability step, not a finished feature.
+- Live external integrations need the owner's own OAuth applications or API
+  keys. The code path, encryption, health check and disconnect exist; no
+  credential is present in this repository.
+- No inbound provider webhook other than n8n.
 - Tasks have no priority/progress columns and activities have no `agent_id`.
 - There is no durable realtime transport; Bot City clients should poll the
   read-only projection conservatively.
+- Email verification and password reset still need a transactional email
+  provider. Account export, password change and session revocation are
+  implemented.
+- Rate limiting for AI calls is isolate-local; tool, webhook and auth limits use
+  D1-backed rows where the schema supports it. A fully durable limiter for every
+  route remains future work.

@@ -122,6 +122,61 @@ The installer enables pseudonymous telemetry by default (installation id and
 bounded usage metadata; no prompts, tool arguments, screen contents or paths).
 Disable it with `cua-driver telemetry disable`.
 
+## Current status of the Avenoris integration (6 December 2026)
+
+Checked on this machine during the platform completion task:
+
+```text
+cua-driver 0.73.1          installed
+cua-driver status          daemon is not running (starts on demand)
+cua-driver autostart       not-registered
+```
+
+The driver is healthy but idle. There is **no Avenoris agent client**, no MCP
+registration for Avenoris and no tool in the Avenoris tool catalog that can
+reach this driver. A Cloudflare Worker also cannot start a process on this
+computer, so CUA cannot be a Worker-hosted tool. Do not describe computer use
+as an Avenoris capability until the bridge below exists and has been tested.
+
+## Proposed architecture for future computer use
+
+The only design that fits both sides is a **local bridge** outside Cloudflare:
+
+```text
+Avenoris Worker (tenant session, tool permission, approval)
+        |  outbound HTTPS, signed request, short-lived token
+        v
+local bridge on the operator's computer (127.0.0.1 only)
+        |  cua-driver session (spawned per task, explicit target window)
+        v
+browser or native application
+        |  structured result (text, screenshot digest, step log)
+        v
+Avenoris Worker stores tool_execution result + audit row
+```
+
+Requirements if this is built later:
+
+1. A new read/write tool pair in `deploy/tenant/tools.js` (for example
+   `computer.observe` and `computer.act`). `computer.act` must be a write tool,
+   so it always requires a human approval before it runs.
+2. The bridge listens on `127.0.0.1` only, is started deliberately by the
+   operator, and authenticates every request with a bridge secret stored as a
+   Worker secret and a bridge-side environment variable. It must reject
+   unsigned requests and requests from other origins.
+3. The bridge maps one approved `tool_execution` to one CUA session, with an
+   explicit target window or profile. It must not attach to a signed-in personal
+   browser profile unless the operator selected that profile on purpose.
+4. Every action returns a bounded, structured log (action, target, outcome). No
+   screenshots, keystrokes or page contents are stored unless the operator
+   enables that explicitly.
+5. The bridge is never exposed publicly, never auto-started, and fails closed
+   when the driver is not running.
+
+None of this bridge code exists in the repository. Adding it is a separate,
+reviewed change that needs the operator present, because it grants real control
+of this computer.
+
 ## Security notes
 
 - CUA can control native apps and browsers on this computer. No MCP client is

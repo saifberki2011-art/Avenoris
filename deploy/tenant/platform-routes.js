@@ -1,0 +1,934 @@
+/* HTTP surface for the completed platform layer.
+
+   Kept separate from the preserved account/tenant router so the original
+   handlers stay unchanged. `handlePlatformTenantRequest` is called only after
+   the session has been verified; `handlePlatformPublicRequest` handles the two
+   intentionally public entry points (OAuth callback and n8n webhook) and
+   verifies its own state/signature. */
+
+import {
+  assertPlatformOwner,
+  clearSessionCookie,
+  hashPassword,
+  json,
+  readJson,
+  requireCsrf,
+  TenantError,
+  validatePassword,
+  verifyPassword,
+} from "./auth.js";
+import { PlatformStore } from "./platform-store.js";
+import { processDocument, searchBusinessBrain, storeUpload } from "./documents.js";
+import { encryptionConfigured } from "./crypto.js";
+import {
+  INTEGRATION_CATALOG,
+  beginOAuth,
+  checkIntegrationHealth,
+  completeOAuth,
+  connectWithCredentials,
+  disconnectIntegration,
+  getIntegrationConnection,
+  integrationCallbackUrl,
+  listIntegrationConnections,
+  providerCatalogView,
+} from "./integrations.js";
+import {
+  N8N_TEMPLATES,
+  connectionView,
+  disconnectN8n,
+  listN8nExecutions,
+  listN8nRemoteWorkflows,
+  listN8nWorkflows,
+  queueN8nTrigger,
+  receiveN8nWebhook,
+  recheckN8nConnection,
+  registerN8nWorkflow,
+  saveN8nConnection,
+  updateN8nWorkflow,
+} from "./n8n.js";
+import {
+  AGENT_TOOL_DEFAULTS,
+  TOOL_CATALOG,
+  effectiveTools,
+  executeTool,
+  listToolExecutions,
+  toolCatalogView,
+} from "./tools.js";
+import { businessMonitoring, ownerMonitoring } from "./monitor.js";
+import { runDueJobs } from "./jobs.js";
+
+const MAX_UPLOAD_JSON = 7 * 1024 * 1024;
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function errorJson(error) {
+  const status = Number(error?.status) || 500;
+  const code = error?.code || "PLATFORM_ERROR";
+  const message =
+    status >= 500 && !error?.status
+      ? "The platform request could not be completed."
+      : String(error?.message || "The request failed.");
+  return json(
+    {
+      ok: false,
+      error: { code, message, ...(error?.detail ? { detail: error.detail } : {}) },
+    },
+    status,
+  );
+}
+
+async function membershipFor(store, context) {
+  const businessId = context.session.active_business_id;
+  if (!businessId) throw new TenantError("NO_BUSINESS", "No active business is selected.", 403);
+  const membership = await store.getMembership(context.user.id, businessId);
+  if (!membership) {
+    throw new TenantError("TENANT_ACCESS_DENIED", "Business access denied.", 403);
+  }
+  if (membership.business_status !== "active") {
+    throw new TenantError("BUSINESS_INACTIVE", "This business is not active.", 403);
+  }
+  return membership;
+}
+
+function requireOwner(membership) {
+  if (membership.role !== "owner") {
+    throw new TenantError("FORBIDDEN", "Business owner access is required.", 403);
+  }
+}
+
+function permissionsOf(membership) {
+  try {
+    return JSON.parse(membership.permissions_json || "[]");
+  } catch {
+    return [];
+  }
+}
+
+function requirePermission(membership, permission) {
+  if (!permissionsOf(membership).includes(permission)) {
+    throw new TenantError("FORBIDDEN", `The ${permission} permission is required.`, 403);
+  }
+}
+
+async function limit(platformStore, key, max, windowMs = 60_000) {
+  const windowStart = Math.floor(Date.now() / windowMs) * windowMs;
+  const result = await platformStore.rateLimitConsume({ key, windowStart, max });
+  if (!result.allowed) {
+    throw new TenantError("RATE_LIMITED", "Too many requests. Try again shortly.", 429);
+  }
+}
+
+function parseJson(value, fallback) {
+  try {
+    return JSON.parse(value ?? "");
+  } catch {
+    return fallback;
+  }
+}
+
+function documentView(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    mimeType: row.mime_type,
+    sizeBytes: row.size_bytes,
+    storage: row.storage,
+    status: row.status,
+    textChars: row.text_chars,
+    extraction: row.extraction,
+    error: row.error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function agentView(agent, config) {
+  const platformTools = AGENT_TOOL_DEFAULTS[agent.agent_key] || [];
+  return {
+    key: agent.agent_key,
+    name: agent.name,
+    enabled: Boolean(agent.enabled) && (config ? Number(config.enabled) !== 0 : true),
+    platformTools,
+    allowedTools: effectiveTools({ agentKey: agent.agent_key, configRow: config }),
+    instructions: config?.instructions || "",
+    configUpdatedAt: config?.updated_at || null,
+  };
+}
+
+function sanitizeExportRow(row) {
+  const clean = {};
+  for (const [key, value] of Object.entries(row || {})) {
+    if (/(credential|secret|token|password|_hash|content_b64)/i.test(key)) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
+export async function handlePlatformTenantRequest(request, env, { store, context, options }) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method;
+  const isBusiness = path.startsWith("/api/business/");
+  const isOwner = path.startsWith("/api/owner/");
+  const isAuthExtra =
+    path === "/api/auth/sessions" ||
+    path === "/api/auth/password" ||
+    path.startsWith("/api/auth/sessions/");
+  const knownBusiness =
+    path === "/api/business/integrations" ||
+    path.startsWith("/api/business/integrations/") ||
+    path === "/api/business/documents" ||
+    path.startsWith("/api/business/documents/") ||
+    path === "/api/business/knowledge/search" ||
+    path === "/api/business/tools" ||
+    path === "/api/business/tools/execute" ||
+    path === "/api/business/tools/executions" ||
+    path.startsWith("/api/business/agents/") ||
+    path === "/api/business/monitoring" ||
+    path === "/api/business/errors" ||
+    path === "/api/business/n8n" ||
+    path.startsWith("/api/business/n8n/") ||
+    path === "/api/business/export" ||
+    path === "/api/business/workspace";
+  if (!isBusiness && !isOwner && !isAuthExtra) return null;
+  if (isBusiness && !knownBusiness) return null;
+
+  const platformStore = new PlatformStore(store.db);
+  try {
+    if (isAuthExtra) {
+      if (path === "/api/auth/sessions" && method === "GET") {
+        const rows = await platformStore.listUserSessions(context.user.id, nowIso());
+        return json({
+          ok: true,
+          sessions: rows.map((row) => ({
+            id: row.token_hash.slice(0, 12),
+            current: row.token_hash === context.tokenHash,
+            activeBusinessId: row.active_business_id,
+            createdAt: row.created_at,
+            expiresAt: row.expires_at,
+            lastSeenAt: row.last_seen_at,
+          })),
+        });
+      }
+      if (path.startsWith("/api/auth/sessions/") && method === "DELETE") {
+        if (!encryptionConfigured(env)) {
+          // Session revocation does not need encryption; this branch only keeps
+          // the check out of the credential paths.
+        }
+        requireCsrf(request, context.session);
+        const prefix = path.slice("/api/auth/sessions/".length);
+        if (!/^[A-Za-z0-9_-]{8,64}$/.test(prefix)) {
+          throw new TenantError("INVALID_SESSION", "Invalid session id.", 400);
+        }
+        const rows = await platformStore.listUserSessions(context.user.id, nowIso());
+        const target = rows.find((row) => row.token_hash.startsWith(prefix));
+        if (!target) {
+          throw new TenantError("SESSION_NOT_FOUND", "Session not found.", 404);
+        }
+        if (target.token_hash === context.tokenHash) {
+          throw new TenantError(
+            "CURRENT_SESSION",
+            "Use sign out to end the session you are using.",
+            409,
+          );
+        }
+        const removed = await platformStore.deleteUserSession(context.user.id, target.token_hash);
+        await platformStore.run(
+          `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+           VALUES (?, ?, NULL, 'auth.session_revoked', 'session', ?, '{}', ?)`,
+          crypto.randomUUID(),
+          context.user.id,
+          prefix,
+          nowIso(),
+        );
+        return json({ ok: true, revoked: removed });
+      }
+      if (path === "/api/auth/password" && method === "POST") {
+        requireCsrf(request, context.session);
+        await limit(platformStore, `password:${context.user.id}`, 5, 15 * 60 * 1000);
+        const body = await readJson(request);
+        const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
+        const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+        if (!currentPassword) {
+          throw new TenantError("CURRENT_PASSWORD_REQUIRED", "Enter your current password.", 400);
+        }
+        if (!validatePassword(newPassword)) {
+          throw new TenantError(
+            "WEAK_PASSWORD",
+            "The new password must be 12 to 128 characters.",
+            400,
+          );
+        }
+        const user = await store.findUserById(context.user.id);
+        if (!user || !(await verifyPassword(currentPassword, user.password_hash))) {
+          throw new TenantError("CURRENT_PASSWORD_INVALID", "The current password is incorrect.", 403);
+        }
+        const now = nowIso();
+        await store.run(
+          "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+          await hashPassword(newPassword),
+          now,
+          context.user.id,
+        );
+        const revoked = await platformStore.deleteOtherUserSessions(context.user.id, context.tokenHash);
+        await platformStore.run(
+          `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+           VALUES (?, ?, NULL, 'auth.password_changed', 'user', ?, ?, ?)`,
+          crypto.randomUUID(),
+          context.user.id,
+          context.user.id,
+          JSON.stringify({ otherSessionsRevoked: revoked }),
+          now,
+        );
+        return json({ ok: true, otherSessionsRevoked: revoked });
+      }
+      return json({ ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use a supported method." } }, 405);
+    }
+
+    if (isOwner) {
+      assertPlatformOwner(context.user);
+      if (path === "/api/owner/monitoring" && method === "GET") {
+        return json({ ok: true, monitoring: await ownerMonitoring({ platformStore }) });
+      }
+      if (path === "/api/owner/jobs" && method === "GET") {
+        return json({
+          ok: true,
+          jobs: await platformStore.all(
+            "SELECT id, business_id, kind, status, attempts, run_at, last_error FROM background_jobs ORDER BY created_at DESC LIMIT 50",
+          ),
+        });
+      }
+      return null;
+    }
+
+    const membership = await membershipFor(store, context);
+    const businessId = membership.business_id;
+
+    /* ------------------------------------------------------- integrations */
+
+    if (path === "/api/business/integrations" && method === "GET") {
+      requirePermission(membership, "settings.manage");
+      return json({
+        ok: true,
+        encryptionConfigured: encryptionConfigured(env),
+        callbackUrl: integrationCallbackUrl(env),
+        catalog: providerCatalogView(env),
+        connections: await listIntegrationConnections({ platformStore, businessId }),
+        events: await platformStore.listIntegrationEvents(businessId, 15),
+      });
+    }
+
+    const integrationMatch = /^\/api\/business\/integrations\/([a-z0-9_]{1,40})(?:\/(connect|health|disconnect))?$/.exec(
+      path,
+    );
+    if (integrationMatch) {
+      requireOwner(membership);
+      requireCsrf(request, context.session);
+      await limit(platformStore, `integration:${businessId}`, 20, 60_000);
+      const provider = integrationMatch[1];
+      const action = integrationMatch[2] || "connect";
+      if (!INTEGRATION_CATALOG[provider]) {
+        throw new TenantError("UNKNOWN_INTEGRATION", "Unknown integration provider.", 404);
+      }
+      if (action === "connect" && method === "POST") {
+        const body = await readJson(request, 32 * 1024);
+        const entry = INTEGRATION_CATALOG[provider];
+        if (entry.auth === "oauth2") {
+          const started = await beginOAuth({
+            platformStore,
+            env,
+            businessId,
+            userId: context.user.id,
+            provider,
+            now: nowIso(),
+          });
+          return json({ ok: true, mode: "oauth", ...started });
+        }
+        const result = await connectWithCredentials({
+          platformStore,
+          env,
+          businessId,
+          userId: context.user.id,
+          provider,
+          credentials: body.credentials || body,
+          now: nowIso(),
+        });
+        await platformStore.run(
+          `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+           VALUES (?, ?, ?, 'integration.connected', 'integration', ?, ?, ?)`,
+          crypto.randomUUID(),
+          context.user.id,
+          businessId,
+          provider,
+          JSON.stringify({ status: result.status }),
+          nowIso(),
+        );
+        return json({ ok: true, mode: "credentials", ...result });
+      }
+      if (action === "health" && method === "POST") {
+        return json({
+          ok: true,
+          ...(await checkIntegrationHealth({
+            platformStore,
+            env,
+            businessId,
+            provider,
+            now: nowIso(),
+          })),
+        });
+      }
+      if (action === "disconnect" && method === "POST") {
+        const result = await disconnectIntegration({
+          platformStore,
+          businessId,
+          provider,
+          userId: context.user.id,
+          now: nowIso(),
+        });
+        return json({ ok: true, ...result });
+      }
+      return json({ ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use POST." } }, 405);
+    }
+
+    /* ---------------------------------------------------------- documents */
+
+    if (path === "/api/business/documents" && method === "GET") {
+      requirePermission(membership, "memory.read");
+      return json({
+        ok: true,
+        supported: ["text/plain", "text/markdown", "text/csv", "application/json", "text/html", "application/pdf"],
+        maxBytes: 5 * 1024 * 1024,
+        objectStorage: Boolean(env.FILES),
+        stats: await platformStore.documentStats(businessId),
+        documents: (await platformStore.listDocuments(businessId)).map(documentView),
+      });
+    }
+    if (path === "/api/business/documents" && method === "POST") {
+      requirePermission(membership, "memory.write");
+      requireCsrf(request, context.session);
+      await limit(platformStore, `upload:${businessId}`, 20, 60_000);
+      const body = await readJson(request, MAX_UPLOAD_JSON);
+      const document = await storeUpload({
+        platformStore,
+        env,
+        businessId,
+        userId: context.user.id,
+        body,
+        now: nowIso(),
+      });
+      const processed = await processDocument({
+        platformStore,
+        env,
+        businessId,
+        documentId: document.id,
+        now: nowIso(),
+      });
+      await platformStore.run(
+        `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+         VALUES (?, ?, ?, 'document.uploaded', 'document', ?, ?, ?)`,
+        crypto.randomUUID(),
+        context.user.id,
+        businessId,
+        document.id,
+        JSON.stringify({
+          name: document.name,
+          status: processed.status,
+          storage: document.storage,
+        }),
+        nowIso(),
+      );
+      await store.addActivity({
+        businessId,
+        actorUserId: context.user.id,
+        kind: processed.status === "extracted" ? "completed" : "system",
+        detail: `Knowledge document ${document.name} · ${processed.status}`,
+        now: nowIso(),
+      });
+      return json({ ok: true, document: documentView(processed) }, 201);
+    }
+    const documentMatch = /^\/api\/business\/documents\/([A-Za-z0-9-]{1,64})(?:\/(reprocess))?$/.exec(path);
+    if (documentMatch) {
+      requirePermission(membership, "memory.read");
+      const documentId = documentMatch[1];
+      const reprocess = Boolean(documentMatch[2]);
+      if (method === "GET") {
+        const document = await platformStore.getDocument(businessId, documentId);
+        if (!document) throw new TenantError("DOCUMENT_NOT_FOUND", "Document not found.", 404);
+        return json({
+          ok: true,
+          document: documentView(document),
+          chunks: (await platformStore.listDocumentChunks(businessId, documentId, 20)).map(
+            (chunk) => ({ index: chunk.chunk_index, content: chunk.content }),
+          ),
+        });
+      }
+      if (reprocess && method === "POST") {
+        requirePermission(membership, "memory.write");
+        requireCsrf(request, context.session);
+        await platformStore.run(
+          "DELETE FROM document_chunks WHERE business_id = ? AND document_id = ?",
+          businessId,
+          documentId,
+        );
+        const processed = await processDocument({
+          platformStore,
+          env,
+          businessId,
+          documentId,
+          now: nowIso(),
+        });
+        return json({ ok: true, document: documentView(processed) });
+      }
+      if (method === "DELETE") {
+        requirePermission(membership, "memory.write");
+        requireCsrf(request, context.session);
+        const document = await platformStore.getDocument(businessId, documentId);
+        if (!document) throw new TenantError("DOCUMENT_NOT_FOUND", "Document not found.", 404);
+        if (document.storage === "r2" && document.storage_key && env.FILES?.delete) {
+          await env.FILES.delete(document.storage_key).catch(() => {});
+        }
+        await platformStore.deleteDocument(businessId, documentId);
+        await platformStore.run(
+          `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+           VALUES (?, ?, ?, 'document.deleted', 'document', ?, '{}', ?)`,
+          crypto.randomUUID(),
+          context.user.id,
+          businessId,
+          documentId,
+          nowIso(),
+        );
+        return json({ ok: true, deleted: true });
+      }
+      return json({ ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Unsupported method." } }, 405);
+    }
+    if (path === "/api/business/knowledge/search" && method === "GET") {
+      requirePermission(membership, "memory.read");
+      const query = url.searchParams.get("q") || "";
+      if (!query.trim()) {
+        throw new TenantError("QUERY_REQUIRED", "A search query is required.", 400);
+      }
+      return json({
+        ok: true,
+        ...(await searchBusinessBrain({ platformStore, businessId, query, limit: 8 })),
+      });
+    }
+
+    /* -------------------------------------------------------------- tools */
+
+    if (path === "/api/business/tools" && method === "GET") {
+      requirePermission(membership, "agents.read");
+      const agents = await store.listBusinessAgents(businessId);
+      const configs = await platformStore.listAgentConfigs(businessId);
+      const byKey = new Map(configs.map((row) => [row.agent_key, row]));
+      return json({
+        ok: true,
+        tools: toolCatalogView(),
+        agents: agents.map((agent) => agentView(agent, byKey.get(agent.agent_key))),
+      });
+    }
+    if (path === "/api/business/tools/execute" && method === "POST") {
+      requireOwner(membership);
+      requireCsrf(request, context.session);
+      await limit(platformStore, `tool:${businessId}`, 30, 60_000);
+      const body = await readJson(request, 64 * 1024);
+      const agentKey = typeof body.agentKey === "string" ? body.agentKey : "";
+      const toolName = typeof body.tool === "string" ? body.tool : "";
+      if (!TOOL_CATALOG[toolName]) {
+        throw new TenantError("TOOL_UNKNOWN", "Unknown tool.", 404);
+      }
+      const result = await executeTool({
+        platformStore,
+        env,
+        businessId,
+        userId: context.user.id,
+        agentKey,
+        toolName,
+        input: body.input,
+        idempotencyKey:
+          typeof body.idempotencyKey === "string" && /^[A-Za-z0-9:_-]{1,128}$/.test(body.idempotencyKey)
+            ? body.idempotencyKey
+            : null,
+        now: nowIso(),
+      });
+      return json({ ok: true, execution: result }, result.status === "pending_approval" ? 202 : 200);
+    }
+    if (path === "/api/business/tools/executions" && method === "GET") {
+      requirePermission(membership, "tasks.read");
+      return json({
+        ok: true,
+        executions: await listToolExecutions({ platformStore, businessId }),
+      });
+    }
+
+    /* ------------------------------------------------------------- agents */
+
+    const agentMatch = /^\/api\/business\/agents\/([a-z_]{2,32})$/.exec(path);
+    if (agentMatch) {
+      requirePermission(membership, "agents.read");
+      const agentKey = agentMatch[1];
+      const agents = await store.listBusinessAgents(businessId);
+      const agent = agents.find((row) => row.agent_key === agentKey);
+      if (!agent) throw new TenantError("AGENT_NOT_FOUND", "Agent not found.", 404);
+      const config = await platformStore.getAgentConfig(businessId, agentKey);
+      if (method === "GET") {
+        return json({ ok: true, agent: agentView(agent, config) });
+      }
+      if (method === "PUT" || method === "PATCH") {
+        requireOwner(membership);
+        requireCsrf(request, context.session);
+        const body = await readJson(request);
+        const instructions =
+          body.instructions === undefined
+            ? config?.instructions || ""
+            : typeof body.instructions === "string"
+              ? body.instructions.trim().slice(0, 2000)
+              : "";
+        const platformTools = AGENT_TOOL_DEFAULTS[agentKey] || [];
+        let selected = platformTools;
+        if (Array.isArray(body.allowedTools)) {
+          selected = platformTools.filter((tool) => body.allowedTools.includes(tool));
+        }
+        const enabled =
+          body.enabled === undefined
+            ? config
+              ? Number(config.enabled) !== 0
+              : true
+            : Boolean(body.enabled);
+        const now = nowIso();
+        const saved = await platformStore.upsertAgentConfig({
+          id: crypto.randomUUID(),
+          businessId,
+          agentKey,
+          instructions,
+          allowedTools: selected,
+          enabled,
+          userId: context.user.id,
+          now,
+        });
+        await store.setAgentEnabled(businessId, agent.id, enabled, now);
+        await platformStore.run(
+          `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+           VALUES (?, ?, ?, 'agent.configured', 'agent', ?, ?, ?)`,
+          crypto.randomUUID(),
+          context.user.id,
+          businessId,
+          agentKey,
+          JSON.stringify({ enabled, tools: selected, instructionsLength: instructions.length }),
+          now,
+        );
+        return json({ ok: true, agent: agentView(agent, saved) });
+      }
+      return json({ ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use GET or PUT." } }, 405);
+    }
+
+    /* --------------------------------------------------------- monitoring */
+
+    if (path === "/api/business/monitoring" && method === "GET") {
+      requirePermission(membership, "usage.read");
+      return json({ ok: true, monitoring: await businessMonitoring({ platformStore, businessId }) });
+    }
+    if (path === "/api/business/errors" && method === "GET") {
+      requirePermission(membership, "activity.read");
+      return json({ ok: true, errors: await platformStore.listErrors(businessId, 25) });
+    }
+
+    /* ---------------------------------------------------------------- n8n */
+
+    if (path === "/api/business/n8n" && method === "GET") {
+      requirePermission(membership, "settings.manage");
+      const connection = await platformStore.getN8nConnection(businessId);
+      return json({
+        ok: true,
+        connection: connection ? connectionView(connection, env) : null,
+        templates: N8N_TEMPLATES,
+        workflows: await listN8nWorkflows({ platformStore, businessId }),
+        executions: await listN8nExecutions({ platformStore, businessId, limit: 10 }),
+      });
+    }
+    if (path === "/api/business/n8n/connection" && method === "POST") {
+      requireOwner(membership);
+      requireCsrf(request, context.session);
+      await limit(platformStore, `n8n:${businessId}`, 10, 60_000);
+      const body = await readJson(request, 32 * 1024);
+      const saved = await saveN8nConnection({
+        platformStore,
+        env,
+        businessId,
+        userId: context.user.id,
+        baseUrl: body.baseUrl,
+        apiKey: body.apiKey,
+        webhookSecret: body.webhookSecret,
+        now: nowIso(),
+      });
+      return json({ ok: true, ...saved }, 201);
+    }
+    if (path === "/api/business/n8n/connection/test" && method === "POST") {
+      requireOwner(membership);
+      requireCsrf(request, context.session);
+      return json({
+        ok: true,
+        ...(await recheckN8nConnection({
+          platformStore,
+          env,
+          businessId,
+          now: nowIso(),
+        })),
+      });
+    }
+    if (path === "/api/business/n8n/connection/disconnect" && method === "POST") {
+      requireOwner(membership);
+      requireCsrf(request, context.session);
+      return json({
+        ok: true,
+        ...(await disconnectN8n({ platformStore, businessId, now: nowIso() })),
+      });
+    }
+    if (path === "/api/business/n8n/workflows/remote" && method === "GET") {
+      requirePermission(membership, "settings.manage");
+      return json({
+        ok: true,
+        workflows: await listN8nRemoteWorkflows({ platformStore, env, businessId }),
+      });
+    }
+    if (path === "/api/business/n8n/workflows" && method === "GET") {
+      requirePermission(membership, "settings.manage");
+      return json({
+        ok: true,
+        workflows: await listN8nWorkflows({ platformStore, businessId }),
+        templates: N8N_TEMPLATES,
+      });
+    }
+    if (path === "/api/business/n8n/workflows" && method === "POST") {
+      requireOwner(membership);
+      requireCsrf(request, context.session);
+      const body = await readJson(request);
+      const workflow = await registerN8nWorkflow({
+        platformStore,
+        businessId,
+        userId: context.user.id,
+        name: body.name,
+        templateKey: body.templateKey,
+        remoteId: body.remoteId,
+        webhookPath: body.webhookPath,
+        mode: body.mode,
+        active: body.active,
+        config: body.config,
+        now: nowIso(),
+      });
+      return json({ ok: true, workflow }, 201);
+    }
+    const n8nWorkflowMatch = /^\/api\/business\/n8n\/workflows\/([A-Za-z0-9-]{1,64})(?:\/(run))?$/.exec(path);
+    if (n8nWorkflowMatch) {
+      requirePermission(membership, "workflows.read");
+      const workflowId = n8nWorkflowMatch[1];
+      if (n8nWorkflowMatch[2] === "run" && method === "POST") {
+        requireOwner(membership);
+        requireCsrf(request, context.session);
+        const body = await readJson(request);
+        const execution = await queueN8nTrigger({
+          platformStore,
+          env,
+          businessId,
+          userId: context.user.id,
+          workflowId,
+          payload: body.payload,
+          trigger: "manual",
+          now: nowIso(),
+        });
+        if (typeof options?.waitUntil === "function") {
+          options.waitUntil(
+            runDueJobs({ platformStore, env, limit: 2 }).catch(() => {}),
+          );
+        } else {
+          await runDueJobs({ platformStore, env, limit: 2 }).catch(() => {});
+        }
+        return json({ ok: true, execution }, 202);
+      }
+      if (method === "PATCH") {
+        requireOwner(membership);
+        requireCsrf(request, context.session);
+        const body = await readJson(request);
+        return json({
+          ok: true,
+          workflow: await updateN8nWorkflow({
+            platformStore,
+            businessId,
+            workflowId,
+            updates: body,
+            now: nowIso(),
+          }),
+        });
+      }
+      if (method === "DELETE") {
+        requireOwner(membership);
+        requireCsrf(request, context.session);
+        await platformStore.deleteN8nWorkflow(businessId, workflowId);
+        return json({ ok: true, deleted: true });
+      }
+      return json({ ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Unsupported method." } }, 405);
+    }
+    if (path === "/api/business/n8n/executions" && method === "GET") {
+      requirePermission(membership, "workflows.read");
+      return json({
+        ok: true,
+        executions: await listN8nExecutions({ platformStore, businessId }),
+      });
+    }
+
+    /* ------------------------------------------------------ export/delete */
+
+    if (path === "/api/business/export" && method === "GET") {
+      requireOwner(membership);
+      const exported = await platformStore.collectBusinessExport(businessId);
+      const clean = {};
+      for (const [table, rows] of Object.entries(exported)) {
+        clean[table] = rows.map(sanitizeExportRow);
+      }
+      return json(
+        {
+          ok: true,
+          exportedAt: nowIso(),
+          business: { id: businessId, name: membership.name },
+          tables: clean,
+        },
+        200,
+        {
+          "content-disposition": `attachment; filename="avenoris-${businessId}.json"`,
+        },
+      );
+    }
+    if (path === "/api/business/workspace" && method === "DELETE") {
+      requireOwner(membership);
+      requireCsrf(request, context.session);
+      const body = await readJson(request);
+      const password = typeof body.password === "string" ? body.password : "";
+      const confirmName = typeof body.confirmName === "string" ? body.confirmName.trim() : "";
+      if (confirmName !== membership.name) {
+        throw new TenantError(
+          "DELETE_CONFIRMATION_REQUIRED",
+          "Type the exact workspace name to confirm deletion.",
+          400,
+        );
+      }
+      const user = await store.findUserById(context.user.id);
+      if (!user || !(await verifyPassword(password, user.password_hash))) {
+        throw new TenantError("PASSWORD_INVALID", "The password is incorrect.", 403);
+      }
+      const now = nowIso();
+      await store.run(
+        `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+         VALUES (?, ?, NULL, 'business.deleted', 'business', ?, ?, ?)`,
+        crypto.randomUUID(),
+        context.user.id,
+        businessId,
+        JSON.stringify({ name: membership.name, requestedBy: context.user.email }),
+        now,
+      );
+      await platformStore.deleteBusinessCascade(businessId);
+      return json(
+        { ok: true, deleted: true },
+        200,
+        { "set-cookie": clearSessionCookie() },
+      );
+    }
+
+    return null;
+  } catch (error) {
+    return errorJson(error);
+  }
+}
+
+export async function handlePlatformPublicRequest(request, env) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+
+  if (path === "/api/integrations/callback" && request.method === "GET") {
+    const provider = url.searchParams.get("provider") || "google";
+    const error = url.searchParams.get("error");
+    const state = url.searchParams.get("state") || "";
+    const code = url.searchParams.get("code") || "";
+    const appOrigin = String(env?.APP_ORIGIN || url.origin).replace(/\/+$/, "");
+    if (error) {
+      return Response.redirect(`${appOrigin}/os/#integrations?error=${encodeURIComponent(error)}`, 302);
+    }
+    if (!state || !code) {
+      return Response.redirect(`${appOrigin}/os/#integrations?error=oauth_incomplete`, 302);
+    }
+    const platformStore = new PlatformStore(env.DB);
+    try {
+      const result = await completeOAuth({
+        platformStore,
+        env,
+        stateId: state,
+        code,
+        now: nowIso(),
+      });
+      return Response.redirect(
+        `${appOrigin}/os/#integrations?connected=${encodeURIComponent(result.provider)}`,
+        302,
+      );
+    } catch (failure) {
+      const codeName = failure?.code || "oauth_failed";
+      return Response.redirect(
+        `${appOrigin}/os/#integrations?error=${encodeURIComponent(codeName)}`,
+        302,
+      );
+    }
+  }
+
+  const webhookMatch = /^\/api\/webhooks\/n8n\/([A-Za-z0-9-]{1,64})$/.exec(path);
+  if (webhookMatch) {
+    if (request.method !== "POST") {
+      return json(
+        { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use POST." } },
+        405,
+        { allow: "POST" },
+      );
+    }
+    if (!env?.DB) {
+      return json(
+        { ok: false, error: { code: "DATABASE_NOT_CONFIGURED", message: "No database." } },
+        503,
+      );
+    }
+    const platformStore = new PlatformStore(env.DB);
+    try {
+      const ip = request.headers.get("cf-connecting-ip") || "unknown";
+      const windowStart = Math.floor(Date.now() / 60_000) * 60_000;
+      const limited = await platformStore.rateLimitConsume({
+        key: `webhook:${ip}`,
+        windowStart,
+        max: 120,
+      });
+      if (!limited.allowed) {
+        return json(
+          { ok: false, error: { code: "RATE_LIMITED", message: "Too many webhooks." } },
+          429,
+        );
+      }
+      const length = Number(request.headers.get("content-length") || 0);
+      if (length > 256 * 1024) {
+        return json(
+          { ok: false, error: { code: "PAYLOAD_TOO_LARGE", message: "Webhook body too large." } },
+          413,
+        );
+      }
+      const rawBody = (await request.text()).slice(0, 256 * 1024);
+      const result = await receiveN8nWebhook({
+        platformStore,
+        env,
+        connectionId: webhookMatch[1],
+        rawBody,
+        headers: request.headers,
+        now: nowIso(),
+      });
+      return json(result);
+    } catch (error) {
+      return errorJson(error);
+    }
+  }
+
+  return null;
+}
