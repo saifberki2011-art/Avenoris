@@ -2608,6 +2608,9 @@ async function openBusiness(id) {
     const agents = detail.agents || [];
     const tasks = detail.tasks || [];
     const members = detail.members || [];
+    const operational = detail.operational || {};
+    const count = (bucket, status) => number(bucket?.[status] || 0);
+    const failedIntegrations = (operational.integrations || []).filter((entry) => entry.status !== 'connected');
     openInspector(`
       <p class="detail-kicker">Cross-tenant admin view</p>
       <div class="detail-head"><span class="glyph">${icon('businesses')}</span><div><h2 id="inspector-title">${esc(business.name)}</h2><p>${esc(business.industry)} · ${esc(business.status)} · ${esc(business.slug)}</p></div></div>
@@ -2617,8 +2620,18 @@ async function openBusiness(id) {
         <div class="detail-field"><span>Members</span><strong>${number(members.length)}</strong></div>
         <div class="detail-field"><span>Agents</span><strong>${number(agents.length)}</strong></div>
       </div></section>
+      <section class="detail-section"><h3>Operational health</h3><div class="detail-grid">
+        <div class="detail-field"><span>Workflow runs</span><strong>${count(operational.workflows, 'completed')} completed · ${count(operational.workflows, 'running')} running · ${count(operational.workflows, 'failed')} failed</strong></div>
+        <div class="detail-field"><span>Orchestrations</span><strong>${count(operational.orchestrations, 'completed')} completed · ${count(operational.orchestrations, 'needs_approval')} waiting · ${count(operational.orchestrations, 'failed')} failed</strong></div>
+        <div class="detail-field"><span>Durable jobs</span><strong>${count(operational.jobs, 'queued')} queued · ${count(operational.jobs, 'failed')} failed</strong></div>
+        <div class="detail-field"><span>Integrations needing attention</span><strong>${number(failedIntegrations.length)}</strong></div>
+        <div class="detail-field"><span>Stored errors</span><strong>${number((operational.errors || []).length)}</strong></div>
+      </div>
+      ${failedIntegrations.length ? `<div class="detail-list" style="margin-top:10px">${failedIntegrations.map((entry) => `<div class="detail-list-row"><span>${esc(entry.provider)} <small>${esc(entry.health?.note || 'No verified provider response.')}</small></span><b>${esc(entry.status)}</b></div>`).join('')}</div>` : '<p class="section-note">Every configured integration is connected or none is configured.</p>'}
+      </section>
       <section class="detail-section"><h3>Agents</h3><div class="detail-list">${agents.map((agent) => { const platformPaused = Number(agent.platform_disabled || 0) === 1; return `<div class="detail-list-row owner-agent-row"><span>${esc(agent.name)} <small>${esc(agent.agent_key)}${agent.enabled ? '' : ' · tenant paused'}</small></span><span class="row-actions"><b>${platformPaused ? 'platform paused' : 'platform enabled'}</b><button class="button small ghost" type="button" data-owner-agent="${esc(agent.id)}" data-owner-business="${esc(business.id)}" data-owner-enabled="${platformPaused ? 'true' : 'false'}">${platformPaused ? 'Resume' : 'Pause'}</button></span></div>`; }).join('') || '<div class="small-empty">No agent rows.</div>'}</div></section>
       <section class="detail-section"><h3>Members</h3><div class="detail-list">${members.map((member) => `<div class="detail-list-row"><span>${esc(member.name)} <small>${esc(member.email)}</small></span><b>${esc(member.role)}</b></div>`).join('') || '<div class="small-empty">No members yet.</div>'}</div></section>
+      <section class="detail-section"><h3>Recent errors</h3><div class="detail-list">${(operational.errors || []).slice(0, 6).map((entry) => `<div class="detail-list-row"><span>${esc(entry.code)} <small>${esc(entry.source)}</small></span><b>${esc(String(entry.message || '').slice(0, 90))}</b></div>`).join('') || '<div class="small-empty">No stored error events.</div>'}</div></section>
       <section class="detail-section"><h3>Newest tasks</h3><div class="detail-list">${tasks.slice(0, 8).map((task) => `<div class="detail-list-row"><span>${esc(task.title)} <small>${esc(statusMeta(task.status).label)}</small></span><span class="row-actions">${task.status === 'needs_approval' ? `<button class="button small primary" type="button" data-owner-task-decision="approve" data-owner-task="${esc(task.id)}" data-owner-business="${esc(business.id)}">Approve</button><button class="button small ghost" type="button" data-owner-task-decision="reject" data-owner-task="${esc(task.id)}" data-owner-business="${esc(business.id)}">Reject</button>` : `<b>${esc(statusMeta(task.status).label)}</b>`}</span></div>`).join('') || '<div class="small-empty">No tasks stored.</div>'}</div></section>
       <section class="detail-section"><h3>Monthly usage and limits</h3>
         ${limits && !limits.__unavailable ? `<div class="fact-list">

@@ -872,7 +872,7 @@ export class TenantStore {
       `UPDATE orchestrator_runs
           SET status = ?, output_text = ?, verification_json = ?, error = ?, updated_at = ?,
               completed_at = CASE WHEN ? IN ('completed', 'failed', 'cancelled') THEN ? ELSE NULL END
-        WHERE id = ? AND business_id = ?`,
+        WHERE id = ? AND business_id = ? AND status <> 'cancelled'`,
       status,
       output ?? null,
       verification ? JSON.stringify(verification) : null,
@@ -1019,6 +1019,60 @@ export class TenantStore {
       now,
       stepId,
       businessId,
+    );
+  }
+
+  async acquireExecutionLease({ kind, runId, businessId, token, until, now }) {
+    const result = await this.run(
+      `INSERT INTO execution_leases
+         (run_kind, run_id, business_id, lease_token, lease_until, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(run_kind, run_id) DO UPDATE SET
+         lease_token = excluded.lease_token,
+         lease_until = excluded.lease_until,
+         updated_at = excluded.updated_at
+       WHERE execution_leases.business_id = excluded.business_id
+         AND execution_leases.lease_until < ?`,
+      kind,
+      runId,
+      businessId,
+      token,
+      until,
+      now,
+      now,
+    );
+    if (Number(result?.meta?.changes || 0) > 0) return true;
+    const existing = await this.first(
+      "SELECT lease_token FROM execution_leases WHERE run_kind = ? AND run_id = ? AND business_id = ?",
+      kind,
+      runId,
+      businessId,
+    );
+    return existing?.lease_token === token;
+  }
+
+  async renewExecutionLease({ kind, runId, businessId, token, until, now }) {
+    const result = await this.run(
+      `UPDATE execution_leases SET lease_until = ?, updated_at = ?
+        WHERE run_kind = ? AND run_id = ? AND business_id = ? AND lease_token = ?`,
+      until,
+      now,
+      kind,
+      runId,
+      businessId,
+      token,
+    );
+    return Number(result?.meta?.changes || 0) > 0;
+  }
+
+  async releaseExecutionLease({ kind, runId, businessId, token }) {
+    await this.run(
+      `DELETE FROM execution_leases
+        WHERE run_kind = ? AND run_id = ? AND business_id = ? AND lease_token = ?`,
+      kind,
+      runId,
+      businessId,
+      token,
     );
   }
 
@@ -1778,13 +1832,38 @@ export class TenantStore {
   async getOwnerBusinessDetail(businessId) {
     const business = await this.getBusiness(businessId);
     if (!business) return null;
-    const [members, agents, tasks, activity, usage] = await Promise.all([
-      this.listBusinessMembers(businessId),
-      this.listBusinessAgents(businessId),
-      this.listBusinessTasks(businessId, 50),
-      this.listBusinessActivity(businessId, 50),
-      this.listBusinessUsage(businessId),
-    ]);
+    const [members, agents, tasks, activity, usage, integrations, workflows, orchestrations, jobs, errors] =
+      await Promise.all([
+        this.listBusinessMembers(businessId),
+        this.listBusinessAgents(businessId),
+        this.listBusinessTasks(businessId, 50),
+        this.listBusinessActivity(businessId, 50),
+        this.listBusinessUsage(businessId),
+        this.all(
+          `SELECT provider, status, last_checked_at, health_json FROM integrations
+            WHERE business_id = ? ORDER BY provider`,
+          businessId,
+        ).catch(() => []),
+        this.all(
+          "SELECT status, COUNT(*) AS count FROM workflow_runs WHERE business_id = ? GROUP BY status",
+          businessId,
+        ).catch(() => []),
+        this.all(
+          "SELECT status, COUNT(*) AS count FROM orchestrator_runs WHERE business_id = ? GROUP BY status",
+          businessId,
+        ).catch(() => []),
+        this.all(
+          "SELECT status, COUNT(*) AS count FROM background_jobs WHERE business_id = ? GROUP BY status",
+          businessId,
+        ).catch(() => []),
+        this.all(
+          `SELECT id, source, code, message, created_at FROM error_events
+            WHERE business_id = ? ORDER BY created_at DESC LIMIT 10`,
+          businessId,
+        ).catch(() => []),
+      ]);
+    const countByStatus = (rows) =>
+      Object.fromEntries(rows.map((row) => [row.status, Number(row.count || 0)]));
     return {
       business: {
         id: business.id,
@@ -1827,6 +1906,24 @@ export class TenantStore {
         status: row.status,
         createdAt: row.created_at,
       })),
+      operational: {
+        workflows: countByStatus(workflows),
+        orchestrations: countByStatus(orchestrations),
+        jobs: countByStatus(jobs),
+        integrations: integrations.map((row) => ({
+          provider: row.provider,
+          status: row.status,
+          lastCheckedAt: row.last_checked_at,
+          health: JSON.parse(row.health_json || "{}"),
+        })),
+        errors: errors.map((row) => ({
+          id: row.id,
+          source: row.source,
+          code: row.code,
+          message: row.message,
+          createdAt: row.created_at,
+        })),
+      },
     };
   }
 

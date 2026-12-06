@@ -364,7 +364,11 @@ export async function handlePlatformTenantRequest(request, env, { store, context
         return json({
           ok: true,
           jobs: await platformStore.all(
-            "SELECT id, business_id, kind, status, attempts, run_at, last_error FROM background_jobs ORDER BY created_at DESC LIMIT 50",
+            `SELECT j.id, j.business_id, j.kind, j.status, j.attempts, j.run_at,
+                    j.last_error, j.created_at, j.updated_at, r.progress_json
+               FROM background_jobs j
+               LEFT JOIN background_job_runtime r ON r.job_id = j.id
+              ORDER BY j.created_at DESC LIMIT 50`,
           ),
         });
       }

@@ -133,7 +133,8 @@ The watcher leaves `needs_approval`, `needs_review` and terminal runs alone.
 | `POST` | `/api/auth/password` | change password, revoke other sessions |
 | `GET` | `/api/owner/monitoring` | platform totals (platform owner) |
 | `GET` | `/api/owner/jobs` | recent jobs (platform owner) |
-| `POST` | `/api/owner/jobs/pump` | drain due jobs and recover expired leases |
+| `POST` | `/api/owner/jobs/pump` | drain due jobs and recover expired leases (rows include `progress_json`) |
+| `GET` | `/api/owner/businesses/:id` | tenant detail plus workflow/orchestration/job/integration/error health (platform owner) |
 | `GET` | `/api/owner/businesses/:id/usage-limits` | per-tenant monthly limits (platform owner) |
 | `PATCH` | `/api/owner/businesses/:id/usage-limits` | set limits; audited (platform owner) |
 

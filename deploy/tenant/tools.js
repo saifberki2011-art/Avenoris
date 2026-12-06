@@ -12,6 +12,7 @@
 import { TenantError, randomToken } from "./auth.js";
 import { openJson, encryptionConfigured } from "./crypto.js";
 import { searchBusinessBrain } from "./documents.js";
+import { isPrivateHostname } from "./net.js";
 import {
   IntegrationError,
   createCalendarEvent,
@@ -353,20 +354,6 @@ function signBody(secret, timestamp, body) {
     );
 }
 
-function privateHost(hostname) {
-  const host = hostname.toLowerCase();
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) return true;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
-    const [a, b] = host.split(".").map(Number);
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-  }
-  if (host === "[::1]" || host === "::1") return true;
-  return false;
-}
-
 async function fetchWithTimeout(url, options) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
@@ -533,7 +520,7 @@ async function dispatchTool({ platformStore, env, businessId, userId, agentKey, 
     const credentials = await openJson(env, row.credentials_enc);
     const base = new URL(credentials.baseUrl);
     const target = new URL(input.path.replace(/^\/+/, ""), `${base.origin}/`);
-    if (target.origin !== base.origin || privateHost(target.hostname)) {
+    if (target.origin !== base.origin || isPrivateHostname(target.hostname)) {
       throw new ToolError("TOOL_HOST_REJECTED", "This endpoint is outside the configured API.", 403);
     }
     const response = await fetchWithTimeout(target.toString(), {

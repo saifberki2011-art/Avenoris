@@ -697,6 +697,12 @@ async function verifyRun({ store, context, membership, run, agents, now, options
   return detail(store, membership.business_id, run.id);
 }
 
+async function runWasStopped(store, businessId, runId) {
+  const fresh = await store.getOrchestratorRun(businessId, runId);
+  if (!fresh || fresh.status === "cancelled") return true;
+  return store.isOrchestrationCancelled(businessId, runId).catch(() => false);
+}
+
 async function executePlan({
   store,
   context,
@@ -717,7 +723,21 @@ async function executePlan({
   }
   const memory = memoryContext(memoryRows);
   const executionStore = options.env?.DB ? new PlatformStore(options.env.DB) : null;
+  const leaseToken = crypto.randomUUID();
+  const leaseNow = new Date().toISOString();
+  const leased = await store.acquireExecutionLease({
+    kind: "orchestration",
+    runId: run.id,
+    businessId: membership.business_id,
+    token: leaseToken,
+    until: new Date(Date.now() + 120 * 1000).toISOString(),
+    now: leaseNow,
+  });
+  if (!leased) {
+    return detail(store, membership.business_id, run.id);
+  }
 
+  try {
   for (let index = startIndex; index < steps.length; index += 1) {
     const step = steps[index];
     if (step.status === "completed") continue;
@@ -729,6 +749,17 @@ async function executePlan({
     ) {
       return detail(store, membership.business_id, run.id);
     }
+    const renewed = await store
+      .renewExecutionLease({
+        kind: "orchestration",
+        runId: run.id,
+        businessId: membership.business_id,
+        token: leaseToken,
+        until: new Date(Date.now() + 120 * 1000).toISOString(),
+        now: new Date().toISOString(),
+      })
+      .catch(() => false);
+    if (!renewed) return detail(store, membership.business_id, run.id);
     const agent = byKey.get(step.agent_key);
     if (!agent) {
       await store.updateOrchestratorStep({
@@ -798,6 +829,9 @@ async function executePlan({
           now,
         });
         toolObservation = JSON.stringify(executed.output || {}).slice(0, 3000);
+        if (await runWasStopped(store, membership.business_id, run.id)) {
+          return detail(store, membership.business_id, run.id);
+        }
         await store.updateOrchestratorStepTool({
           stepId: step.id,
           businessId: membership.business_id,
@@ -951,6 +985,13 @@ async function executePlan({
       });
     }
 
+    /* The provider call can outlive a cancellation. Re-read the run before
+       any step state or approval is written, so a cancelled goal cannot be
+       resurrected into needs_approval or completed. */
+    if (await runWasStopped(store, membership.business_id, run.id)) {
+      return detail(store, membership.business_id, run.id);
+    }
+
     const declaredTool = tool ? TOOL_CATALOG[tool.name] : null;
     if (
       declaredTool &&
@@ -969,6 +1010,9 @@ async function executePlan({
         });
       }
       const now = new Date().toISOString();
+      if (await runWasStopped(store, membership.business_id, run.id)) {
+        return detail(store, membership.business_id, run.id);
+      }
       try {
         const executed = await executeTool({
           platformStore: executionStore,
@@ -982,6 +1026,30 @@ async function executePlan({
           now,
         });
         const approvalTaskId = executed.approvalTaskId || executed.taskId || null;
+        if (await runWasStopped(store, membership.business_id, run.id)) {
+          if (approvalTaskId) {
+            await store
+              .finishTask({
+                id: approvalTaskId,
+                businessId: membership.business_id,
+                status: "failed",
+                output: null,
+                approval: null,
+                now: new Date().toISOString(),
+              })
+              .catch(() => null);
+          }
+          await store
+            .updateOrchestratorStepTool({
+              stepId: step.id,
+              businessId: membership.business_id,
+              status: "denied",
+              error: "Cancelled by an operator.",
+              now: new Date().toISOString(),
+            })
+            .catch(() => null);
+          return detail(store, membership.business_id, run.id);
+        }
         await store.updateOrchestratorStepTool({
           stepId: step.id,
           businessId: membership.business_id,
@@ -1190,6 +1258,16 @@ async function executePlan({
     now: new Date().toISOString(),
     options,
   });
+  } finally {
+    await store
+      .releaseExecutionLease({
+        kind: "orchestration",
+        runId: run.id,
+        businessId: membership.business_id,
+        token: leaseToken,
+      })
+      .catch(() => null);
+  }
 }
 
 export async function startOrchestration({ store, context, membership, goal, options }) {
@@ -1479,6 +1557,12 @@ async function enqueueOrchestrationWatch(
   });
 }
 
+async function rearmOrchestrationWatch(options, businessId, runId) {
+  if (!options?.env?.DB) return;
+  const platformStore = new PlatformStore(options.env.DB);
+  await enqueueOrchestrationWatch(platformStore, businessId, runId).catch(() => null);
+}
+
 /* Recover a run whose request died after work was persisted. The caller (the
    durable job runner) only invokes this for stale, non-terminal runs. Planning
    that never saved a plan cannot be replayed safely, so it closes honestly. */
@@ -1691,6 +1775,7 @@ export async function resumeOrchestrationAfterToolDecision({
       409,
     );
   }
+  await rearmOrchestrationWatch(options, membership.business_id, run.id);
   const toolResult = JSON.stringify(toolExecution.output || {}).slice(0, 3000);
   const output = [
     currentStep.output,
@@ -1812,6 +1897,7 @@ export async function resumeOrchestrationAfterDecision({
       409,
     );
   }
+  await rearmOrchestrationWatch(options, membership.business_id, run.id);
   await store.updateOrchestratorStep({
     id: currentStep.id,
     businessId: membership.business_id,

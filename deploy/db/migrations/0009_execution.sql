@@ -72,5 +72,21 @@ CREATE TABLE IF NOT EXISTS computer_use_sessions (
 CREATE INDEX IF NOT EXISTS idx_computer_sessions_tenant
   ON computer_use_sessions(business_id, created_at DESC);
 
+-- One executor at a time for a long-running orchestration or workflow. The
+-- lease is renewed at step boundaries and expires if the isolate dies, so a
+-- watcher cannot execute the same step concurrently with the live request.
+CREATE TABLE IF NOT EXISTS execution_leases (
+  run_kind TEXT NOT NULL CHECK (run_kind IN ('orchestration', 'workflow')),
+  run_id TEXT NOT NULL,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  lease_token TEXT NOT NULL,
+  lease_until TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (run_kind, run_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_execution_leases_business
+  ON execution_leases(business_id, run_kind);
+
 INSERT OR IGNORE INTO schema_migrations (version, applied_at)
   VALUES ('0009_execution', datetime('now'));

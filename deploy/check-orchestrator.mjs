@@ -155,6 +155,8 @@ let providerCalls = [];
 let sentEmails = [];
 let lastPlan = normalPlan;
 let invalidVerifierCalls = 0;
+let slowStepStarted = null;
+let releaseSlowStep = null;
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
   const textUrl = String(url);
@@ -239,6 +241,13 @@ globalThis.fetch = async (url, init) => {
       }),
       { status: 200, headers: { "content-type": "application/json" } },
     );
+  }
+  if (mode === "slow-step") {
+    slowStepStarted?.();
+    await new Promise((resolve) => {
+      releaseSlowStep = resolve;
+    });
+    mode = "normal";
   }
   if (mode === "step-unavailable") {
     return new Response(JSON.stringify({ error: "provider down" }), {
@@ -697,6 +706,61 @@ const rejectedTool = await request(`/api/business/tasks/${rejectedToolId}/decisi
 assert(rejectedTool.response.status === 200, "the owner can reject the write tool");
 assert(rejectedTool.payload.orchestration?.status === "failed", "rejection closes the plan");
 assert(sentEmails.length === 1, "rejection sends no email");
+
+// Cancelling while a step's provider call is in flight must not resurrect the
+// run or create a write approval after the owner cancelled it.
+let slowStarted;
+const slowStartedPromise = new Promise((resolve) => {
+  slowStarted = resolve;
+});
+slowStepStarted = slowStarted;
+mode = "slow-step";
+lastPlan = {
+  summary: "Draft and send a customer reply.",
+  steps: [
+    {
+      agentKey: "support",
+      title: "Draft after cancellation",
+      instruction: "Draft a customer reply that requires sending.",
+      dependsOn: [],
+      tool: {
+        name: "email.send",
+        input: { to: "cancel@example.test", subject: "Cancelled", text: "Should not send." },
+      },
+    },
+  ],
+};
+const pendingSlowRun = request("/api/business/orchestrations", {
+  method: "POST",
+  cookie: toolTenant.cookie,
+  csrf: toolTenant.csrf,
+  body: { goal: "Prepare a reply but cancel while the provider is still thinking." },
+});
+await slowStartedPromise;
+const slowRow = await d1
+  .prepare(
+    "SELECT id FROM orchestrator_runs WHERE business_id = ? ORDER BY created_at DESC LIMIT 1",
+  )
+  .bind(toolTenant.businessId)
+  .first();
+const cancelledDuringCall = await request(`/api/business/orchestrations/${slowRow.id}/cancel`, {
+  method: "POST",
+  cookie: toolTenant.cookie,
+  csrf: toolTenant.csrf,
+  body: { reason: "Cancel during provider call" },
+});
+assert(cancelledDuringCall.response.status === 200, "an in-flight run can be cancelled");
+releaseSlowStep?.();
+const slowResult = await pendingSlowRun;
+assert(slowResult.payload.run.status === "cancelled", "the late provider result does not overwrite cancellation");
+const lateTool = await d1
+  .prepare("SELECT status, approval_task_id FROM orchestrator_step_tools WHERE run_id = ?")
+  .bind(slowRow.id)
+  .first();
+assert(lateTool.status === "denied" && lateTool.approval_task_id === null, "cancellation creates no write approval");
+assert(sentEmails.length === 1, "no external write occurs after cancellation");
+slowStepStarted = null;
+releaseSlowStep = null;
 
 mode = "normal";
 lastPlan = {

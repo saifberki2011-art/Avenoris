@@ -225,11 +225,33 @@ async function executeSteps({
   const memory = memoryContext(memoryRows);
   const outputs = [...priorOutputs];
   const permissions = parsePermissions(membership);
+  const leaseToken = crypto.randomUUID();
+  const leased = await store.acquireExecutionLease({
+    kind: "workflow",
+    runId: run.id,
+    businessId,
+    token: leaseToken,
+    until: new Date(Date.now() + 120 * 1000).toISOString(),
+    now: new Date().toISOString(),
+  });
+  if (!leased) return detail(store, businessId, run.id);
 
+  try {
   for (let index = startIndex; index < workflow.steps.length; index += 1) {
     const step = workflow.steps[index];
     const agent = byKey.get(step.agentKey);
     const now = new Date().toISOString();
+    const renewed = await store
+      .renewExecutionLease({
+        kind: "workflow",
+        runId: run.id,
+        businessId,
+        token: leaseToken,
+        until: new Date(Date.now() + 120 * 1000).toISOString(),
+        now,
+      })
+      .catch(() => false);
+    if (!renewed) return detail(store, businessId, run.id);
     if (!agent) {
       return failRun({
         store,
@@ -436,6 +458,16 @@ async function executeSteps({
     now,
   });
   return detail(store, businessId, run.id);
+  } finally {
+    await store
+      .releaseExecutionLease({
+        kind: "workflow",
+        runId: run.id,
+        businessId,
+        token: leaseToken,
+      })
+      .catch(() => null);
+  }
 }
 
 export async function startWorkflow({
@@ -690,6 +722,19 @@ export async function resumeWorkflowAfterDecision({
     metadata: { step: step.step_index },
     now,
   });
+  if (options.env?.DB) {
+    await new PlatformStore(options.env.DB)
+      .enqueueJob({
+        id: crypto.randomUUID(),
+        businessId: membership.business_id,
+        kind: "workflow.watch",
+        payload: { runId: run.id },
+        runAt: new Date(Date.now() + 90 * 1000).toISOString(),
+        maxAttempts: 8,
+        now: new Date().toISOString(),
+      })
+      .catch(() => null);
+  }
   return executeSteps({
     store,
     context,

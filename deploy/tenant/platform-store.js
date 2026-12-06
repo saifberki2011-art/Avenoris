@@ -1230,6 +1230,11 @@ export class PlatformStore {
       "orchestrator_runs",
       "orchestrator_steps",
       "orchestrator_messages",
+      "orchestrator_step_tools",
+      "orchestrator_cancellations",
+      "computer_use_sessions",
+      "usage_limits",
+      "execution_leases",
       "workflow_runs",
       "workflow_run_steps",
       "ai_usage",
@@ -1247,6 +1252,12 @@ export class PlatformStore {
       ).catch(() => []);
     }
     data.businesses = await this.all("SELECT * FROM businesses WHERE id = ?", businessId);
+    data.background_job_runtime = await this.all(
+      `SELECT r.* FROM background_job_runtime r
+         JOIN background_jobs j ON j.id = r.job_id
+        WHERE j.business_id = ?`,
+      businessId,
+    ).catch(() => []);
     return data;
   }
 
@@ -1264,10 +1275,16 @@ export class PlatformStore {
       "DELETE FROM integrations WHERE business_id = ?",
       "DELETE FROM agent_configs WHERE business_id = ?",
       "DELETE FROM agent_platform_pauses WHERE business_id = ?",
+      "DELETE FROM background_job_runtime WHERE job_id IN (SELECT id FROM background_jobs WHERE business_id = ?)",
       "DELETE FROM background_jobs WHERE business_id = ?",
+      "DELETE FROM computer_use_sessions WHERE business_id = ?",
+      "DELETE FROM execution_leases WHERE business_id = ?",
+      "DELETE FROM usage_limits WHERE business_id = ?",
       "DELETE FROM error_events WHERE business_id = ?",
       "DELETE FROM ai_usage WHERE business_id = ?",
       "DELETE FROM orchestrator_messages WHERE business_id = ?",
+      "DELETE FROM orchestrator_step_tools WHERE business_id = ?",
+      "DELETE FROM orchestrator_cancellations WHERE business_id = ?",
       "DELETE FROM orchestrator_steps WHERE business_id = ?",
       "DELETE FROM orchestrator_runs WHERE business_id = ?",
       "DELETE FROM workflow_run_steps WHERE business_id = ?",

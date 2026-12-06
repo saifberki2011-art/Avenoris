@@ -10,6 +10,7 @@
 
 import { TenantError } from "./auth.js";
 import { openJson, sealJson, encryptionConfigured } from "./crypto.js";
+import { isPrivateHostname } from "./net.js";
 
 const TIMEOUT_MS = 15000;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -93,6 +94,13 @@ export function normalizeN8nBaseUrl(value) {
   if (url.username || url.password) {
     throw new N8nError("N8N_URL_INVALID", "Do not embed credentials in the URL.", 400);
   }
+  if (isPrivateHostname(url.hostname)) {
+    throw new N8nError(
+      "N8N_URL_INVALID",
+      "Private, loopback and metadata hosts are not allowed.",
+      400,
+    );
+  }
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
 
@@ -158,7 +166,7 @@ async function request(url, options) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const response = await fetch(url, { ...options, signal: controller.signal });
+    const response = await fetch(url, { ...options, signal: controller.signal, redirect: "error" });
     const text = await response.text();
     let data = null;
     try {
@@ -734,13 +742,18 @@ export async function n8nDiagnostics({ platformStore, env, businessId }) {
     platformStore.getN8nConnection(businessId).catch(() => null),
     platformStore
       .all(
-        "SELECT workflow_key, status, event, last_run_at, last_error FROM n8n_workflows WHERE business_id = ?",
+        `SELECT id, name, template_key, remote_id, webhook_path, mode, active, created_at, updated_at
+           FROM n8n_workflows WHERE business_id = ? ORDER BY created_at DESC`,
         businessId,
       )
       .catch(() => []),
     platformStore
       .all(
-        "SELECT id, workflow_key, status, error, created_at, finished_at FROM n8n_executions WHERE business_id = ? ORDER BY created_at DESC LIMIT 5",
+        `SELECT e.id, w.template_key AS workflow_key, e.status, e.trigger, e.error,
+                e.created_at, e.finished_at
+           FROM n8n_executions e
+           LEFT JOIN n8n_workflows w ON w.id = e.workflow_id
+          WHERE e.business_id = ? ORDER BY e.created_at DESC LIMIT 5`,
         businessId,
       )
       .catch(() => []),
@@ -751,7 +764,9 @@ export async function n8nDiagnostics({ platformStore, env, businessId }) {
       )
       .catch(() => []),
   ]);
-  const mapped = new Map(workflows.map((row) => [row.workflow_key, row]));
+  const mapped = new Map(
+    workflows.filter((row) => row.template_key).map((row) => [row.template_key, row]),
+  );
   return {
     live: connection?.status === "connected",
     mode: "webhook",
@@ -762,7 +777,7 @@ export async function n8nDiagnostics({ platformStore, env, businessId }) {
     webhookReady: Boolean(connection?.webhook_secret_enc),
     signing: {
       header: "x-avenoris-signature",
-      format: "sha256=<hex hmac of timestamp.body>",
+      format: "<hex hmac of timestamp.body>",
       replayWindowSeconds: 300,
       duplicateProtection: true,
     },

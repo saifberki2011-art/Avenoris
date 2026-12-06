@@ -193,6 +193,13 @@ comparison, map `sessionRef` to one process/profile, and reject a tenant or
 agent mismatch. It must not attach to a signed-in personal browser profile
 unless the operator explicitly selected that profile.
 
+A deployed Cloudflare Worker cannot dial `127.0.0.1` on the operator's computer.
+Production use therefore needs a deliberate HTTPS tunnel or a self-hosted
+connector from the Worker to the loopback bridge, protected by the same bridge
+secret and an allowlist. Until that connector exists, `CUA_BRIDGE_URL` is unset,
+both computer tools fail closed, and no session is recorded. Do not expose the
+bridge publicly without that authenticating connector.
+
 A local bridge implementation is **not** included, because it grants real
 control of this computer and needs a separate reviewed process. The Freebuff
 agent did not run one. Therefore CUA is **IMPLEMENTED BUT AWAITING EXTERNAL

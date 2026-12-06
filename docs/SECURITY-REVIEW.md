@@ -110,6 +110,25 @@ penetration test against a live deployment was performed.
 23. **An unreviewed tool could be granted to a new agent.** Computer tools are
     in the platform default for `developer` only; tenants can narrow but not add
     tools outside platform policy.
+24. **A cancelled run could be resurrected by an in-flight provider response.**
+    The plan re-reads the run and cancellation marker before every step write
+    and before creating a write approval; `finishOrchestratorRun` refuses to
+    overwrite a cancelled run.
+25. **A second watcher could execute a run concurrently.** Orchestration and
+    workflow runs hold a renewable 120-second `execution_leases` row; the job
+    runner defers while a live lease exists and the executor renews at each
+    step.
+26. **An approval resume could have no watcher.** Every resume path enqueues a
+    fresh `orchestration.watch` or `workflow.watch` job.
+27. **Tenant webhook and custom-API URLs could reach loopback or metadata
+    services.** They are now limited to public HTTPS hosts, with redirects
+    disabled.
+28. **n8n diagnostics queried columns that do not exist and reported zero
+    mappings.** The query now uses `template_key`/`active`/`webhook_path` and the
+    real execution columns, and publishes the actual raw-hex signature format.
+29. **Export omitted the new execution tables.** Data-subject export now
+    includes step tools, cancellations, execution leases, usage limits and
+    computer-use sessions.
 
 ## Residual risks
 
@@ -149,16 +168,17 @@ reviewed.
 
 ## Verification
 
-- `bun run check:platform` — 176 checks covering provider chain and fallback,
+- `bun run check:platform` — 186 checks covering provider chain and fallback,
   retries, cost, encryption, documents, OAuth, n8n signatures/replay, tool
   policy, platform-pause precedence, approval execution/denial, idempotency,
   usage-limit enforcement and audited override, job lease recovery and stale
   token rejection, orchestration recovery and cancellation, CUA permission and
   sanitization, monitoring, session revocation, export and tenant deletion.
-- `bun run check:orchestrator` — 85 checks covering plans, verification,
+- `bun run check:orchestrator` — 89 checks covering plans, verification,
   approvals, per-step read tools, write-tool approval, exactly-once execution,
-  unknown/unauthorized tool rejection, rejection and concurrent runs.
-- `bun run check:workflows` — 53 checks for workflow approvals and concurrency.
+  unknown/unauthorized tool rejection, cancellation during an in-flight
+  provider call, rejection and concurrent runs.
+- `bun run check:workflows` — 60 checks for workflow approvals, concurrency and durable recovery.
 - `bun run check:n8n` — 165 static template checks.
 - `bun run check:acceptance` — 31 end-to-end checks for the business request
   (knowledge → reply approval → send → appointment approval → create → verify →

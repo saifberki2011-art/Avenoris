@@ -52,7 +52,15 @@ export async function runDueJobs({
           summary.completed += 1;
           continue;
         }
-        if (Date.parse(run.updated_at) > Date.now() - 90 * 1000) {
+        const workflowLease = await platformStore.first(
+          "SELECT lease_until FROM execution_leases WHERE run_kind = 'workflow' AND run_id = ? AND business_id = ?",
+          run.id,
+          job.business_id,
+        );
+        if (
+          Date.parse(run.updated_at) > Date.now() - 90 * 1000 ||
+          (workflowLease && Date.parse(workflowLease.lease_until) > Date.now())
+        ) {
           await platformStore.failJob({
             id: job.id,
             error: "The workflow is still running; recovery check deferred.",
@@ -100,7 +108,15 @@ export async function runDueJobs({
           await platformStore.finishJob(job.id, nowIso(), job.lease_token);
           continue;
         }
-        if (Date.parse(run.updated_at) > Date.now() - 90 * 1000) {
+        const orchestrationLease = await platformStore.first(
+          "SELECT lease_until FROM execution_leases WHERE run_kind = 'orchestration' AND run_id = ? AND business_id = ?",
+          run.id,
+          job.business_id,
+        );
+        if (
+          Date.parse(run.updated_at) > Date.now() - 90 * 1000 ||
+          (orchestrationLease && Date.parse(orchestrationLease.lease_until) > Date.now())
+        ) {
           // The original request is still working; check again later without
           // treating this as a failed attempt.
           await platformStore.failJob({

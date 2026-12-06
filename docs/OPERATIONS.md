@@ -94,7 +94,12 @@ Job kinds currently registered:
 
 Claims are guarded by a unique lease token in `background_job_runtime`. A worker
 whose lease expired cannot finalize a job that another worker has claimed.
-Progress is stored beside the token and exposed on `GET /api/owner/jobs`.
+Progress is stored beside the token and returned as `progress_json` on
+`GET /api/owner/jobs`. Orchestration and workflow runs also hold an
+`execution_leases` row for 120 seconds; the live executor renews it at every
+step, and a watcher cannot start the same run while that lease is held. An
+approval resume re-arms a fresh watch job, so a pause longer than the first
+watcher's delay cannot strand the run.
 Cancellation sets the orchestrator run to `cancelled`, skips queued steps, denies
 pending step tools and closes their approval tasks. It does not interrupt a tool
 that has already started.
@@ -103,7 +108,13 @@ Manual recovery: `POST /api/owner/jobs/pump`. A failed job can be re-driven only
 by starting the corresponding run again or by operator action on the run; there
 is no blind replay endpoint that could duplicate an external write.
 
-## Usage limits
+## Outbound URL policy
+
+Webhook endpoints, custom API bases and n8n base URLs must be HTTPS and must
+not be loopback, private, link-local, carrier-grade NAT or cloud metadata hosts.
+Redirects are disabled for those provider calls. DNS rebinding is not fully
+solvable at this layer and remains a documented residual risk; use only
+provider-hosted endpoints you trust.
 
 Limits live in `usage_limits` and are optional per dimension. The platform owner
 sets them on the Agency Center tenant inspector or through

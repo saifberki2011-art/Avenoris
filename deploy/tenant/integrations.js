@@ -7,6 +7,7 @@
 
 import { TenantError, randomToken } from "./auth.js";
 import { openJson, sealJson, encryptionConfigured } from "./crypto.js";
+import { isPrivateHostname } from "./net.js";
 
 const TIMEOUT_MS = 12000;
 
@@ -460,6 +461,12 @@ function httpsUrl(value, code) {
   if (url.protocol !== "https:") {
     throw new IntegrationError(code, "Only HTTPS URLs are accepted.", 400);
   }
+  if (url.username || url.password) {
+    throw new IntegrationError(code, "Do not embed credentials in the URL.", 400);
+  }
+  if (isPrivateHostname(url.hostname)) {
+    throw new IntegrationError(code, "Private, loopback and metadata hosts are not allowed.", 400);
+  }
   return url.toString();
 }
 
@@ -535,7 +542,7 @@ async function fetchJson(url, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const response = await fetch(url, { ...options, signal: controller.signal });
+    const response = await fetch(url, { ...options, signal: controller.signal, redirect: "error" });
     const text = await response.text();
     let data = null;
     try {

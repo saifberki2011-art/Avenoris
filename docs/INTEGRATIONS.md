@@ -124,6 +124,9 @@ it marks the execution `denied` and the task `failed`. A tool failure after
 approval is recorded and the task is closed as `failed`, never as completed.
 
 Every tool call is tenant-scoped and supports an idempotency key per agent.
+Tenant-supplied outbound URLs (webhook, custom API, n8n) must be public HTTPS:
+loopback, private, link-local and metadata hosts are rejected, and redirects are
+disabled. DNS rebinding remains a residual risk.
 Computer use has a separate platform policy: only the `developer` agent has
 `computer.observe` and `computer.act` by default, and there is no generic path
 that lets another agent request them. Both fail closed without
@@ -199,7 +202,7 @@ Headers:
 | Header | Value |
 | --- | --- |
 | `x-avenoris-timestamp` | Unix milliseconds |
-| `x-avenoris-signature` | HMAC-SHA256 hex of `${timestamp}.${rawBody}` |
+| `x-avenoris-signature` | Raw HMAC-SHA256 hex of `${timestamp}.${rawBody}` (no `sha256=` prefix) |
 | `x-avenoris-event` | Optional event label |
 | `content-type` | `application/json` |
 

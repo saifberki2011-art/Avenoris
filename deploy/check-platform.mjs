@@ -514,6 +514,20 @@ const webhookConnect = await request("/api/business/integrations/webhook/connect
   body: { credentials: { url: "https://hook.example/events", secret: "whsec_test" } },
 });
 assert(webhookConnect.payload.ok === true, "a webhook endpoint can be configured");
+const blockedWebhook = await request("/api/business/integrations/webhook/connect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { credentials: { url: "https://127.0.0.1/events", secret: "whsec_test" } },
+});
+assert(blockedWebhook.response.status === 400, "a loopback webhook endpoint is refused");
+const blockedCustomApi = await request("/api/business/integrations/custom_api/connect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { credentials: { baseUrl: "https://169.254.169.254/latest", token: "test-token" } },
+});
+assert(blockedCustomApi.response.status === 400, "a cloud metadata host is refused as a custom API");
 
 const disconnect = await request("/api/business/integrations/google_calendar/disconnect", {
   method: "POST",
@@ -525,6 +539,13 @@ assert((await platformStore.getIntegration(a.business.id, "google_calendar")) ==
 
 /* --------------------------------------------------------------------- n8n */
 
+const blockedN8n = await request("/api/business/n8n/connection", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { baseUrl: "https://localhost:5678", apiKey: "n8n-test-key" },
+});
+assert(blockedN8n.response.status === 400, "a loopback n8n base URL is refused");
 const n8nConnect = await request("/api/business/n8n/connection", {
   method: "POST",
   cookie: a.cookie,
@@ -591,6 +612,18 @@ const registered = await request("/api/business/n8n/workflows", {
 assert(registered.response.status === 201, "a workflow is registered from a template");
 const workflowId = registered.payload.workflow.id;
 assert(registered.payload.workflow.remoteId === null, "webhook workflows do not require hardcoded remote ids");
+const diagnostics = await request("/api/business/n8n/diagnostics", { cookie: a.cookie });
+assert(diagnostics.response.status === 200, "n8n diagnostics are readable");
+assert(
+  diagnostics.payload.diagnostics.workflows === 1 &&
+    diagnostics.payload.diagnostics.templates.find((template) => template.key === "email-automation")?.mapped === true,
+  "n8n diagnostics map a registered template to this tenant",
+);
+assert(
+  diagnostics.payload.diagnostics.signing.format === "<hex hmac of timestamp.body>" &&
+    diagnostics.payload.diagnostics.signing.header === "x-avenoris-signature",
+  "n8n diagnostics publish the real raw-hex signature contract",
+);
 
 const triggered = await request(`/api/business/n8n/workflows/${workflowId}/run`, {
   method: "POST",
@@ -1107,6 +1140,21 @@ await d1.prepare("UPDATE users SET platform_role = 'platform_owner' WHERE id = ?
 const ownerMonitoring = await request("/api/owner/monitoring", { cookie: a.cookie });
 assert(ownerMonitoring.payload.monitoring.businesses >= 2, "a platform owner sees platform totals");
 assert(typeof ownerMonitoring.payload.monitoring.usage.costMicros === "number", "platform monitoring reports stored cost");
+const ownerDetail = await request(`/api/owner/businesses/${a.business.id}`, { cookie: a.cookie });
+assert(ownerDetail.response.status === 200, "the platform owner can inspect one tenant");
+assert(
+  ownerDetail.payload.operational &&
+    typeof ownerDetail.payload.operational.workflows === "object" &&
+    typeof ownerDetail.payload.operational.orchestrations === "object" &&
+    typeof ownerDetail.payload.operational.jobs === "object" &&
+    Array.isArray(ownerDetail.payload.operational.integrations) &&
+    Array.isArray(ownerDetail.payload.operational.errors),
+  "the tenant inspector includes workflows, runs, jobs, integrations and errors",
+);
+assert(
+  ownerDetail.payload.operational.integrations.every((entry) => !("credentials_enc" in entry)),
+  "the tenant inspector never returns integration ciphertext",
+);
 
 /* ------------------------------------------------------ usage limits */
 
@@ -1186,6 +1234,15 @@ assert(!exportText.includes("n8n-test-key"), "an export omits the n8n key");
 assert(exportResponse.payload.tables.documents.length >= 1, "the export contains tenant documents");
 assert(!exportText.includes("api_key_enc"), "an export strips encrypted credential columns");
 assert(Array.isArray(exportResponse.payload.tables.workflow_runs), "the export includes workflow run history");
+assert(
+  Array.isArray(exportResponse.payload.tables.orchestrator_step_tools) &&
+    Array.isArray(exportResponse.payload.tables.orchestrator_cancellations) &&
+    Array.isArray(exportResponse.payload.tables.usage_limits) &&
+    Array.isArray(exportResponse.payload.tables.computer_use_sessions) &&
+    Array.isArray(exportResponse.payload.tables.execution_leases) &&
+    Array.isArray(exportResponse.payload.tables.background_job_runtime),
+  "the export includes the execution, usage-limit and computer-use tables",
+);
 
 const wrongPassword = await request("/api/auth/password", {
   method: "POST",
