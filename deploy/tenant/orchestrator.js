@@ -730,7 +730,7 @@ async function executePlan({
     runId: run.id,
     businessId: membership.business_id,
     token: leaseToken,
-    until: new Date(Date.now() + 120 * 1000).toISOString(),
+    until: new Date(Date.now() + 300 * 1000).toISOString(),
     now: leaseNow,
   });
   if (!leased) {
@@ -755,7 +755,7 @@ async function executePlan({
         runId: run.id,
         businessId: membership.business_id,
         token: leaseToken,
-        until: new Date(Date.now() + 120 * 1000).toISOString(),
+        until: new Date(Date.now() + 300 * 1000).toISOString(),
         now: new Date().toISOString(),
       })
       .catch(() => false);
@@ -828,6 +828,13 @@ async function executePlan({
           idempotencyKey: `orchestration:${run.id}:${step.id}`,
           now,
         });
+        if (executed.status !== "completed") {
+          throw new ToolError(
+            "TOOL_NOT_COMPLETED",
+            `The authorized tool is ${executed.status || "not completed"}; it was not treated as a result.`,
+            409,
+          );
+        }
         toolObservation = JSON.stringify(executed.output || {}).slice(0, 3000);
         if (await runWasStopped(store, membership.business_id, run.id)) {
           return detail(store, membership.business_id, run.id);
@@ -1025,7 +1032,21 @@ async function executePlan({
           idempotencyKey: `orchestration:${run.id}:${step.id}`,
           now,
         });
+        if (executed.status !== "pending_approval") {
+          throw new ToolError(
+            "TOOL_NOT_PENDING",
+            `The write tool returned ${executed.status || "no status"} instead of an approval request.`,
+            409,
+          );
+        }
         const approvalTaskId = executed.approvalTaskId || executed.taskId || null;
+        if (!approvalTaskId) {
+          throw new ToolError(
+            "TOOL_APPROVAL_MISSING",
+            "The write tool did not create an approval task.",
+            409,
+          );
+        }
         if (await runWasStopped(store, membership.business_id, run.id)) {
           if (approvalTaskId) {
             await store

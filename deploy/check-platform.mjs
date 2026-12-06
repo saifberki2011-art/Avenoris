@@ -17,6 +17,7 @@ import { extractPdfText } from "./tenant/documents.js";
 import { signN8nPayload } from "./tenant/n8n.js";
 import { checkIntegrationHealth } from "./tenant/integrations.js";
 import { runDueJobs } from "./tenant/jobs.js";
+import { executeApprovedTool, executeTool } from "./tenant/tools.js";
 
 const migrations = [
   "0001_multitenant.sql",
@@ -82,6 +83,7 @@ const state = {
   signatureSeen: null,
   resendEmails: 0,
   tokenRefreshes: 0,
+  cuaAction: "ok",
 };
 function response(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -98,6 +100,9 @@ globalThis.fetch = async (input, init = {}) => {
     if (url.endsWith("/v1/sessions")) return response({ sessionRef: "cua-test-session" });
     if (url.endsWith("/v1/sessions/end")) return response({ ok: true });
     if (url.endsWith("/v1/actions")) {
+      if (state.cuaAction === "timeout") {
+        return response({ code: "CUA_TIMEOUT", message: "The bridge action timed out." }, 504);
+      }
       return response({
         observed: "Avenoris dashboard loaded",
         password: "must-not-be-stored",
@@ -638,6 +643,23 @@ if (executions.payload.executions[0]?.status !== "completed") {
   console.log("DBG jobs", JSON.stringify(await platformStore.all("SELECT id, kind, status, attempts, last_error FROM background_jobs")));
 }
 assert(executions.payload.executions[0].status === "completed", "the n8n execution completes with a real response");
+const n8nTriggerCall = state.calls.find((call) => call.url.includes("n8n.test/webhook/avenoris-email"));
+assert(Boolean(n8nTriggerCall), "the trigger reaches the configured n8n webhook path");
+assert(
+  n8nTriggerCall.headers["x-avenoris-token"] === originalSecret,
+  "the template webhook receives the Header Auth token it requires",
+);
+assert(
+  /^[0-9a-f]{64}$/.test(String(n8nTriggerCall.headers["x-avenoris-signature"] || "")),
+  "the trigger also carries the raw-hex HMAC signature",
+);
+const n8nJob = await d1
+  .prepare(
+    "SELECT max_attempts FROM background_jobs WHERE business_id = ? AND kind = 'n8n.trigger' ORDER BY created_at DESC LIMIT 1",
+  )
+  .bind(a.business.id)
+  .first();
+assert(Number(n8nJob.max_attempts) === 1, "an n8n trigger is never retried automatically after an ambiguous timeout");
 
 const n8nSecret = (await openJson(env, n8nRow.webhook_secret_enc)).webhookSecret;
 const webhookBody = JSON.stringify({ executionId: "n8n-exec-1", status: "success", result: { ok: true } });
@@ -674,6 +696,60 @@ const duplicate = await worker.fetch(
   { waitUntil() {} },
 );
 assert((await duplicate.json()).duplicate === true, "a duplicate webhook event is ignored");
+const retryTimestamp = String(Date.now() + 1000);
+const retrySignature = await signN8nPayload(n8nSecret, retryTimestamp, webhookBody);
+const newTimestampRetry = await worker.fetch(
+  new Request(`${appOrigin}/api/webhooks/n8n/${n8nRow.id}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-avenoris-timestamp": retryTimestamp,
+      "x-avenoris-signature": retrySignature,
+      "cf-connecting-ip": "203.0.113.9",
+    },
+    body: webhookBody,
+  }),
+  env,
+  { waitUntil() {} },
+);
+assert((await newTimestampRetry.json()).duplicate === true, "an n8n retry with a new timestamp is still deduplicated");
+const anonymousBody = JSON.stringify({ status: "success", result: { ticket: "T-1" } });
+const anonymousTimestamp = String(Date.now() + 2000);
+const anonymousSignature = await signN8nPayload(n8nSecret, anonymousTimestamp, anonymousBody);
+const anonymousFirst = await worker.fetch(
+  new Request(`${appOrigin}/api/webhooks/n8n/${n8nRow.id}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-avenoris-timestamp": anonymousTimestamp,
+      "x-avenoris-signature": anonymousSignature,
+      "cf-connecting-ip": "203.0.113.9",
+    },
+    body: anonymousBody,
+  }),
+  env,
+  { waitUntil() {} },
+);
+const anonymousRetryTimestamp = String(Date.now() + 3000);
+const anonymousRetry = await worker.fetch(
+  new Request(`${appOrigin}/api/webhooks/n8n/${n8nRow.id}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-avenoris-timestamp": anonymousRetryTimestamp,
+      "x-avenoris-signature": await signN8nPayload(n8nSecret, anonymousRetryTimestamp, anonymousBody),
+      "cf-connecting-ip": "203.0.113.9",
+    },
+    body: anonymousBody,
+  }),
+  env,
+  { waitUntil() {} },
+);
+assert((await anonymousFirst.json()).duplicate === false, "an id-less signed callback is accepted once");
+assert(
+  (await anonymousRetry.json()).duplicate === true,
+  "an id-less callback retry deduplicates by a stable body digest",
+);
 const badWebhook = await worker.fetch(
   new Request(`${appOrigin}/api/webhooks/n8n/${n8nRow.id}`, {
     method: "POST",
@@ -705,6 +781,61 @@ const readonlyTool = await request("/api/business/tools/execute", {
   body: { agentKey: "research", tool: "business.search", input: { query: "refund" } },
 });
 assert(readonlyTool.payload.execution.status === "completed", "a read tool executes immediately");
+const inFlightKey = `platform-inflight-${crypto.randomUUID()}`;
+const inFlightId = crypto.randomUUID();
+await platformStore.createToolExecution({
+  id: inFlightId,
+  businessId: a.business.id,
+  userId: a.user.id,
+  agentKey: "research",
+  tool: "business.search",
+  status: "running",
+  input: { query: "in flight" },
+  idempotencyKey: inFlightKey,
+  now: new Date().toISOString(),
+});
+const inFlightReuse = await executeTool({
+  platformStore,
+  env,
+  businessId: a.business.id,
+  userId: a.user.id,
+  agentKey: "research",
+  toolName: "business.search",
+  input: { query: "in flight" },
+  idempotencyKey: inFlightKey,
+});
+assert(
+  inFlightReuse.status === "running" && inFlightReuse.reused === true,
+  "a crashed in-flight read is not presented as a completed result",
+);
+const approvedInFlightTask = crypto.randomUUID();
+await platformStore.createToolExecution({
+  id: crypto.randomUUID(),
+  businessId: a.business.id,
+  userId: a.user.id,
+  agentKey: "operations",
+  tool: "webhook.send",
+  status: "running",
+  input: { event: "contact.created", payload: { id: "c1" } },
+  approvalTaskId: approvedInFlightTask,
+  now: new Date().toISOString(),
+});
+let duplicateApproved = null;
+try {
+  await executeApprovedTool({
+    platformStore,
+    env,
+    businessId: a.business.id,
+    userId: a.user.id,
+    approvalTaskId: approvedInFlightTask,
+  });
+} catch (error) {
+  duplicateApproved = error;
+}
+assert(
+  duplicateApproved?.code === "TOOL_IN_PROGRESS",
+  "a crashed approved write is never retried automatically",
+);
 
 const forbiddenTool = await request("/api/business/tools/execute", {
   method: "POST",
@@ -1155,6 +1286,22 @@ assert(
   ownerDetail.payload.operational.integrations.every((entry) => !("credentials_enc" in entry)),
   "the tenant inspector never returns integration ciphertext",
 );
+assert(
+  ownerDetail.payload.n8n &&
+    Array.isArray(ownerDetail.payload.n8n.connections) &&
+    Array.isArray(ownerDetail.payload.n8n.executions) &&
+    ownerDetail.payload.n8n.executions.some((execution) => execution.status === "completed"),
+  "the tenant inspector includes n8n connection health and recent executions",
+);
+assert(
+  !JSON.stringify(ownerDetail.payload.n8n).includes("webhook_secret_enc") &&
+    !JSON.stringify(ownerDetail.payload.n8n).includes("api_key_enc"),
+  "n8n ciphertext never reaches the tenant inspector",
+);
+assert(
+  Array.isArray(ownerDetail.payload.activity) && ownerDetail.payload.activity.length > 0,
+  "the tenant inspector includes persisted activity history",
+);
 
 /* ------------------------------------------------------ usage limits */
 
@@ -1190,11 +1337,55 @@ const auditLimit = await platformStore.first(
   a.business.id,
 );
 assert(Boolean(auditLimit), "an administrative limit change is audited");
+await request(`/api/owner/businesses/${a.business.id}/usage-limits`, {
+  method: "PATCH",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { monthlyTokenLimit: 100_000_000, monthlyCostLimitMicros: 0, warningPercent: 80 },
+});
+const blockedCost = await request("/api/business/ai/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { agentId: "research", prompt: "This call must be refused by the spending limit." },
+});
+assert(blockedCost.response.status === 402, "the monthly cost limit blocks provider work");
+assert(
+  blockedCost.payload.error.code === "USAGE_COST_LIMIT_REACHED",
+  "the cost refusal names the spending dimension",
+);
+await request(`/api/owner/businesses/${a.business.id}/usage-limits`, {
+  method: "PATCH",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    monthlyTokenLimit: 100_000_000,
+    monthlyCostLimitMicros: null,
+    monthlyExecutionLimit: 1,
+    warningPercent: 80,
+  },
+});
+const blockedExecution = await request("/api/business/ai/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { agentId: "research", prompt: "This call must be refused by the execution limit." },
+});
+assert(blockedExecution.response.status === 402, "the monthly execution limit blocks provider work");
+assert(
+  blockedExecution.payload.error.code === "USAGE_EXECUTION_LIMIT_REACHED",
+  "the execution refusal names the execution dimension",
+);
 const raised = await request(`/api/owner/businesses/${a.business.id}/usage-limits`, {
   method: "PATCH",
   cookie: a.cookie,
   csrf: a.csrf,
-  body: { monthlyTokenLimit: 100_000_000, warningPercent: 80 },
+  body: {
+    monthlyTokenLimit: 100_000_000,
+    monthlyCostLimitMicros: null,
+    monthlyExecutionLimit: null,
+    warningPercent: 80,
+  },
 });
 assert(raised.response.status === 200, "the platform owner can raise a usage limit");
 state.groq = "ok";
@@ -1243,6 +1434,75 @@ assert(
     Array.isArray(exportResponse.payload.tables.background_job_runtime),
   "the export includes the execution, usage-limit and computer-use tables",
 );
+
+/* ---------------------------------------------------------- run leases */
+
+const leaseRunId = crypto.randomUUID();
+const leaseNow = new Date().toISOString();
+const leaseUntil = new Date(Date.now() + 300_000).toISOString();
+assert(
+  await store.acquireExecutionLease({
+    kind: "orchestration",
+    runId: leaseRunId,
+    businessId: a.business.id,
+    token: "lease-worker-1",
+    until: leaseUntil,
+    now: leaseNow,
+  }),
+  "the first worker acquires a run lease",
+);
+assert(
+  !(await store.acquireExecutionLease({
+    kind: "orchestration",
+    runId: leaseRunId,
+    businessId: a.business.id,
+    token: "lease-worker-2",
+    until: leaseUntil,
+    now: leaseNow,
+  })),
+  "a live lease prevents a second worker from executing the same run",
+);
+assert(
+  await store.renewExecutionLease({
+    kind: "orchestration",
+    runId: leaseRunId,
+    businessId: a.business.id,
+    token: "lease-worker-1",
+    until: new Date(Date.now() + 300_000).toISOString(),
+    now: new Date().toISOString(),
+  }),
+  "the live worker can renew its run lease between steps",
+);
+await d1
+  .prepare("UPDATE execution_leases SET lease_until = ? WHERE run_kind = 'orchestration' AND run_id = ?")
+  .bind(new Date(Date.now() - 1000).toISOString(), leaseRunId)
+  .run();
+assert(
+  await store.acquireExecutionLease({
+    kind: "orchestration",
+    runId: leaseRunId,
+    businessId: a.business.id,
+    token: "lease-worker-2",
+    until: leaseUntil,
+    now: new Date().toISOString(),
+  }),
+  "an expired run lease is recoverable by the next worker",
+);
+await store.releaseExecutionLease({
+  kind: "orchestration",
+  runId: leaseRunId,
+  businessId: a.business.id,
+  token: "lease-worker-2",
+});
+const foreignLease = await store.acquireExecutionLease({
+  kind: "workflow",
+  runId: leaseRunId,
+  businessId: b.business.id,
+  token: "lease-worker-b",
+  until: leaseUntil,
+  now: new Date().toISOString(),
+});
+assert(foreignLease, "leases are keyed to a tenant and a run kind");
 
 const wrongPassword = await request("/api/auth/password", {
   method: "POST",
@@ -1395,6 +1655,34 @@ assert(
   actionBodies.every((body) => !body.includes("password") && !body.includes("cookie")),
   "the bridge request carries no browser secrets",
 );
+const completedSessions = (await platformStore.listComputerSessions(a.business.id, 10)).filter(
+  (session) => session.status === "completed",
+);
+assert(
+  completedSessions.length > 0 && completedSessions.every((session) => Boolean(session.started_at)),
+  "a completed computer session records when it started",
+);
+state.cuaAction = "timeout";
+const cuaTimeout = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    agentKey: "developer",
+    tool: "computer.observe",
+    input: { target: "browser", instruction: "Read a slow page." },
+  },
+});
+assert(cuaTimeout.response.status === 502, "a timed-out computer action fails explicitly");
+assert(cuaTimeout.payload.error.code === "CUA_TIMEOUT", "the timeout code is preserved");
+const timedOutSessions = (await platformStore.listComputerSessions(a.business.id, 10)).filter(
+  (session) => session.status === "timed_out",
+);
+assert(
+  timedOutSessions.length === 1 && Boolean(timedOutSessions[0].error),
+  "cleanup cannot rewrite a timed-out session as completed",
+);
+state.cuaAction = "ok";
 delete env.CUA_BRIDGE_URL;
 delete env.CUA_BRIDGE_SECRET;
 

@@ -10,7 +10,7 @@
 
 import { TenantError } from "./auth.js";
 import { openJson, sealJson, encryptionConfigured } from "./crypto.js";
-import { isPrivateHostname } from "./net.js";
+import { assertPublicHttpsUrl } from "./net.js";
 
 const TIMEOUT_MS = 15000;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -64,7 +64,7 @@ export const N8N_TEMPLATES = Object.freeze([
     name: "Customer support triage",
     webhookPath: "avenoris-support-triage",
     description:
-      "Classifies an incoming support message, records a ticket and notifies the responsible person.",
+      "Classifies an incoming support message and routes refund requests to a human queue.",
     events: ["support.message"],
   },
   {
@@ -84,22 +84,12 @@ export function n8nTemplateList() {
 export function normalizeN8nBaseUrl(value) {
   let url;
   try {
-    url = new URL(String(value || "").trim());
-  } catch {
-    throw new N8nError("N8N_URL_INVALID", "A valid HTTPS n8n base URL is required.", 400);
-  }
-  if (url.protocol !== "https:") {
-    throw new N8nError("N8N_URL_INVALID", "n8n must be reached over HTTPS.", 400);
-  }
-  if (url.username || url.password) {
-    throw new N8nError("N8N_URL_INVALID", "Do not embed credentials in the URL.", 400);
-  }
-  if (isPrivateHostname(url.hostname)) {
-    throw new N8nError(
-      "N8N_URL_INVALID",
-      "Private, loopback and metadata hosts are not allowed.",
-      400,
-    );
+    url = assertPublicHttpsUrl(value, {
+      code: "N8N_URL_INVALID",
+      message: "A valid HTTPS n8n base URL is required.",
+    });
+  } catch (error) {
+    throw new N8nError("N8N_URL_INVALID", error.message, 400);
   }
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
@@ -149,6 +139,11 @@ async function hmacHex(secret, value) {
 
 export async function signN8nPayload(secret, timestamp, body) {
   return hmacHex(secret, `${timestamp}.${body}`);
+}
+
+async function sha256Hex(value) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)));
+  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function timingSafeEqual(left, right) {
@@ -531,7 +526,10 @@ export async function queueN8nTrigger({
     kind: "n8n.trigger",
     payload: { executionId: execution.id },
     runAt: now,
-    maxAttempts: 3,
+    /* At-most-once delivery. A timeout is ambiguous: n8n may already have sent
+       the email or created the event. Retrying automatically could duplicate a
+       real business action, so the operator retries deliberately instead. */
+    maxAttempts: 1,
     now,
   });
   return executionView(execution);
@@ -586,18 +584,27 @@ export async function executeN8nTrigger({
       const secret = connection.webhook_secret_enc
         ? (await openJson(env, connection.webhook_secret_enc)).webhookSecret
         : "";
+      if (!secret) {
+        throw new N8nError(
+          "N8N_SECRET_MISSING",
+          "This n8n connection has no webhook secret. Update the connection to issue one before triggering workflows.",
+          409,
+        );
+      }
       const headers = {
         "content-type": "application/json",
         "x-avenoris-execution": execution.id,
+        /* The templates use n8n Header Auth with this header, so n8n rejects
+           an unauthenticated request before any workflow node runs. The HMAC
+           below additionally authenticates callbacks in the other direction. */
+        "x-avenoris-token": secret,
       };
-      if (secret) {
-        headers["x-avenoris-timestamp"] = String(Date.now());
-        headers["x-avenoris-signature"] = await signN8nPayload(
-          secret,
-          headers["x-avenoris-timestamp"],
-          body,
-        );
-      }
+      headers["x-avenoris-timestamp"] = String(Date.now());
+      headers["x-avenoris-signature"] = await signN8nPayload(
+        secret,
+        headers["x-avenoris-timestamp"],
+        body,
+      );
       result = await request(url, { method: "POST", headers, body });
     }
   } catch (error) {
@@ -690,8 +697,10 @@ export async function receiveN8nWebhook({
   } catch {
     throw new N8nError("N8N_PAYLOAD_INVALID", "The webhook body is not valid JSON.", 400);
   }
+  /* Prefer a stable id. A retry with a new timestamp but the same body must
+     still deduplicate, so the fallback is a body digest, not the timestamp. */
   const eventId = String(
-    payload.eventId || payload.executionId || payload.id || `${timestamp}-${signature.slice(0, 16)}`,
+    payload.eventId || payload.executionId || payload.id || (await sha256Hex(rawBody)),
   ).slice(0, 200);
   const fresh = await platformStore.recordWebhookEvent({
     businessId: connection.business_id,
@@ -780,6 +789,12 @@ export async function n8nDiagnostics({ platformStore, env, businessId }) {
       format: "<hex hmac of timestamp.body>",
       replayWindowSeconds: 300,
       duplicateProtection: true,
+    },
+    delivery: {
+      authentication: "headerAuth",
+      header: "x-avenoris-token",
+      attemptPolicy: "at-most-once",
+      note: "Import each template, then create an n8n Header Auth credential named x-avenoris-token whose value is this connection's webhook secret. A trigger timeout is not retried automatically because n8n may already have acted.",
     },
     templates: N8N_TEMPLATES.map((template) => ({
       ...template,

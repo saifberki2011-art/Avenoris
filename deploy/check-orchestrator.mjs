@@ -707,6 +707,41 @@ assert(rejectedTool.response.status === 200, "the owner can reject the write too
 assert(rejectedTool.payload.orchestration?.status === "failed", "rejection closes the plan");
 assert(sentEmails.length === 1, "rejection sends no email");
 
+// Cancelling a run that is paused at a tool approval must close the underlying
+// tool execution, not leave a pending action the UI still offers.
+mode = "normal";
+lastPlan = toolPlan;
+const cancelPausedRun = await request("/api/business/orchestrations", {
+  method: "POST",
+  cookie: toolTenant.cookie,
+  csrf: toolTenant.csrf,
+  body: { goal: "Prepare a reply, then wait for approval before cancelling." },
+});
+assert(cancelPausedRun.payload.run.status === "needs_approval", "the cancellation fixture pauses at a write tool");
+const cancelPausedTaskId = cancelPausedRun.payload.run.steps[1].tool?.approvalTaskId;
+const cancelPaused = await request(
+  `/api/business/orchestrations/${cancelPausedRun.payload.run.id}/cancel`,
+  { method: "POST", cookie: toolTenant.cookie, csrf: toolTenant.csrf },
+);
+assert(cancelPaused.response.status === 200, "a paused tool approval can be cancelled");
+const cancelledDetail = await request(
+  `/api/business/orchestrations/${cancelPausedRun.payload.run.id}`,
+  { cookie: toolTenant.cookie },
+);
+assert(cancelledDetail.payload.run.status === "cancelled", "cancellation wins over the pause");
+assert(
+  cancelledDetail.payload.run.steps[1].tool?.status === "denied",
+  "the pending step tool is closed as denied",
+);
+const cancelledToolRow = await d1
+  .prepare("SELECT status FROM tool_executions WHERE business_id = ? AND approval_task_id = ?")
+  .bind(toolTenant.businessId, cancelPausedTaskId)
+  .first();
+assert(cancelledToolRow?.status === "denied", "the underlying tool execution is denied, not left pending");
+const cancelledTaskRow = await store.getTask(toolTenant.businessId, cancelPausedTaskId);
+assert(cancelledTaskRow?.status === "failed", "the approval task is closed");
+assert(sentEmails.length === 1, "cancelling a paused run sends no email");
+
 // Cancelling while a step's provider call is in flight must not resurrect the
 // run or create a write approval after the owner cancelled it.
 let slowStarted;

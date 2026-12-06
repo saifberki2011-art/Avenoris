@@ -172,11 +172,13 @@ Avenoris Worker stores tool_execution result + audit row
    secret, authorization and API-key fields are removed, and screenshot/image
    values are reduced to a digest.
 5. `computer_use_sessions` records requested/running/completed/failed/timed_out
-   sessions and a bounded action log. A missing bridge fails closed with
-   `CUA_BRIDGE_NOT_CONFIGURED`; no session is simulated.
+   sessions, their start time and a bounded action log. A missing bridge fails
+   closed with `CUA_BRIDGE_NOT_CONFIGURED`: the request is recorded as a failed
+   session with the configuration error, never as a simulated success.
 6. The bridge is never auto-started by Avenoris. `CUA_BRIDGE_URL` and
    `CUA_BRIDGE_SECRET` (≥16 chars) are required; an outage returns a timeout or
-   unreachable error and the session closes as `timed_out` or `failed`.
+   unreachable error and the session closes as `timed_out` or `failed`. Cleanup
+   never rewrites a failed or timed-out session as completed.
 
 ## Bridge protocol
 
@@ -196,9 +198,9 @@ unless the operator explicitly selected that profile.
 A deployed Cloudflare Worker cannot dial `127.0.0.1` on the operator's computer.
 Production use therefore needs a deliberate HTTPS tunnel or a self-hosted
 connector from the Worker to the loopback bridge, protected by the same bridge
-secret and an allowlist. Until that connector exists, `CUA_BRIDGE_URL` is unset,
-both computer tools fail closed, and no session is recorded. Do not expose the
-bridge publicly without that authenticating connector.
+secret and an allowlist. Until that connector exists, `CUA_BRIDGE_URL` is unset
+and both computer tools fail closed with a recorded failed session. Do not
+expose the bridge publicly without that authenticating connector.
 
 A local bridge implementation is **not** included, because it grants real
 control of this computer and needs a separate reviewed process. The Freebuff

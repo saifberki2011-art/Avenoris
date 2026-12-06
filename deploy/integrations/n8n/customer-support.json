@@ -6,22 +6,41 @@
         "httpMethod": "POST",
         "path": "avenoris-support-triage",
         "responseMode": "responseNode",
-        "options": {}
+        "options": {},
+        "authentication": "headerAuth"
       },
       "id": "5d0e5182-81be-4042-9e54-support00001",
       "name": "Avenoris webhook",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
-      "position": [0, 0],
+      "position": [
+        0,
+        0
+      ],
       "webhookId": "avenoris-support-triage"
     },
     {
       "parameters": {
         "assignments": {
           "assignments": [
-            { "id": "e1", "name": "executionId", "value": "={{ $json.body.executionId }}", "type": "string" },
-            { "id": "e2", "name": "message", "value": "={{ $json.body.payload.message }}", "type": "string" },
-            { "id": "e3", "name": "from", "value": "={{ $json.body.payload.from }}", "type": "string" }
+            {
+              "id": "e1",
+              "name": "executionId",
+              "value": "={{ $json.body.executionId }}",
+              "type": "string"
+            },
+            {
+              "id": "e2",
+              "name": "message",
+              "value": "={{ $json.body.payload.message }}",
+              "type": "string"
+            },
+            {
+              "id": "e3",
+              "name": "from",
+              "value": "={{ $json.body.payload.from }}",
+              "type": "string"
+            }
           ]
         },
         "options": {}
@@ -30,7 +49,10 @@
       "name": "Normalise Avenoris payload",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
-      "position": [220, 0]
+      "position": [
+        220,
+        0
+      ]
     },
     {
       "parameters": {
@@ -45,7 +67,10 @@
               "id": "e4",
               "leftValue": "={{ $json.message }}",
               "rightValue": "refund",
-              "operator": { "type": "string", "operation": "contains" }
+              "operator": {
+                "type": "string",
+                "operation": "contains"
+              }
             }
           ],
           "combinator": "and"
@@ -56,7 +81,10 @@
       "name": "Needs a refund decision?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [460, 0]
+      "position": [
+        460,
+        0
+      ]
     },
     {
       "parameters": {
@@ -67,16 +95,62 @@
       "name": "Acknowledge",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [700, 0]
+      "position": [
+        700,
+        0
+      ]
     }
   ],
   "connections": {
-    "Avenoris webhook": { "main": [[{ "node": "Normalise Avenoris payload", "type": "main", "index": 0 }]] },
-    "Normalise Avenoris payload": { "main": [[{ "node": "Needs a refund decision?", "type": "main", "index": 0 }]] },
-    "Needs a refund decision?": { "main": [[{ "node": "Acknowledge", "type": "main", "index": 0 }], [{ "node": "Acknowledge", "type": "main", "index": 0 }]] }
+    "Avenoris webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalise Avenoris payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalise Avenoris payload": {
+      "main": [
+        [
+          {
+            "node": "Needs a refund decision?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs a refund decision?": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
   },
   "active": false,
-  "settings": { "executionOrder": "v1" },
-  "meta": { "templateCredsSetupCompleted": false },
-  "tags": ["avenoris"]
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    "avenoris"
+  ]
 }

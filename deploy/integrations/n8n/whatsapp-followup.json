@@ -6,22 +6,41 @@
         "httpMethod": "POST",
         "path": "avenoris-whatsapp-followup",
         "responseMode": "responseNode",
-        "options": {}
+        "options": {},
+        "authentication": "headerAuth"
       },
       "id": "3b8c3f70-6f9c-4e30-9c32-whatsapp0001",
       "name": "Avenoris webhook",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
-      "position": [0, 0],
+      "position": [
+        0,
+        0
+      ],
       "webhookId": "avenoris-whatsapp-followup"
     },
     {
       "parameters": {
         "assignments": {
           "assignments": [
-            { "id": "c1", "name": "executionId", "value": "={{ $json.body.executionId }}", "type": "string" },
-            { "id": "c2", "name": "to", "value": "={{ $json.body.payload.to }}", "type": "string" },
-            { "id": "c3", "name": "templateName", "value": "={{ $json.body.payload.templateName }}", "type": "string" }
+            {
+              "id": "c1",
+              "name": "executionId",
+              "value": "={{ $json.body.executionId }}",
+              "type": "string"
+            },
+            {
+              "id": "c2",
+              "name": "to",
+              "value": "={{ $json.body.payload.to }}",
+              "type": "string"
+            },
+            {
+              "id": "c3",
+              "name": "templateName",
+              "value": "={{ $json.body.payload.templateName }}",
+              "type": "string"
+            }
           ]
         },
         "options": {}
@@ -30,7 +49,10 @@
       "name": "Normalise Avenoris payload",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
-      "position": [220, 0]
+      "position": [
+        220,
+        0
+      ]
     },
     {
       "parameters": {
@@ -47,7 +69,10 @@
       "name": "Send template (connect Meta token)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [460, 0],
+      "position": [
+        460,
+        0
+      ],
       "credentials": {}
     },
     {
@@ -59,16 +84,55 @@
       "name": "Acknowledge",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [700, 0]
+      "position": [
+        700,
+        0
+      ]
     }
   ],
   "connections": {
-    "Avenoris webhook": { "main": [[{ "node": "Normalise Avenoris payload", "type": "main", "index": 0 }]] },
-    "Normalise Avenoris payload": { "main": [[{ "node": "Send template (connect Meta token)", "type": "main", "index": 0 }]] },
-    "Send template (connect Meta token)": { "main": [[{ "node": "Acknowledge", "type": "main", "index": 0 }]] }
+    "Avenoris webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalise Avenoris payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalise Avenoris payload": {
+      "main": [
+        [
+          {
+            "node": "Send template (connect Meta token)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send template (connect Meta token)": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
   },
   "active": false,
-  "settings": { "executionOrder": "v1" },
-  "meta": { "templateCredsSetupCompleted": false },
-  "tags": ["avenoris"]
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    "avenoris"
+  ]
 }

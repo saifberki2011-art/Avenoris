@@ -1661,7 +1661,7 @@ function renderN8nPage() {
         <div class="fact-row"><span>Queued triggers</span><strong>${number(diagnostics.jobCounts?.queued || 0)}</strong></div>
         <div class="fact-row"><span>Failed triggers</span><strong>${number(diagnostics.jobCounts?.failed || 0)}</strong></div>
       </div>
-      <p class="section-note" style="margin-top:12px">Each unversioned template is importable with its Webhook, normalise and response nodes. n8n must hold the provider credential. Avenoris verifies the callback signature and records one execution even when n8n retries delivery.</p>
+      <p class="section-note" style="margin-top:12px">Each unversioned template imports with its Webhook, normalise, action and response nodes. The Webhook requires Header Auth: create an n8n credential with header <code>x-avenoris-token</code> and the webhook signing secret as its value, then select it on the node. n8n must hold the provider credential. A timeout is not retried automatically because n8n may already have acted; Avenoris still verifies the callback signature and records one execution even when n8n retries delivery.</p>
       ${(diagnostics.templates || []).some((template) => !template.mapped) ? notice('Some templates are not registered in this workspace yet. Registering maps the workflow to this tenant only.', 'warning') : ''}
       ${diagnostics.live ? '' : notice('No live n8n API check has passed. Triggers may still be queued and will show their real failure until n8n answers.', 'warning')}
       </div></div>` : notice('n8n diagnostics are unavailable for this session.', 'warning')}
@@ -2609,6 +2609,8 @@ async function openBusiness(id) {
     const tasks = detail.tasks || [];
     const members = detail.members || [];
     const operational = detail.operational || {};
+    const n8n = detail.n8n || { connections: [], executions: [] };
+    const n8nConnection = (n8n.connections || [])[0] || null;
     const count = (bucket, status) => number(bucket?.[status] || 0);
     const failedIntegrations = (operational.integrations || []).filter((entry) => entry.status !== 'connected');
     openInspector(`
@@ -2629,8 +2631,19 @@ async function openBusiness(id) {
       </div>
       ${failedIntegrations.length ? `<div class="detail-list" style="margin-top:10px">${failedIntegrations.map((entry) => `<div class="detail-list-row"><span>${esc(entry.provider)} <small>${esc(entry.health?.note || 'No verified provider response.')}</small></span><b>${esc(entry.status)}</b></div>`).join('')}</div>` : '<p class="section-note">Every configured integration is connected or none is configured.</p>'}
       </section>
+      <section class="detail-section"><h3>n8n workflows</h3>
+        ${n8nConnection ? `<div class="detail-grid">
+          <div class="detail-field"><span>Connection</span><strong>${statusDot(n8nConnection.status === 'connected' ? 'active' : n8nConnection.status)}${esc(n8nConnection.status)}</strong></div>
+          <div class="detail-field"><span>Health</span><strong>${esc(n8nConnection.health?.note || 'No verified n8n response.')}</strong></div>
+          <div class="detail-field"><span>Last checked</span><strong>${esc(n8nConnection.lastCheckedAt ? date(n8nConnection.lastCheckedAt) : 'never')}</strong></div>
+          <div class="detail-field"><span>Credentials</span><strong>${n8nConnection.hasWebhookSecret ? 'webhook signed' : 'no webhook secret'} · ${n8nConnection.hasApiKey ? 'API key stored' : 'webhook only'}</strong></div>
+          <div class="detail-field"><span>Recent executions</span><strong>${number((n8n.executions || []).length)} stored</strong></div>
+        </div>` : '<p class="section-note">n8n is not connected for this customer.</p>'}
+        <div class="detail-list" style="margin-top:10px">${(n8n.executions || []).slice(0, 6).map((execution) => `<div class="detail-list-row"><span>${esc(execution.workflowName || execution.templateKey || 'Workflow')} <small>${esc(execution.trigger || 'manual')} · ${esc(date(execution.createdAt))}</small></span><b>${esc(execution.status)}${execution.error ? ` · ${esc(String(execution.error).slice(0, 60))}` : ''}</b></div>`).join('') || '<div class="small-empty">No n8n executions stored.</div>'}</div>
+      </section>
       <section class="detail-section"><h3>Agents</h3><div class="detail-list">${agents.map((agent) => { const platformPaused = Number(agent.platform_disabled || 0) === 1; return `<div class="detail-list-row owner-agent-row"><span>${esc(agent.name)} <small>${esc(agent.agent_key)}${agent.enabled ? '' : ' · tenant paused'}</small></span><span class="row-actions"><b>${platformPaused ? 'platform paused' : 'platform enabled'}</b><button class="button small ghost" type="button" data-owner-agent="${esc(agent.id)}" data-owner-business="${esc(business.id)}" data-owner-enabled="${platformPaused ? 'true' : 'false'}">${platformPaused ? 'Resume' : 'Pause'}</button></span></div>`; }).join('') || '<div class="small-empty">No agent rows.</div>'}</div></section>
       <section class="detail-section"><h3>Members</h3><div class="detail-list">${members.map((member) => `<div class="detail-list-row"><span>${esc(member.name)} <small>${esc(member.email)}</small></span><b>${esc(member.role)}</b></div>`).join('') || '<div class="small-empty">No members yet.</div>'}</div></section>
+      <section class="detail-section"><h3>Activity history</h3><div class="detail-list">${(detail.activity || []).slice(0, 8).map((event) => `<div class="detail-list-row"><span>${esc(event.detail)} <small>${esc(event.kind)}</small></span><b>${esc(date(event.createdAt))}</b></div>`).join('') || '<div class="small-empty">No activity recorded.</div>'}</div></section>
       <section class="detail-section"><h3>Recent errors</h3><div class="detail-list">${(operational.errors || []).slice(0, 6).map((entry) => `<div class="detail-list-row"><span>${esc(entry.code)} <small>${esc(entry.source)}</small></span><b>${esc(String(entry.message || '').slice(0, 90))}</b></div>`).join('') || '<div class="small-empty">No stored error events.</div>'}</div></section>
       <section class="detail-section"><h3>Newest tasks</h3><div class="detail-list">${tasks.slice(0, 8).map((task) => `<div class="detail-list-row"><span>${esc(task.title)} <small>${esc(statusMeta(task.status).label)}</small></span><span class="row-actions">${task.status === 'needs_approval' ? `<button class="button small primary" type="button" data-owner-task-decision="approve" data-owner-task="${esc(task.id)}" data-owner-business="${esc(business.id)}">Approve</button><button class="button small ghost" type="button" data-owner-task-decision="reject" data-owner-task="${esc(task.id)}" data-owner-business="${esc(business.id)}">Reject</button>` : `<b>${esc(statusMeta(task.status).label)}</b>`}</span></div>`).join('') || '<div class="small-empty">No tasks stored.</div>'}</div></section>
       <section class="detail-section"><h3>Monthly usage and limits</h3>

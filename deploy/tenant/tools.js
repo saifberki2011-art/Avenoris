@@ -570,6 +570,8 @@ export async function executeTool({
       idempotencyKey,
     );
     if (existing) {
+      /* Never present an unfinished or failed execution as a usable result.
+         A caller that sees `reused` must still inspect `status`. */
       return toolExecutionView(existing, { reused: true });
     }
   }
@@ -686,6 +688,13 @@ export async function executeApprovedTool({
   }
   if (execution.status === "denied") {
     throw new ToolError("TOOL_DENIED", "This tool request was rejected.", 409);
+  }
+  if (execution.status === "running") {
+    throw new ToolError(
+      "TOOL_IN_PROGRESS",
+      "This approved tool is already running. It is not retried automatically to avoid a duplicate external action.",
+      409,
+    );
   }
   const tool = TOOL_CATALOG[execution.tool];
   if (!tool) throw new ToolError("TOOL_UNKNOWN", "Unknown tool.", 404);

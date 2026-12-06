@@ -43,7 +43,7 @@ Never put any of these in `deploy/os` or `deploy/public`.
 | `0006_orchestrator.sql` | orchestrator runs, steps, messages, usage attribution |
 | `0007_platform.sql` | documents, integration credentials, n8n, tools, jobs, errors, cost |
 | `0008_agent_policy.sql` | `agent_platform_pauses` so a platform pause beats a tenant enable |
-| `0009_execution.sql` | step tools, cancellations, job leases/progress, usage limits, CUA sessions |
+| `0009_execution.sql` | step tools, cancellations, background-job runtime/progress, execution leases, usage limits, CUA sessions |
 
 Apply them in order. `0007` is additive: it adds columns to `ai_usage` and
 `integrations` and creates new tables. `0008` and `0009` create tables only and
@@ -130,7 +130,9 @@ limit takes effect on the next request.
 - Kind: `n8n.trigger`. Documents and approved tools execute inside their own
   request; they are not queued.
 - Claim: one row at a time, `status = running`, `lease_until = now + 2 min`.
-- Retry: up to `max_attempts` (3 for n8n), with a growing delay.
+- Retry: up to `max_attempts` with a growing delay. n8n triggers use
+  `max_attempts = 1`: a timeout is ambiguous and repeating it could duplicate a
+  real email or calendar action. Retry a failed trigger deliberately.
 - Recovery: an expired lease is requeued by `runDueJobs`; after the last attempt
   the job is `failed` and an `error_events` row is written.
 - Producers: the n8n run route drains with `waitUntil`. A Cron Trigger is the

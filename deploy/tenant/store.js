@@ -1117,6 +1117,20 @@ export class TenantStore {
         id,
       ),
       this.stmt(
+        `UPDATE tool_executions SET status = 'denied', error = 'Cancelled by an operator.',
+                finished_at = ?, updated_at = ?
+          WHERE business_id = ? AND status = 'pending_approval'
+            AND id IN (
+              SELECT execution_id FROM orchestrator_step_tools
+               WHERE business_id = ? AND run_id = ? AND execution_id IS NOT NULL
+            )`,
+        now,
+        now,
+        businessId,
+        businessId,
+        id,
+      ),
+      this.stmt(
         `UPDATE orchestrator_runs SET status = 'cancelled', error = 'Cancelled by an operator.',
                 updated_at = ?, completed_at = ?
           WHERE business_id = ? AND id = ? AND status NOT IN ('completed', 'failed', 'cancelled')`,
@@ -1832,8 +1846,20 @@ export class TenantStore {
   async getOwnerBusinessDetail(businessId) {
     const business = await this.getBusiness(businessId);
     if (!business) return null;
-    const [members, agents, tasks, activity, usage, integrations, workflows, orchestrations, jobs, errors] =
-      await Promise.all([
+    const [
+      members,
+      agents,
+      tasks,
+      activity,
+      usage,
+      integrations,
+      workflows,
+      orchestrations,
+      jobs,
+      errors,
+      n8nConnections,
+      n8nExecutions,
+    ] = await Promise.all([
         this.listBusinessMembers(businessId),
         this.listBusinessAgents(businessId),
         this.listBusinessTasks(businessId, 50),
@@ -1859,6 +1885,21 @@ export class TenantStore {
         this.all(
           `SELECT id, source, code, message, created_at FROM error_events
             WHERE business_id = ? ORDER BY created_at DESC LIMIT 10`,
+          businessId,
+        ).catch(() => []),
+        this.all(
+          `SELECT id, base_url, status, last_checked_at, health_json, updated_at,
+                  (api_key_enc IS NOT NULL) AS has_api_key,
+                  (webhook_secret_enc IS NOT NULL) AS has_webhook_secret
+             FROM n8n_connections WHERE business_id = ? ORDER BY updated_at DESC`,
+          businessId,
+        ).catch(() => []),
+        this.all(
+          `SELECT e.id, e.status, e.trigger, e.attempts, e.error, e.created_at, e.finished_at,
+                  w.name AS workflow_name, w.template_key
+             FROM n8n_executions e
+             LEFT JOIN n8n_workflows w ON w.id = e.workflow_id
+            WHERE e.business_id = ? ORDER BY e.created_at DESC LIMIT 15`,
           businessId,
         ).catch(() => []),
       ]);
@@ -1892,6 +1933,35 @@ export class TenantStore {
         createdAt: task.created_at,
         updatedAt: task.updated_at,
       })),
+      n8n: {
+        connections: n8nConnections.map((row) => ({
+          id: row.id,
+          baseUrl: row.base_url,
+          status: row.status,
+          lastCheckedAt: row.last_checked_at,
+          health: (() => {
+            try {
+              return JSON.parse(row.health_json || "{}");
+            } catch {
+              return {};
+            }
+          })(),
+          hasApiKey: Boolean(row.has_api_key),
+          hasWebhookSecret: Boolean(row.has_webhook_secret),
+          updatedAt: row.updated_at,
+        })),
+        executions: n8nExecutions.map((row) => ({
+          id: row.id,
+          workflowName: row.workflow_name,
+          templateKey: row.template_key,
+          status: row.status,
+          trigger: row.trigger,
+          attempts: Number(row.attempts || 0),
+          error: row.error,
+          createdAt: row.created_at,
+          finishedAt: row.finished_at,
+        })),
+      },
       activity: activity.map((event) => ({
         id: event.id,
         kind: event.kind,

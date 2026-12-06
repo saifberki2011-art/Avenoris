@@ -169,7 +169,8 @@ the approval decision and the execution record.
 ```
 
 - `templateKey` must be one of the six prepared templates.
-- `mode: "webhook"` needs a webhook path; `mode: "api"` needs a remote id.
+- `mode: "webhook"` needs a webhook path. `mode: "api"` is refused with
+  `N8N_API_MODE_UNAVAILABLE`; webhook delivery is the only supported path.
 - No n8n workflow id is hardcoded in application code.
 - `GET /api/business/n8n/workflows/remote` lists the tenant's n8n workflows.
 
@@ -234,9 +235,24 @@ when you intend to replace it.
 The generated signing secret is returned **once** in the create response (the
 product shows it in the n8n panel) so it can be configured on the receiving
 workflow. A connection without an API key is stored as `pending`, not `error`:
-webhook mode does not need the n8n API. In the receiving n8n workflow, compute
-`HMAC-SHA256(secret, timestamp + "." + body)` over the raw request body and
-compare it with `x-avenoris-signature` before acting on the payload.
+webhook mode does not need the n8n API. Two controls protect the public webhook
+path:
+
+1. **n8n Header Auth (mandatory).** Every template's Webhook node uses
+   `authentication: "headerAuth"`. Create an n8n Header Auth credential named
+   `x-avenoris-token` with the connection's webhook secret as its value, and
+   select it on the Webhook node. n8n rejects an unauthenticated request before
+   any workflow node runs.
+2. **HMAC signature.** Avenoris also sends `x-avenoris-timestamp` and
+   `x-avenoris-signature` = raw hex `HMAC-SHA256(secret, timestamp + "." +
+   rawBody)`. A reverse proxy or a Crypto node can verify it in addition to the
+   Header Auth credential. Avenoris verifies the same scheme on callbacks.
+
+Triggers are **at-most-once**: because a 15-second timeout is ambiguous (n8n may
+already have sent the email or created the event), Avenoris does not retry an
+n8n trigger automatically. Retry a failed execution deliberately after checking
+the n8n execution list. The execution id is sent in the body and the
+`x-avenoris-execution` header for correlation.
 
 ### Why there is no API-run mode
 
@@ -257,20 +273,21 @@ Importable starting points live in `deploy/integrations/n8n/`:
 | `calendar-appointment.json` | `avenoris-calendar-appointment` | Webhook → Google Calendar create |
 | `whatsapp-followup.json` | `avenoris-whatsapp-followup` | Webhook → Meta Cloud API template |
 | `crm-update.json` | `avenoris-crm-update` | Webhook → HubSpot contact upsert |
-| `customer-support.json` | `avenoris-support-triage` | Webhook → refund routing branch |
+| `customer-support.json` | `avenoris-support-triage` | Webhook → refund routing branch (routes to a human queue; it does not create a ticket by itself) |
 | `business-admin.json` | `avenoris-business-admin` | Webhook → bookkeeping API entry |
 
 `bun run check:n8n` validates all six files: unique Avenoris webhook path,
-`POST` + node response, an `executionId` normalisation field, a JSON response
-that echoes the execution id, resolvable connections, canvas positions and no
-embedded credentials or live secrets.
+`POST` + node response, mandatory Header Auth, an `executionId` normalisation
+field, a JSON response that echoes the execution id, resolvable connections,
+canvas positions and no embedded credentials or live secrets.
 
-In n8n: **Workflows → Import from File**, then set the credentials on the
-provider node and publish the workflow. These files were statically validated
-and were **not** imported into a live n8n instance because none is connected.
-The templates do not verify the inbound HMAC themselves; terminating signature
-verification is the receiving proxy's or n8n workflow's responsibility, and
-Avenoris always verifies the signed callback it receives.
+In n8n: **Workflows → Import from File**, create the `x-avenoris-token` Header
+Auth credential, select it on the Webhook node, set the provider credential and
+publish the workflow. These files were statically validated and were **not**
+imported into a live n8n instance because none is connected. Avenoris verifies
+the signed callback it receives. The template's provider action is not
+simulated: if the provider credential is absent the n8n execution fails and no
+success is claimed.
 
 ## What is not implemented
 

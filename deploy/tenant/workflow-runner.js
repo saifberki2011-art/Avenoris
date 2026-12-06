@@ -231,7 +231,7 @@ async function executeSteps({
     runId: run.id,
     businessId,
     token: leaseToken,
-    until: new Date(Date.now() + 120 * 1000).toISOString(),
+    until: new Date(Date.now() + 300 * 1000).toISOString(),
     now: new Date().toISOString(),
   });
   if (!leased) return detail(store, businessId, run.id);
@@ -247,7 +247,7 @@ async function executeSteps({
         runId: run.id,
         businessId,
         token: leaseToken,
-        until: new Date(Date.now() + 120 * 1000).toISOString(),
+        until: new Date(Date.now() + 300 * 1000).toISOString(),
         now,
       })
       .catch(() => false);

@@ -37,6 +37,14 @@ for (const file of files) {
   const webhook = webhooks[0];
   assert(webhook.parameters?.httpMethod === "POST", `${label}: webhook accepts POST only`);
   assert(
+    webhook.parameters?.authentication === "headerAuth",
+    `${label}: the public webhook requires header authentication`,
+  );
+  assert(
+    !JSON.stringify(webhook).toLowerCase().includes("avenoris-test-secret"),
+    `${label}: no shared authentication value is embedded`,
+  );
+  assert(
     ["responseNode", "lastNode"].includes(webhook.parameters?.responseMode),
     `${label}: webhook uses a node response`,
   );

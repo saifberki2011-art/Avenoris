@@ -224,11 +224,11 @@ AI key. After you add one to `.env`, real calls go to that cloud provider.
 bun run check:onboarding # public request, approval, invitation, surface and isolation checks
 bun run check:tenant    # 128 tenant, auth, knowledge, approval and isolation checks
 bun run check:workflows # 60 workflow execution, chaining, concurrency, stale-run, recovery and approval checks
-bun run check:orchestrator # 89 planner, per-step tool, approval, cancellation-race, exactly-once and isolation checks
-bun run check:platform  # 186 provider-chain, document, integration, n8n, tool, job, lease, SSRF, limit, CUA and account checks
-bun run check:n8n       # 165 static checks over the six importable n8n templates
+bun run check:orchestrator # 96 planner, per-step tool, approval, cancellation-race, exactly-once and isolation checks
+bun run check:platform  # 211 provider-chain, document, integration, n8n, tool, job, lease, SSRF, limit, CUA and account checks
+bun run check:n8n       # 177 static checks over the six importable n8n templates
 bun run check:acceptance # 31 end-to-end business request and failure-path checks
-bun run check:ai        # 80 AI engine, provider adapter, allowlist, limits, approval and telemetry checks
+bun run check:ai        # 81 AI engine, provider adapter, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
 bun run build           # bundles the backend Worker graph to build/worker.js
 bun run check:dashboard # local dashboard HTTP/secondary smoke check

@@ -146,6 +146,7 @@ export async function startCuaSession({ platformStore, env, businessId, agentKey
       status: "running",
       sessionRef,
       result: { opened: true, target, bridge: bridge?.session || null },
+      startedAt: now,
       now,
     });
     return { id, sessionRef, target, bridge };
@@ -209,7 +210,10 @@ export async function endCuaSession({ platformStore, env, businessId, sessionId,
       // The local session may already be gone. The record still closes.
     }
   }
-  if (session.status !== "completed") {
+  /* A failed or timed-out action is the authoritative outcome. Cleanup must
+     not rewrite it as completed, or the failure evidence disappears. */
+  const terminal = ["completed", "failed", "denied", "timed_out"].includes(session.status);
+  if (!terminal) {
     await platformStore.updateComputerSession({
       id: sessionId,
       businessId,

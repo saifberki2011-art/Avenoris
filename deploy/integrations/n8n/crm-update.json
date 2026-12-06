@@ -6,23 +6,47 @@
         "httpMethod": "POST",
         "path": "avenoris-crm-update",
         "responseMode": "responseNode",
-        "options": {}
+        "options": {},
+        "authentication": "headerAuth"
       },
       "id": "4c9d4071-70ad-4f41-8d43-crm000000001",
       "name": "Avenoris webhook",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
-      "position": [0, 0],
+      "position": [
+        0,
+        0
+      ],
       "webhookId": "avenoris-crm-update"
     },
     {
       "parameters": {
         "assignments": {
           "assignments": [
-            { "id": "d1", "name": "executionId", "value": "={{ $json.body.executionId }}", "type": "string" },
-            { "id": "d2", "name": "email", "value": "={{ $json.body.payload.email }}", "type": "string" },
-            { "id": "d3", "name": "firstName", "value": "={{ $json.body.payload.firstName }}", "type": "string" },
-            { "id": "d4", "name": "lastName", "value": "={{ $json.body.payload.lastName }}", "type": "string" }
+            {
+              "id": "d1",
+              "name": "executionId",
+              "value": "={{ $json.body.executionId }}",
+              "type": "string"
+            },
+            {
+              "id": "d2",
+              "name": "email",
+              "value": "={{ $json.body.payload.email }}",
+              "type": "string"
+            },
+            {
+              "id": "d3",
+              "name": "firstName",
+              "value": "={{ $json.body.payload.firstName }}",
+              "type": "string"
+            },
+            {
+              "id": "d4",
+              "name": "lastName",
+              "value": "={{ $json.body.payload.lastName }}",
+              "type": "string"
+            }
           ]
         },
         "options": {}
@@ -31,7 +55,10 @@
       "name": "Normalise Avenoris payload",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
-      "position": [220, 0]
+      "position": [
+        220,
+        0
+      ]
     },
     {
       "parameters": {
@@ -47,7 +74,10 @@
       "name": "Upsert contact (connect HubSpot)",
       "type": "n8n-nodes-base.hubspot",
       "typeVersion": 2,
-      "position": [460, 0],
+      "position": [
+        460,
+        0
+      ],
       "credentials": {}
     },
     {
@@ -59,16 +89,55 @@
       "name": "Acknowledge",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [700, 0]
+      "position": [
+        700,
+        0
+      ]
     }
   ],
   "connections": {
-    "Avenoris webhook": { "main": [[{ "node": "Normalise Avenoris payload", "type": "main", "index": 0 }]] },
-    "Normalise Avenoris payload": { "main": [[{ "node": "Upsert contact (connect HubSpot)", "type": "main", "index": 0 }]] },
-    "Upsert contact (connect HubSpot)": { "main": [[{ "node": "Acknowledge", "type": "main", "index": 0 }]] }
+    "Avenoris webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalise Avenoris payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalise Avenoris payload": {
+      "main": [
+        [
+          {
+            "node": "Upsert contact (connect HubSpot)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert contact (connect HubSpot)": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
   },
   "active": false,
-  "settings": { "executionOrder": "v1" },
-  "meta": { "templateCredsSetupCompleted": false },
-  "tags": ["avenoris"]
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    "avenoris"
+  ]
 }

@@ -129,6 +129,25 @@ penetration test against a live deployment was performed.
 29. **Export omitted the new execution tables.** Data-subject export now
     includes step tools, cancellations, execution leases, usage limits and
     computer-use sessions.
+30. **The n8n webhook paths were public and unauthenticated at the n8n edge.**
+    Every template Webhook node now requires n8n Header Auth on
+    `x-avenoris-token`, which Avenoris sends with the signed trigger. The HMAC
+    remains for callback verification and optional proxy verification.
+31. **An n8n timeout could duplicate a real email or calendar action on retry.**
+    Trigger jobs are at-most-once (no automatic retry after an ambiguous
+    timeout); the operator retries deliberately after checking n8n.
+32. **n8n callback dedupe depended on the timestamp when no event id existed.**
+    The fallback is now a SHA-256 digest of the raw body, so a retry with a new
+    timestamp deduplicates.
+33. **CUA cleanup rewrote a failed or timed-out session as completed.** Terminal
+    outcomes are now preserved, and the session start time is recorded.
+34. **Cancelling a run paused at a write tool left a pending tool execution.**
+    Cancellation now denies the underlying `tool_executions` row atomically with
+    the step tool and closes the approval task.
+35. **A crashed in-flight tool could be replayed or reported as completed.**
+    Orchestration now requires a completed execution to use its output; an
+    approved write already `running` is refused rather than retried, avoiding a
+    duplicate external action after an ambiguous crash.
 
 ## Residual risks
 
@@ -168,18 +187,18 @@ reviewed.
 
 ## Verification
 
-- `bun run check:platform` — 186 checks covering provider chain and fallback,
+- `bun run check:platform` — 211 checks covering provider chain and fallback,
   retries, cost, encryption, documents, OAuth, n8n signatures/replay, tool
   policy, platform-pause precedence, approval execution/denial, idempotency,
   usage-limit enforcement and audited override, job lease recovery and stale
   token rejection, orchestration recovery and cancellation, CUA permission and
   sanitization, monitoring, session revocation, export and tenant deletion.
-- `bun run check:orchestrator` — 89 checks covering plans, verification,
+- `bun run check:orchestrator` — 96 checks covering plans, verification,
   approvals, per-step read tools, write-tool approval, exactly-once execution,
   unknown/unauthorized tool rejection, cancellation during an in-flight
   provider call, rejection and concurrent runs.
 - `bun run check:workflows` — 60 checks for workflow approvals, concurrency and durable recovery.
-- `bun run check:n8n` — 165 static template checks.
+- `bun run check:n8n` — 177 static template checks.
 - `bun run check:acceptance` — 31 end-to-end checks for the business request
   (knowledge → reply approval → send → appointment approval → create → verify →
   workspace history) and the external-tool failure path.
