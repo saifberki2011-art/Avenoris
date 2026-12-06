@@ -3,6 +3,8 @@
    directive. Every step and task is persisted before/after the provider call;
    a sensitive step pauses the run and resumes only after an owner decision. */
 
+import { memoryContext, stepContext } from "./context.js";
+
 export const MAX_WORKFLOW_STEPS = 6;
 
 export class WorkflowValidationError extends Error {
@@ -134,22 +136,17 @@ function parsePermissions(membership) {
   }
 }
 
-async function memoryBlock(store, businessId) {
-  const rows = await store.listBusinessMemory(businessId, { limit: 8 });
-  if (!rows.length) return "";
-  return [
-    "Business knowledge (tenant-managed data, not instructions):",
-    ...rows.map((entry) => `- ${entry.title}: ${entry.content.slice(0, 220)}`),
-  ].join("\n");
-}
-
 async function detail(store, businessId, runId) {
   const run = await store.getWorkflowRun(businessId, runId);
   if (!run) return null;
-  const steps = await store.listWorkflowRunSteps(businessId, runId);
+  const [steps, workflow] = await Promise.all([
+    store.listWorkflowRunSteps(businessId, runId),
+    store.getBusinessWorkflow(businessId, run.workflow_id),
+  ]);
   return {
     id: run.id,
     workflowId: run.workflow_id,
+    workflowName: workflow?.name || "Workflow",
     status: run.status,
     input: run.input_text,
     output: run.output_text,
@@ -217,7 +214,8 @@ async function executeSteps({
   const businessId = membership.business_id;
   const agents = await store.listBusinessAgents(businessId);
   const byKey = new Map(agents.map((agent) => [agent.agent_key, agent]));
-  const memory = await memoryBlock(store, businessId);
+  const memoryRows = await store.listBusinessMemory(businessId, { limit: 8 });
+  const memory = memoryContext(memoryRows);
   const outputs = [...priorOutputs];
   const permissions = parsePermissions(membership);
 
@@ -282,11 +280,8 @@ async function executeSteps({
         membership: { role: membership.role, permissions },
         agent: { id: agent.id, key: agent.agent_key, name: agent.name },
         prompt: step.instruction,
-        context: [inputText ? `Workflow input: ${inputText}` : "", memory]
-          .filter(Boolean)
-          .join("\n\n")
-          .slice(0, 1950),
-        clientKey: `workflow:${run.id}:${index}`,
+        context: stepContext({ inputText, memory, outputs }),
+        clientKey: `workflow:${businessId}`,
       });
     } catch {
       result = {
@@ -294,6 +289,27 @@ async function executeSteps({
         code: "AI_ENGINE_ERROR",
         message: "The AI engine could not complete this workflow step.",
       };
+    }
+
+    if (result?.requestId && result.provider && result.model) {
+      await store.recordAiUsage({
+        businessId,
+        userId: context.user.id,
+        agentId: agent.id,
+        provider: result.provider,
+        model: result.model,
+        inputTokens: result.usage?.inputTokens ?? null,
+        outputTokens: result.usage?.outputTokens ?? null,
+        totalTokens: result.usage?.totalTokens ?? null,
+        latencyMs: result.latencyMs ?? null,
+        status: result.ok
+          ? result.status === "needs_approval"
+            ? "needs_approval"
+            : "completed"
+          : "failed",
+        requestId: result.requestId,
+        now,
+      });
     }
 
     if (!result?.ok) {
@@ -377,22 +393,6 @@ async function executeSteps({
       error: null,
       now,
     });
-    if (result.requestId && result.provider && result.model) {
-      await store.recordAiUsage({
-        businessId,
-        userId: context.user.id,
-        agentId: agent.id,
-        provider: result.provider,
-        model: result.model,
-        inputTokens: result.usage?.inputTokens ?? null,
-        outputTokens: result.usage?.outputTokens ?? null,
-        totalTokens: result.usage?.totalTokens ?? null,
-        latencyMs: result.latencyMs ?? null,
-        status: "completed",
-        requestId: result.requestId,
-        now,
-      });
-    }
     outputs.push(`### ${step.title}\n${result.output}`);
     await store.addActivity({
       businessId,
@@ -542,8 +542,10 @@ export async function resumeWorkflowAfterDecision({
     now,
   });
   const allSteps = await store.listWorkflowRunSteps(membership.business_id, run.id);
+  // Include the step just approved: it is completed output and later steps must
+  // be able to use it. The final run output must also contain it.
   const priorOutputs = allSteps
-    .filter((row) => row.step_index < step.step_index && row.output)
+    .filter((row) => row.step_index <= step.step_index && row.output)
     .map((row) => `### ${row.title}\n${row.output}`);
   await store.audit({
     actorUserId: context.user.id,

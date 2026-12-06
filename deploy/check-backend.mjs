@@ -22,6 +22,7 @@ const required = [
   "deploy/db/migrations/0002_onboarding.sql",
   "deploy/db/migrations/0003_business_memory.sql",
   "deploy/db/migrations/0004_workflow_runs.sql",
+  "deploy/db/migrations/0005_legacy_knowledge_permissions.sql",
   "deploy/tenant/workflow-runner.js",
   "deploy/public/index.html",
   "deploy/check-ai.mjs",
@@ -81,6 +82,15 @@ ok(
 const workflowMigration = readFileSync(
   join(root, "deploy/db/migrations/0004_workflow_runs.sql"),
   "utf8",
+);
+const legacyKnowledgeMigration = readFileSync(
+  join(root, "deploy/db/migrations/0005_legacy_knowledge_permissions.sql"),
+  "utf8",
+);
+ok(
+  legacyKnowledgeMigration.includes("'memory.write'") &&
+    legacyKnowledgeMigration.includes("'memory.read'"),
+  "legacy membership migration grants only the knowledge permissions",
 );
 for (const table of ["workflow_runs", "workflow_run_steps"]) {
   ok(

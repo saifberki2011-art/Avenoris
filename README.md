@@ -135,7 +135,7 @@ No external AI provider is called and no AI key is required.
 ```bash
 bun run check:onboarding # public request, approval, invitation, surface and isolation checks
 bun run check:tenant    # 128 tenant, auth, knowledge, approval and isolation checks
-bun run check:workflows # 32 workflow execution, isolation and approval-resume checks
+bun run check:workflows # 46 workflow execution, chaining, legacy-grant and approval-resume checks
 bun run check:ai        # 69 AI engine, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
 bun run build           # bundles the backend Worker graph to build/worker.js
@@ -170,7 +170,7 @@ deploy/
   tenant/workflow-runner.js durable multi-step executor and templates
   tenant/local-d1.mjs       shared local SQLite D1 adapter (dev/tests only)
   empty-assets/             legacy sentinel, no longer used by the manifest
-  db/migrations/            0001 schema, 0002 onboarding, 0003 knowledge, 0004 runs
+  db/migrations/            0001 schema, 0002 onboarding, 0003 knowledge, 0004 runs, 0005 legacy grants
   check-onboarding.mjs      end-to-end onboarding and access-boundary checks
   check-tenant.mjs          tenant/auth/API integration checks
   check-ai.mjs              AI Engine checks

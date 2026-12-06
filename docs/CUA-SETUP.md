@@ -36,8 +36,11 @@ Claude Code 2.1.318 is installed via WinGet. Its MCP health check reports:
 cua-driver: C:/Users/Acer/AppData/Local/Programs/Cua/cua-driver/bin/cua-driver.exe mcp - ✔ Connected
 ```
 
-CUA is therefore connected to a real computer-use-capable coding agent, not just
-installed as a library. Other agents can be added with:
+The MCP transport is connected to Claude Code. The agent itself was **not
+authenticated** in this environment: `claude -p` answers “Not logged in · Please
+run /login”. Logging in requires the user's Anthropic account and was not
+performed, so no autonomous CUA-driven agent session was executed. Other agents
+can be added with:
 
 ```shell
 cua-driver mcp-config --client <claude|codex|cursor|...>
@@ -71,8 +74,9 @@ document is only self-tested by CUA on macOS.
 ## What was and was not exercised
 
 - **Exercised:** install, signature/checksum verification, daemon health, Windows
-  session detection, UI Automation, screen read, pointer, agent MCP connection.
-- **Not exercised:** a full click/type automation of a native app. A background
+  session detection, UI Automation, screen read, pointer, MCP transport health.
+- **Not exercised:** an authenticated agent session (Claude Code is not logged in),
+  and a full click/type automation of a native app. A background
   Notepad launch was refused by the driver with `background_unavailable`; the
   only alternative was a foreground window swap, which would steal the user's
   focus. That was not done. The driver was left with the desktop untouched.

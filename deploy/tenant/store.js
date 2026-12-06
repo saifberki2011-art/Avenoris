@@ -1,6 +1,8 @@
 /* Tenant-scoped persistence. Callers must pass business_id from a verified
    session membership; this module never accepts a tenant id from the client. */
 
+import { permissionsForRole } from "./auth.js";
+
 export const DEFAULT_BUSINESS_AGENTS = Object.freeze([
   ["research", "Research Agent"],
   ["assistant", "Assistant Agent"],
@@ -195,20 +197,7 @@ export class TenantStore {
         membershipId,
         businessId,
         userId,
-        JSON.stringify([
-          "overview.read",
-          "agents.read",
-          "agents.manage",
-          "tasks.read",
-          "workflows.read",
-          "memory.read",
-          "memory.write",
-          "activity.read",
-          "team.manage",
-          "settings.manage",
-          "usage.read",
-          "ai.execute",
-        ]),
+        JSON.stringify(permissionsForRole("owner")),
         now,
       ),
       ...DEFAULT_BUSINESS_AGENTS.map(([key, name], index) =>
@@ -282,20 +271,7 @@ export class TenantStore {
         membershipId,
         businessId,
         userId,
-        JSON.stringify([
-          "overview.read",
-          "agents.read",
-          "agents.manage",
-          "tasks.read",
-          "workflows.read",
-          "memory.read",
-          "memory.write",
-          "activity.read",
-          "team.manage",
-          "settings.manage",
-          "usage.read",
-          "ai.execute",
-        ]),
+        JSON.stringify(permissionsForRole("owner")),
         now,
       ),
       ...DEFAULT_BUSINESS_AGENTS.map(([key, name], index) =>

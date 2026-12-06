@@ -1370,7 +1370,8 @@ tenant-owned table carries `business_id`:
 | `audit_log` | security and admin events | optional business |
 
 The migrations are `0001_multitenant.sql`, `0002_onboarding.sql`,
-`0003_business_memory.sql` and `0004_workflow_runs.sql`. The frontend never
+`0003_business_memory.sql`, `0004_workflow_runs.sql` and
+`0005_legacy_knowledge_permissions.sql`. The frontend never
 receives SQL credentials or direct database access. The Worker binds D1 as `DB`.
 
 ---
@@ -1425,7 +1426,10 @@ workspace's Sites list, so publication from here is not possible. See
 - No email verification, password reset or invitation consent flow.
 - Rate limits are isolate-local and reset on isolate recycling.
 - AI telemetry is isolate-local; durable usage is stored per business in D1.
-- Workflows and integrations have schema tables but no API endpoints yet.
+- Integrations have a schema table but no API endpoints yet.
+- Workflow execution is synchronous: a run makes up to six provider calls in
+  one request. Runs and steps are durable, but a Worker termination mid-run can
+  leave a `running` row that needs manual cleanup.
 - There is no agent enable/disable or configuration endpoint yet; `agents.manage`
   is reserved and Bot City is read-only.
 - There is no generic manual task-creation endpoint and no task-detail endpoint.

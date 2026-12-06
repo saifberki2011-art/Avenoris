@@ -93,8 +93,9 @@ and failure-closed behavior without a D1 binding.
 - Rate limiting is isolate-local memory. Production needs a durable limiter.
 - The platform owner has aggregate business visibility and status management,
   but not account administration or tenant impersonation.
-- Workflows and integrations are tenant-aware schema/read surfaces only;
-  creation and external connectors are not implemented.
+- Workflows are tenant-scoped, owner-managed and execute real AI steps with
+  durable runs and approval pauses. Execution is synchronous, not a background
+  queue. Integrations remain schema-only; external connectors are not implemented.
 - Tasks have no priority/progress columns and activities have no `agent_id`.
 - There is no durable realtime transport; Bot City clients should poll the
   read-only projection conservatively.

@@ -14,7 +14,7 @@ import worker from "./worker.js";
 import { LocalD1 } from "./tenant/local-d1.mjs";
 
 const d1 = new LocalD1();
-for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_business_memory.sql", "0004_workflow_runs.sql"]) {
+for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_business_memory.sql", "0004_workflow_runs.sql", "0005_legacy_knowledge_permissions.sql"]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }
 d1.exec("PRAGMA foreign_keys = ON");

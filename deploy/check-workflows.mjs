@@ -15,6 +15,7 @@ for (const file of [
   "0002_onboarding.sql",
   "0003_business_memory.sql",
   "0004_workflow_runs.sql",
+  "0005_legacy_knowledge_permissions.sql",
 ]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }
@@ -31,13 +32,16 @@ const env = {
 
 let providerCalls = 0;
 let lastProviderBody = null;
+const providerBodies = [];
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (_url, init) => {
   providerCalls += 1;
   try {
     lastProviderBody = JSON.parse(init?.body || "{}");
+    providerBodies.push(lastProviderBody);
   } catch {
     lastProviderBody = null;
+    providerBodies.push(null);
   }
   return new Response(
     JSON.stringify({
@@ -189,6 +193,7 @@ const memory = await request("/api/business/memory", {
 assert(memory.response.status === 201, "workflow tenant knowledge is stored");
 
 const providerBefore = providerCalls;
+const bodyStart = providerBodies.length;
 const runTemplate = await request(
   `/api/business/workflows/${templateWorkflowId}/run`,
   {
@@ -208,6 +213,20 @@ assert(
 assert(
   providerCalls - providerBefore === 3,
   "each workflow step made exactly one real provider call",
+);
+assert(
+  JSON.stringify(providerBodies[bodyStart] || {}).includes("Prepare the January client follow-up."),
+  "workflow input reaches the first provider request",
+);
+assert(
+  JSON.stringify(providerBodies[bodyStart + 1] || {}).includes("Workflow output 1."),
+  "the second step receives the first step's real output",
+);
+assert(
+  ["### Review the client", "### Draft the follow-up", "### Next internal actions"].every((heading) =>
+    runTemplate.payload.run.output.includes(heading),
+  ),
+  "the completed run output contains every step",
 );
 assert(
   JSON.stringify(lastProviderBody || {}).includes("Workflow knowledge"),
@@ -340,6 +359,136 @@ const resumed = await d1
 assert(
   resumed.results.length === 3 && resumed.results.every((row) => row.status === "completed"),
   "approval resume persists every step as completed",
+);
+const resumedRun = await request("/api/business/workflows", { cookie: a.cookie });
+const approvedRunView = resumedRun.payload.runs.find(
+  (run) => run.id === approveRun.payload.workflow.id,
+);
+assert(
+  ["### Collect facts", "### Send customer update", "### Close the loop"].every((heading) =>
+    (approvedRunView?.output || "").includes(heading),
+  ),
+  "the approved step's output is preserved in the final run",
+);
+assert(
+  Boolean(approvedRunView?.workflowName) && approvedRunView.steps.length === 3,
+  "run history exposes the workflow name and all step output",
+);
+
+// Existing memberships predate business knowledge. Simulate one, apply the
+// additive migration, and prove the owner can read and write without a
+// permission widening anywhere else.
+const legacy = await seedTenant({
+  email: "workflow-legacy@avenoris.test",
+  name: "Legacy Owner",
+  businessName: "Legacy Studio",
+  industry: "Professional Services",
+});
+const legacyPermissions = [
+  "overview.read",
+  "agents.read",
+  "agents.manage",
+  "tasks.read",
+  "workflows.read",
+  "activity.read",
+  "team.manage",
+  "settings.manage",
+  "usage.read",
+  "ai.execute",
+];
+await d1
+  .prepare("UPDATE business_memberships SET permissions_json = ? WHERE business_id = ?")
+  .bind(JSON.stringify(legacyPermissions), legacy.businessId)
+  .run();
+const stillBlocked = await request("/api/business/memory", { cookie: legacy.cookie });
+assert(stillBlocked.response.status === 403, "a pre-migration membership is blocked until migrated");
+d1.exec(readFileSync(new URL("./db/migrations/0005_legacy_knowledge_permissions.sql", import.meta.url), "utf8"));
+const legacyRead = await request("/api/business/memory", { cookie: legacy.cookie });
+assert(legacyRead.response.status === 200, "migration restores knowledge reads for existing owners");
+const legacyWrite = await request("/api/business/memory", {
+  method: "POST",
+  cookie: legacy.cookie,
+  csrf: legacy.csrf,
+  body: { title: "Legacy fact", content: "This existing owner can now store knowledge.", kind: "fact" },
+});
+assert(legacyWrite.response.status === 201, "migration restores knowledge writes for existing owners");
+const legacyMe = await request("/api/auth/me", { cookie: legacy.cookie });
+const legacyGranted = legacyMe.payload.activeBusiness?.permissions || [];
+assert(
+  legacyGranted.filter((permission) => permission === "memory.read").length === 1 &&
+    legacyGranted.filter((permission) => permission === "memory.write").length === 1 &&
+    legacyGranted.length === legacyPermissions.length + 2,
+  "the migration adds exactly the two knowledge permissions, without duplicates",
+);
+
+// Platform-owner decisions must resume a workflow run just like a tenant owner.
+await d1
+  .prepare("UPDATE users SET platform_role = 'platform_owner' WHERE id = ?")
+  .bind(a.userId)
+  .run();
+const platformWorkflow = await request("/api/business/workflows", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    name: "Platform approval pipeline",
+    steps: [
+      { agentKey: "research", title: "Gather context", instruction: "Gather the verified context for this internal note." },
+      { agentKey: "support", title: "Send the note", instruction: "Send the approved note to the customer and confirm it." },
+    ],
+  },
+});
+const platformRun = await request(
+  `/api/business/workflows/${platformWorkflow.payload.workflow.id}/run`,
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: {} },
+);
+const platformPause = platformRun.payload.run.steps.find((step) => step.status === "needs_approval");
+const platformDecision = await request(
+  `/api/owner/businesses/${a.businessId}/tasks/${platformPause.taskId}/decision`,
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: { decision: "approve" } },
+);
+assert(platformDecision.response.status === 200, "platform owner can decide a workflow task");
+assert(
+  platformDecision.payload.workflow?.status === "completed",
+  "platform approval resumes and completes the workflow run",
+);
+
+const usageRows = await d1
+  .prepare("SELECT COUNT(*) AS count FROM ai_usage WHERE business_id = ?")
+  .bind(a.businessId)
+  .first();
+assert(
+  usageRows.count === 10,
+  `every provider call, including approval pauses, writes AI usage (${usageRows.count} rows for ${providerCalls} provider calls)`,
+);
+
+// The workflow client key is shared per business, so calls from separate runs
+// consume the same 20/minute tenant bucket.
+const longWorkflow = await request("/api/business/workflows", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    name: "Six step limit check",
+    steps: Array.from({ length: 6 }, (_, index) => ({
+      agentKey: "research",
+      title: `Safe step ${index + 1}`,
+      instruction: `Summarize public information for safe step ${index + 1} without contacting anyone.`,
+    })),
+  },
+});
+const longRunOne = await request(
+  `/api/business/workflows/${longWorkflow.payload.workflow.id}/run`,
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: {} },
+);
+const longRunTwo = await request(
+  `/api/business/workflows/${longWorkflow.payload.workflow.id}/run`,
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: {} },
+);
+assert(longRunOne.payload.run?.status === "completed", "the first long run is within the tenant AI limit");
+assert(
+  longRunTwo.payload.run?.status === "failed" && /Too many AI requests/.test(longRunTwo.payload.run?.error || ""),
+  "separate runs share the tenant AI rate limit",
 );
 
 const unauthorized = await request("/api/business/workflows");

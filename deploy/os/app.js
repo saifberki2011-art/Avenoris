@@ -1117,11 +1117,11 @@ function renderDepartmentsPage() {
           <div class="fact-list" style="margin-top:12px">
             <div class="fact-row"><span>Assigned specialists</span><strong>${members.length}</strong></div>
             <div class="fact-row"><span>Stored tasks</span><strong>${tasks.length}</strong></div>
-            <div class="fact-row"><span>Connected workflows</span><strong>no API</strong></div>
+            <div class="fact-row"><span>Workflow steps</span><strong>${tasks.length ? 'available in Workflows' : 'none yet'}</strong></div>
           </div>
           ${members.length ? `<div class="detail-list" style="margin-top:14px">${members.map((agent) => `<button class="detail-list-row" type="button" data-agent="${esc(agent.id)}"><span>${esc(agent.name)}</span><b>${esc(statusMeta(agent.status).label)}</b></button>`).join('')}</div>` : `<div style="margin-top:14px">${notice('No specialist is provisioned for this department. The structure exists for future staffing.', 'warning')}</div>`}
         </div>`)}
-        ${panel('Boundary', 'read-only', `<div class="panel-body"><p class="section-note">Workflows and integrations have storage tables but no public API yet. No department relationship is invented here.</p></div>`)}
+        ${panel('Boundary', 'read-only', `<div class="panel-body"><p class="section-note">Workflows are a real tenant surface; integrations remain schema-only with no public API. No department relationship is invented here.</p></div>`)}
       </div>
     </div>`;
 }
@@ -1202,16 +1202,18 @@ function workflowCard(workflow, canManage) {
   return `<article class="workflow-card">
     <div class="workflow-card-head"><div><h3>${esc(workflow.name)}</h3><span class="workflow-meta">${steps.length} steps · ${number(workflow.runs || 0)} runs</span></div>${statePill(workflow.status === 'active' ? 'configured' : 'paused', workflow.status)}</div>
     <ol class="workflow-step-list">${steps.map((step) => `<li><span>${esc(step.title)}</span><b>${esc(step.agentKey)}</b></li>`).join('')}</ol>
-    ${canManage ? `<div class="workflow-actions"><button class="button small primary" type="button" data-workflow-run="${esc(workflow.id)}">Run workflow</button><span class="workflow-meta">executes the real AI engine</span></div>` : '<span class="workflow-meta">Owner approval is required to run.</span>'}
+    ${canManage ? `<div class="workflow-actions"><input class="workflow-input" data-workflow-input="${esc(workflow.id)}" maxlength="1000" placeholder="Optional context for this run" aria-label="Context for ${esc(workflow.name)}"><button class="button small primary" type="button" data-workflow-run="${esc(workflow.id)}">Run workflow</button><span class="workflow-meta">executes the real AI engine</span></div>` : '<span class="workflow-meta">Owner approval is required to run.</span>'}
   </article>`;
 }
 
 function workflowRunRow(run) {
   const meta = statusMeta(run.status);
+  const steps = run.steps || [];
   return `<div class="workflow-run">
-    <div class="workflow-run-head"><span class="state ${meta.tone}">${statusDot(run.status)}${esc(meta.label)}</span><span class="workflow-meta">${esc(String(run.createdAt || '').slice(0, 16).replace('T', ' '))}</span></div>
-    <div class="workflow-run-steps">${(run.steps || []).map((step) => `<span class="workflow-chip ${esc(step.status)}" title="${esc(step.error || step.title)}">${esc(step.title)}</span>`).join('')}</div>
+    <div class="workflow-run-head"><span class="state ${meta.tone}">${statusDot(run.status)}${esc(meta.label)}</span><span class="workflow-meta">${esc(run.workflowName || 'Workflow')} · ${esc(String(run.createdAt || '').slice(0, 16).replace('T', ' '))}</span></div>
+    <div class="workflow-run-steps">${steps.map((step) => `<span class="workflow-chip ${esc(step.status)}" title="${esc(step.error || step.title)}">${esc(step.title)}</span>`).join('')}</div>
     ${run.error ? `<p class="workflow-error">${esc(run.error)}</p>` : ''}
+    ${steps.length ? `<details class="workflow-detail"><summary>Run detail</summary>${run.input ? `<p class="workflow-meta">Input: ${esc(short(run.input, 200))}</p>` : ''}${steps.map((step) => `<div class="workflow-step-output"><strong>${esc(step.title)}</strong><span class="state ${statusMeta(step.status).tone}">${esc(statusMeta(step.status).label)}</span>${step.error ? `<p class="workflow-error">${esc(step.error)}</p>` : `<p>${esc(short(step.output || 'No output recorded.', 500))}</p>`}</div>`).join('')}</details>` : ''}
   </div>`;
 }
 
@@ -1256,10 +1258,11 @@ async function installWorkflowTemplate(templateId) {
 
 async function runWorkflow(workflowId) {
   try {
+    const input = document.querySelector(`[data-workflow-input="${workflowId}"]`)?.value.trim() || '';
     const payload = await api(`/api/business/workflows/${encodeURIComponent(workflowId)}/run`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
-      body: JSON.stringify({})
+      body: JSON.stringify({ input })
     });
     const status = payload.run?.status;
     toast(status === 'completed' ? 'Workflow completed.' : status === 'needs_approval' ? 'Workflow paused for approval.' : payload.run?.error || 'Workflow finished with an error.');
@@ -1687,7 +1690,7 @@ const MEMORY_KIND_LABELS = {
   client: 'Client'
 };
 
-function memoryCard(entry) {
+function memoryCard(entry, canWrite = false) {
   return `<article class="memory-card" data-memory-card="${esc(entry.id)}">
     <div class="memory-card-head">
       <span class="state">${statusDot('available')}${esc(MEMORY_KIND_LABELS[entry.kind] || entry.kind)}</span>
@@ -1697,7 +1700,7 @@ function memoryCard(entry) {
     <p class="memory-copy">${esc(entry.content)}</p>
     <div class="memory-foot">
       <span>${esc(String(entry.updatedAt || '').slice(0, 10))}</span>
-      <button class="text-link" type="button" data-memory-delete="${esc(entry.id)}">Remove</button>
+      ${canWrite ? `<button class="text-link" type="button" data-memory-delete="${esc(entry.id)}">Remove</button>` : ''}
     </div>
   </article>`;
 }
@@ -1715,7 +1718,7 @@ function renderMemoryPage() {
       <section class="panel">
         <div class="panel-head"><h2>Knowledge base</h2><span class="panel-meta">server-scoped</span></div>
         <div class="panel-body">
-          ${entries.length ? `<div class="toolbar"><div class="field grow"><label for="memory-search">Filter knowledge</label><input id="memory-search" type="search" placeholder="Search title or content" autocomplete="off"></div></div><div class="memory-list">${entries.map(memoryCard).join('')}</div>` : empty('No knowledge stored yet', canWrite ? 'Add the first verified fact, preference or process. It is stored against this business only and injected into future directives.' : 'The owner has not added any business knowledge yet. Members can read it when it exists.', 'memory')}
+          ${entries.length ? `<div class="toolbar"><div class="field grow"><label for="memory-search">Filter knowledge</label><input id="memory-search" type="search" placeholder="Search title or content" autocomplete="off"></div></div><div class="memory-list">${entries.map((entry) => memoryCard(entry, canWrite)).join('')}</div>` : empty('No knowledge stored yet', canWrite ? 'Add the first verified fact, preference or process. It is stored against this business only and injected into future directives.' : 'The owner has not added any business knowledge yet. Members can read it when it exists.', 'memory')}
         </div>
       </section>
       <div class="stack">
