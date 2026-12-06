@@ -4,6 +4,7 @@
    output is ever synthesized locally when the provider is unavailable. */
 
 import { memoryContext, stepContext } from "./context.js";
+import { agentIsEnabled } from "./store.js";
 
 export const MAX_ORCHESTRATOR_GOAL = 2000;
 export const MAX_ORCHESTRATOR_STEPS = 6;
@@ -604,7 +605,7 @@ async function executePlan({
 }) {
   let steps = await store.listOrchestratorSteps(membership.business_id, run.id);
   let agents = await store.listBusinessAgents(membership.business_id);
-  agents = agents.filter((agent) => agent.enabled);
+  agents = agents.filter((agent) => agentIsEnabled(agent));
   const byKey = new Map(agents.map((agent) => [agent.agent_key, agent]));
   let memoryRows = [];
   try {
@@ -877,7 +878,7 @@ export async function startOrchestration({ store, context, membership, goal, opt
   });
 
   const allAgents = await store.listBusinessAgents(membership.business_id);
-  const agents = allAgents.filter((agent) => agent.enabled);
+  const agents = allAgents.filter((agent) => agentIsEnabled(agent));
   if (!agents.length) {
     return failRun({
       store,
@@ -1073,7 +1074,7 @@ export async function retryOrchestrationVerification({
     );
   }
   const agents = (await store.listBusinessAgents(membership.business_id)).filter(
-    (agent) => agent.enabled,
+    (agent) => agentIsEnabled(agent),
   );
   return verifyRun({
     store,

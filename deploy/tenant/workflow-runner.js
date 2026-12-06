@@ -4,6 +4,7 @@
    a sensitive step pauses the run and resumes only after an owner decision. */
 
 import { memoryContext, stepContext } from "./context.js";
+import { agentIsEnabled } from "./store.js";
 
 export const MAX_WORKFLOW_STEPS = 6;
 
@@ -238,7 +239,7 @@ async function executeSteps({
         options,
       });
     }
-    if (!agent.enabled) {
+    if (!agentIsEnabled(agent)) {
       return failRun({
         store,
         run,

@@ -230,26 +230,38 @@ export async function saveN8nConnection({
   if (typeof webhookSecret === "string" && webhookSecret.trim().length > 512) {
     throw new N8nError("N8N_SECRET_INVALID", "The webhook secret is too long.", 400);
   }
+  const existing = await platformStore.getN8nConnection(businessId).catch(() => null);
   const cleanKey = typeof apiKey === "string" ? apiKey.trim() : "";
-  const secret = typeof webhookSecret === "string" && webhookSecret.trim()
-    ? webhookSecret.trim()
-    : base64url(crypto.getRandomValues(new Uint8Array(32)));
-  const health = cleanKey
-    ? await testN8nConnection({ env, baseUrl: normalized, apiKey: cleanKey })
+  const suppliedSecret =
+    typeof webhookSecret === "string" && webhookSecret.trim() ? webhookSecret.trim() : "";
+  /* Never rotate the webhook secret or discard the API key on a plain update.
+     The secret is generated once, when the connection is first created. */
+  const secret = suppliedSecret || base64url(crypto.getRandomValues(new Uint8Array(32)));
+  let keyForCheck = cleanKey;
+  if (!keyForCheck && existing?.api_key_enc) {
+    keyForCheck = (await openJson(env, existing.api_key_enc)).apiKey || "";
+  }
+  const health = keyForCheck
+    ? await testN8nConnection({ env, baseUrl: normalized, apiKey: keyForCheck })
     : {
         verified: false,
         checkedAt: now,
         note: "No API key supplied. Webhook delivery can be configured, but the connection is unverified.",
       };
-  const credentialEnc = cleanKey ? await sealJson(env, { apiKey: cleanKey }) : null;
-  const secretEnc = await sealJson(env, { webhookSecret: secret });
+  const credentialEnc = cleanKey
+    ? await sealJson(env, { apiKey: cleanKey })
+    : existing?.api_key_enc || null;
+  const secretEnc = suppliedSecret
+    ? await sealJson(env, { webhookSecret: secret })
+    : existing?.webhook_secret_enc || (await sealJson(env, { webhookSecret: secret }));
+  const webhookSecretIssued = !existing?.webhook_secret_enc && !suppliedSecret;
   const row = await platformStore.upsertN8nConnection({
     id: crypto.randomUUID(),
     businessId,
     baseUrl: normalized,
     apiKeyEnc: credentialEnc,
     webhookSecretEnc: secretEnc,
-    status: health.verified ? "connected" : "error",
+    status: health.verified ? "connected" : keyForCheck ? "error" : "unverified",
     health,
     lastCheckedAt: health.checkedAt,
     userId,
@@ -262,7 +274,7 @@ export async function saveN8nConnection({
     detail: health.note,
     now,
   });
-  return { connection: view(row, env), webhookSecretIssued: !webhookSecret };
+  return { connection: view(row, env), webhookSecretIssued };
 }
 
 export async function recheckN8nConnection({
@@ -375,7 +387,17 @@ export async function registerN8nWorkflow({
       400,
     );
   }
-  const cleanMode = mode === "api" ? "api" : "webhook";
+  /* n8n's public run endpoint only exists on recent releases, needs the
+     workflow:execute scope and runs up to a named destination node. A signed
+     webhook trigger is the supported, portable path; do not pretend otherwise. */
+  if (mode === "api") {
+    throw new N8nError(
+      "N8N_API_MODE_UNAVAILABLE",
+      "API-run mode is not supported. Import the template with a Webhook trigger and register it in webhook mode.",
+      400,
+    );
+  }
+  const cleanMode = "webhook";
   const cleanRemote = typeof remoteId === "string" ? remoteId.trim().slice(0, 120) : "";
   const cleanPath = typeof webhookPath === "string"
     ? webhookPath.trim().replace(/^\/+/, "").slice(0, 200)
@@ -386,9 +408,6 @@ export async function registerN8nWorkflow({
       "A webhook path is required for webhook mode.",
       400,
     );
-  }
-  if (cleanMode === "api" && !cleanRemote) {
-    throw new N8nError("N8N_REMOTE_ID_REQUIRED", "A remote workflow id is required for API mode.", 400);
   }
   const row = await platformStore.createN8nWorkflow({
     id: crypto.randomUUID(),
@@ -418,7 +437,7 @@ export async function updateN8nWorkflow({ platformStore, businessId, workflowId,
       updates.webhookPath === undefined
         ? undefined
         : String(updates.webhookPath).trim().replace(/^\/+/, "").slice(0, 200),
-    mode: updates.mode === "api" ? "api" : updates.mode === "webhook" ? "webhook" : undefined,
+    mode: updates.mode === "api" ? undefined : updates.mode === "webhook" ? "webhook" : undefined,
     active: updates.active === undefined ? undefined : Boolean(updates.active),
     config: updates.config,
     now,
@@ -528,7 +547,14 @@ export async function executeN8nTrigger({
   });
   let result;
   try {
-    if (workflow.mode === "webhook") {
+    if (workflow.mode !== "webhook") {
+      throw new N8nError(
+        "N8N_API_MODE_UNAVAILABLE",
+        "This workflow was registered for API mode, which is no longer supported. Re-register it with a webhook trigger.",
+        409,
+      );
+    }
+    {
       const url = `${connection.base_url}/webhook/${String(workflow.webhook_path || "").replace(/^\/+/, "")}`;
       const secret = connection.webhook_secret_enc
         ? (await openJson(env, connection.webhook_secret_enc)).webhookSecret
@@ -546,22 +572,6 @@ export async function executeN8nTrigger({
         );
       }
       result = await request(url, { method: "POST", headers, body });
-    } else {
-      if (!connection.api_key_enc) {
-        throw new N8nError("N8N_KEY_MISSING", "API mode needs an n8n API key.", 409);
-      }
-      const { apiKey } = await openJson(env, connection.api_key_enc);
-      result = await request(
-        `${connection.base_url}/api/v1/workflows/${encodeURIComponent(workflow.remote_id || "")}/run`,
-        {
-          method: "POST",
-          headers: {
-            "X-N8N-API-KEY": apiKey,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ workflowData: { payload: requestData.payload || {} } }),
-        },
-      );
     }
   } catch (error) {
     const message = String(error?.message || "n8n trigger failed.").slice(0, 300);

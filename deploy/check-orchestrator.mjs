@@ -19,6 +19,7 @@ for (const file of [
   "0005_legacy_knowledge_permissions.sql",
   "0006_orchestrator.sql",
   "0007_platform.sql",
+  "0008_agent_policy.sql",
 ]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }

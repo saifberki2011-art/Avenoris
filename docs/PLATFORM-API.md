@@ -43,7 +43,13 @@ Limits: 5 MB, text/Markdown/CSV/JSON/HTML/XML/PDF. Files above 1.2 MB require a
 | `POST` | `/api/business/tools/execute` | run a read tool or request approval for a write tool |
 | `GET` | `/api/business/tools/executions` | execution history |
 | `GET` | `/api/business/agents/:key` | agent config + effective tools |
-| `PUT` | `/api/business/agents/:key` | instructions (≤ 2000), tool subset, enabled |
+| `PUT` | `/api/business/agents/:key` | instructions (≤ 2000), tool subset, tenant enable |
+
+The response includes `platformPaused` and `tenantEnabled`. A platform pause
+(`POST /api/owner/businesses/:id/agents/:agentId` with `enabled: false`, platform
+owner only) always wins; a tenant write can never clear it. Instructions are
+injected into the system prompt for direct AI calls, workflow steps and
+orchestrator specialists.
 
 `POST /api/business/tools/execute`
 
@@ -56,7 +62,8 @@ Limits: 5 MB, text/Markdown/CSV/JSON/HTML/XML/PDF. Files above 1.2 MB require a
 Returns `202` with `status: "pending_approval"` and an `approvalTaskId` for a
 write tool. Approving that task through
 `POST /api/business/tasks/:id/decision` executes it; the response includes a
-`tool` object with the real result.
+`tool` object with the real result. `GET /api/business/tools/executions` is the
+history. The product client exposes both from the Integrations screen.
 
 ## n8n
 
@@ -68,7 +75,7 @@ write tool. Approving that task through
 | `POST` | `/api/business/n8n/connection/disconnect` | delete credentials |
 | `GET` | `/api/business/n8n/workflows` | local mappings + templates |
 | `GET` | `/api/business/n8n/workflows/remote` | workflows from n8n |
-| `POST` | `/api/business/n8n/workflows` | register a mapping |
+| `POST` | `/api/business/n8n/workflows` | register a webhook mapping (API mode returns `400`) |
 | `PATCH` | `/api/business/n8n/workflows/:id` | update mapping |
 | `DELETE` | `/api/business/n8n/workflows/:id` | delete mapping |
 | `POST` | `/api/business/n8n/workflows/:id/run` | enqueue a trigger |
@@ -88,6 +95,7 @@ write tool. Approving that task through
 | `POST` | `/api/auth/password` | change password, revoke other sessions |
 | `GET` | `/api/owner/monitoring` | platform totals (platform owner) |
 | `GET` | `/api/owner/jobs` | recent jobs (platform owner) |
+| `POST` | `/api/owner/jobs/pump` | drain due jobs and recover expired leases |
 
 ## Error codes
 
@@ -104,6 +112,8 @@ write tool. Approving that task through
 | `TOOL_DENIED` | 409 | a rejected approval was executed |
 | `N8N_NOT_CONNECTED` | 409 | no n8n connection |
 | `N8N_SIGNATURE_INVALID` | 401 | bad webhook signature |
+| `N8N_API_MODE_UNAVAILABLE` | 400 | API-run mode is not supported; use a webhook trigger |
+| `OBJECT_DELETE_FAILED` | 502 | object storage could not be cleared; deletion was not started |
 | `STORAGE_NOT_CONFIGURED` | 503 | document needs R2 |
 | `RATE_LIMITED` | 429 | durable bucket exhausted |
 

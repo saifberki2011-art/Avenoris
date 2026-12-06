@@ -25,6 +25,7 @@ const required = [
   "deploy/db/migrations/0005_legacy_knowledge_permissions.sql",
   "deploy/db/migrations/0006_orchestrator.sql",
   "deploy/db/migrations/0007_platform.sql",
+  "deploy/db/migrations/0008_agent_policy.sql",
   "deploy/tenant/providers.js",
   "deploy/tenant/platform-store.js",
   "deploy/tenant/platform-routes.js",
@@ -104,6 +105,14 @@ const legacyKnowledgeMigration = readFileSync(
 const orchestratorMigration = readFileSync(
   join(root, "deploy/db/migrations/0006_orchestrator.sql"),
   "utf8",
+);
+const agentPolicyMigration = readFileSync(
+  join(root, "deploy/db/migrations/0008_agent_policy.sql"),
+  "utf8",
+);
+ok(
+  agentPolicyMigration.includes("platform_disabled"),
+  "agent policy migration adds the platform pause flag",
 );
 for (const table of ["orchestrator_runs", "orchestrator_steps", "orchestrator_messages"]) {
   ok(

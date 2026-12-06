@@ -206,6 +206,22 @@ Headers:
 There is no inbound WhatsApp or generic provider webhook yet; only the n8n
 receiver is implemented.
 
+### Connection updates
+
+Saving a connection again with the base URL only keeps the stored API key and
+keeps the existing webhook secret; a secret is generated once, on first
+connection, and is not rotated by an unrelated edit. Supply a new value only
+when you intend to replace it.
+
+### Why there is no API-run mode
+
+n8n's public API run endpoint requires a recent n8n release, the
+`workflow:execute` scope and a destination node, and it does not accept a plain
+business payload the way a webhook does. Avenoris therefore supports webhook
+triggers only and refuses `mode: "api"` with `N8N_API_MODE_UNAVAILABLE` instead
+of pretending the workflow ran. Every template in `deploy/integrations/n8n/`
+starts with a Webhook node.
+
 ### Templates
 
 Importable starting points live in `deploy/integrations/n8n/`:

@@ -59,9 +59,17 @@ assert(
 assert(statusJson.runtime.agents.length === 7, "all seven agents are exposed as safe summaries");
 assert(
   statusJson.runtime.agents.every(
-    (agent) => agent.allowedTools.length === 0 && agent.permissions.length > 0,
+    (agent) =>
+      agent.allowedTools.includes("business.search") &&
+      agent.allowedTools.includes("business.profile") &&
+      agent.permissions.length > 0,
   ),
-  "agents have explicit empty tools and declared permissions",
+  "agents publish their declared tool policy and permissions",
+);
+const researchSummary = statusJson.runtime.agents.find((agent) => agent.id === "research");
+assert(
+  researchSummary && !researchSummary.allowedTools.includes("email.send"),
+  "the runtime status does not grant a write tool to research",
 );
 
 const legacyOff = await execute(

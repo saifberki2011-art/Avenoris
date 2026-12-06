@@ -63,6 +63,18 @@ certification. No penetration test against a live deployment was performed.
    is now closed as `failed` and the execution records the error.
 8. **Provider outages killed a run outright.** Added a provider chain with
    per-provider retries (configurable, default one) and recorded attempts.
+9. **A tenant could undo a platform agent pause.** Added
+   `agents.platform_disabled`; the platform toggle writes it and every read path
+   (direct AI, workflow, orchestrator, tools, Bot City) treats it as final.
+10. **Tenant agent instructions were stored but never used.** They are now
+    loaded in `executeBusinessAi` and applied to all three execution paths.
+11. **Saving an n8n connection rotated its webhook secret and dropped health.**
+    The secret and API key now persist across an unrelated update.
+12. **The document list returned full extracted text.** List responses now carry
+    metadata only; extraction stays server-side for retrieval.
+13. **Export and deletion were incomplete.** Export now includes workflow run
+    history and strips every `*_enc`/`api_key` column; deletion removes R2
+    objects and runs the database cascade as one D1 batch.
 
 ## Residual risks
 
@@ -102,13 +114,14 @@ reviewed.
 
 ## Verification
 
-- `bun run check:platform` — 109 checks covering provider chain and fallback,
+- `bun run check:platform` — 124 checks covering provider chain and fallback,
   retries, cost, encryption, document extraction (including compressed PDF),
   document isolation, OAuth state/PKCE/callback/refresh, API-key health,
   credential secrecy, n8n connection/mapping/trigger/webhook signature/replay,
-  tool policy, approval execution and denial, idempotency, job lease recovery,
+  tool policy, platform-pause precedence, tenant instructions in the provider
+  prompt, approval execution and denial, idempotency, job lease recovery,
   monitoring, session revocation, password change, export sanitization and
-  tenant deletion.
+  tenant deletion including object storage.
 - `bun run check:tenant` — 128 checks for the preserved auth/tenant surface.
 - All provider, mail, CRM, OAuth and n8n calls were mocked. No live external
   service was contacted in any automated check.

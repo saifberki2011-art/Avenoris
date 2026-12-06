@@ -48,7 +48,9 @@ remains available only in the backup described below.
   HMAC-signed inbound webhooks with replay protection, execution tracking and
   importable workflow templates. No hardcoded n8n workflow IDs.
 - Durable background jobs in D1 with leases, retries, attempt limits and
-  recovery of expired leases, drained by `scheduled()` and `waitUntil`.
+  recovery of expired leases, drained by `scheduled()`/`waitUntil` and by an
+  owner-only `POST /api/owner/jobs/pump`. A Cron Trigger must be configured on
+  the host; the repository does not assume one is active.
 - Gated onboarding: a public request creates no account or workspace; a
   platform owner approves it, and a single-use invitation activates the tenant
   and creates the customer owner account.
@@ -211,7 +213,7 @@ bun run check:onboarding # public request, approval, invitation, surface and iso
 bun run check:tenant    # 128 tenant, auth, knowledge, approval and isolation checks
 bun run check:workflows # 53 workflow execution, chaining, concurrency, stale-run and approval checks
 bun run check:orchestrator # 58 planner, delegation, retry, verification, recovery, approval and isolation checks
-bun run check:platform  # 109 provider-chain, document, integration, n8n, tool, job, monitoring and account checks
+bun run check:platform  # 124 provider-chain, document, integration, n8n, tool, job, agent-policy and account checks
 bun run check:ai        # 80 AI engine, provider adapter, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
 bun run build           # bundles the backend Worker graph to build/worker.js
@@ -257,7 +259,7 @@ deploy/
   tenant/platform-routes.js platform, owner and public webhook/OAuth routes
   tenant/local-d1.mjs       shared local SQLite D1 adapter (dev/tests only)
   empty-assets/             legacy sentinel, no longer used by the manifest
-  db/migrations/            0001 schema through 0006, plus 0007 platform tables
+  db/migrations/            0001 schema through 0007 platform tables, plus 0008 agent policy
   integrations/n8n/         six importable n8n workflow templates (JSON)
   check-onboarding.mjs      end-to-end onboarding and access-boundary checks
   check-tenant.mjs          tenant/auth/API integration checks

@@ -40,9 +40,11 @@ Never put any of these in `deploy/os` or `deploy/public`.
 | `0005_legacy_knowledge_permissions.sql` | legacy knowledge grants |
 | `0006_orchestrator.sql` | orchestrator runs, steps, messages, usage attribution |
 | `0007_platform.sql` | documents, integration credentials, n8n, tools, jobs, errors, cost |
+| `0008_agent_policy.sql` | `agents.platform_disabled` so a platform pause beats a tenant enable |
 
 Apply them in order. `0007` is additive: it adds columns to `ai_usage` and
-`integrations` and creates new tables.
+`integrations` and creates new tables. `0008` adds one non-null column with a
+default, so it is safe on existing rows.
 
 ```bash
 # remote D1, with authorization
@@ -72,18 +74,24 @@ crons = ["*/5 * * * *"]
    `GET /api/business/monitoring`.
 
 If the host does not invoke `scheduled()`, jobs still run through `waitUntil`
-from the request that enqueues them; a periodic external trigger should be added
-later to drain jobs after a restart.
+from the request that enqueues them, and the owner pump endpoint above can drain
+anything left behind. The cron line is not in `sites.manifest.json`; configure
+it on the host when `scheduled()` is supported.
 
 ## Background jobs
 
 - Table: `background_jobs`.
-- Kinds: `n8n.trigger`, `document.process` (enqueued by the helper; uploads
-  currently process synchronously), `tool.execute`.
+- Kind: `n8n.trigger`. Documents and approved tools execute inside their own
+  request; they are not queued.
 - Claim: one row at a time, `status = running`, `lease_until = now + 2 min`.
 - Retry: up to `max_attempts` (3 for n8n), with a growing delay.
 - Recovery: an expired lease is requeued by `runDueJobs`; after the last attempt
   the job is `failed` and an `error_events` row is written.
+- Producers: the n8n run route drains with `waitUntil`. A Cron Trigger is the
+  reliable drain; when the host does not run `scheduled()` or the trigger was
+  never configured, a platform owner can drain manually with
+  `POST /api/owner/jobs/pump` (CSRF required). That call also recovers an
+  expired lease, so no job can stay `running` forever.
 
 Manual inspection:
 
@@ -126,6 +134,8 @@ bunx wrangler d1 export <database> --remote --output=backup-$(date +%F).sql
 - `GET /api/business/errors` — sanitized stored errors.
 - `GET /api/owner/monitoring` — platform totals (platform owner only).
 - `GET /api/owner/jobs` — recent jobs across tenants (platform owner only).
+- `POST /api/owner/jobs/pump` — drain due jobs and recover expired leases
+  (platform owner, CSRF). Use it when a host has no cron trigger.
 - Structured logs are single-line JSON on stdout; route them to the host's log
   drain. They never contain prompts, document text, cookies or tokens.
 

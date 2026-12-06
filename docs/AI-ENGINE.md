@@ -17,10 +17,16 @@ endpoints are in [`PLATFORM-API.md`](./PLATFORM-API.md).
   started.
 - Per-provider server-side model allowlists and shared output/input limits.
 - Provider selection from `AI_PROVIDER` plus an ordered
-  `AI_FALLBACK_PROVIDERS` chain. A fallback is attempted only for retryable
-  failures (timeout, 429, 5xx, network); a 4xx contract error is not retried
-  against every provider. All attempts are recorded in
-  `ai_usage.provider_attempts_json`.
+  `AI_FALLBACK_PROVIDERS` chain. A retryable failure (timeout, 429, 5xx,
+  network) is retried on the same provider up to `AI_RETRY_PER_PROVIDER`, then
+  the next configured provider is tried. A non-retryable 4xx stops retries on
+  that provider and moves on, because the rejection can be provider-specific.
+  All attempts are recorded in `ai_usage.provider_attempts_json`.
+- Tenant agent configuration is loaded once, inside `executeBusinessAi`, so the
+  direct AI route, workflow steps and orchestrator specialists all receive the
+  same 2,000-character owner instructions and the same platform-disable check.
+  Instructions are appended as scoped guidance; they cannot grant tools, bypass
+  approval or replace the platform system prompt.
 - Bounded retry per provider (`AI_RETRY_PER_PROVIDER`, 0–3), one total timeout
   budget per attempt, response shape validation, and a normalized error code.
 - Cost metering in `ai_usage.cost_micros` with a `cost_basis` label. Cost is

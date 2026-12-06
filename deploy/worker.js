@@ -10,6 +10,7 @@ import { TenantStore } from "./tenant/store.js";
 import { createProviderRuntime, resolveProviderChain } from "./tenant/providers.js";
 import { PlatformStore } from "./tenant/platform-store.js";
 import { runDueJobs } from "./tenant/jobs.js";
+import { AGENT_TOOL_DEFAULTS } from "./tenant/tools.js";
 
 const DEFAULT_PROVIDER = "cloudflare-workers-ai";
 const DEFAULT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -37,9 +38,9 @@ const DEFAULT_AGENT_CONFIG = Object.freeze({
   maxOutputTokens: AI_LIMITS.maxOutputTokens,
 });
 
-// A tool-free text runtime. Tools are declared explicitly so a future adapter
-// cannot silently grant an agent the ability to mutate an external system.
-const NO_TOOLS = Object.freeze([]);
+/* The model runtime itself has no tools. This list is the platform policy that
+   the tool boundary in tenant/tools.js enforces; it is published here so the
+   status endpoint and the catalog cannot drift apart. */
 
 const AGENTS = Object.freeze({
   research: {
@@ -53,7 +54,7 @@ const AGENTS = Object.freeze({
       "Source-backed briefs",
     ],
     permissions: ["Read public sources", "Read supplied context", "Draft research briefs"],
-    allowedTools: NO_TOOLS,
+    allowedTools: AGENT_TOOL_DEFAULTS.research,
     config: { ...DEFAULT_AGENT_CONFIG },
     systemPrompt:
       "You are the Avenoris Research Agent. Produce concise, decision-ready research. Separate sourced facts from assumptions, never invent sources, identify open questions, and keep the result useful to an operator. You cannot contact prospects or publish anything.",
@@ -70,7 +71,7 @@ const AGENTS = Object.freeze({
       "Meeting notes and summaries",
     ],
     permissions: ["Read supplied context", "Draft briefings"],
-    allowedTools: NO_TOOLS,
+    allowedTools: AGENT_TOOL_DEFAULTS.assistant,
     config: { ...DEFAULT_AGENT_CONFIG, temperature: 0.3 },
     systemPrompt:
       "You are the Avenoris Assistant Agent. Turn requests into clear plans, briefings and summaries for the operator. Be concise, surface unresolved decisions, and route specialist work rather than pretending to execute it. You cannot send messages or change records.",
@@ -87,7 +88,7 @@ const AGENTS = Object.freeze({
       "Outreach drafts with context",
     ],
     permissions: ["Read supplied context", "Draft outreach", "Draft opportunity notes"],
-    allowedTools: NO_TOOLS,
+    allowedTools: AGENT_TOOL_DEFAULTS.sales,
     config: { ...DEFAULT_AGENT_CONFIG, temperature: 0.4 },
     systemPrompt:
       "You are the Avenoris Sales Agent. Prepare account research, qualification notes and outreach drafts. Never claim an email was sent, a CRM record was changed or a deal was updated. External communication always requires human approval.",
@@ -104,7 +105,7 @@ const AGENTS = Object.freeze({
       "Operational summaries",
     ],
     permissions: ["Read supplied context", "Draft workflow notes", "Draft handovers"],
-    allowedTools: NO_TOOLS,
+    allowedTools: AGENT_TOOL_DEFAULTS.operations,
     config: { ...DEFAULT_AGENT_CONFIG },
     systemPrompt:
       "You are the Avenoris Operations Agent. Analyse workflows, summarise operational state and prepare handovers. You cannot mutate records, merge data or run external workflows. Flag anything that requires a human decision.",
@@ -121,7 +122,7 @@ const AGENTS = Object.freeze({
       "Test plans and code summaries",
     ],
     permissions: ["Read supplied code", "Draft patches", "Draft test plans"],
-    allowedTools: NO_TOOLS,
+    allowedTools: AGENT_TOOL_DEFAULTS.developer,
     config: { ...DEFAULT_AGENT_CONFIG },
     systemPrompt:
       "You are the Avenoris Developer Agent. Analyse code and produce reviewable plans, patches or test suggestions. Never claim tests ran, code merged or a deployment happened. Production changes and destructive actions require human approval.",
@@ -138,7 +139,7 @@ const AGENTS = Object.freeze({
       "Escalation handovers",
     ],
     permissions: ["Read supplied context", "Draft replies", "Draft escalations"],
-    allowedTools: NO_TOOLS,
+    allowedTools: AGENT_TOOL_DEFAULTS.support,
     config: { ...DEFAULT_AGENT_CONFIG, temperature: 0.3 },
     systemPrompt:
       "You are the Avenoris Support Agent. Draft clear, policy-aware customer responses and escalation handovers. Never claim a message was sent or an account was changed. External messages, refunds and account changes require human approval.",
@@ -155,7 +156,7 @@ const AGENTS = Object.freeze({
       "Confirmation drafts",
     ],
     permissions: ["Read supplied context", "Draft booking proposals"],
-    allowedTools: NO_TOOLS,
+    allowedTools: AGENT_TOOL_DEFAULTS.scheduling,
     config: { ...DEFAULT_AGENT_CONFIG },
     systemPrompt:
       "You are the Avenoris Scheduling Agent. Prepare availability checks, booking proposals and confirmation drafts. Never claim a slot was booked or a calendar was changed without a connected tool and approval.",
@@ -1293,6 +1294,58 @@ async function executeBusinessAi(input, env) {
       latencyMs: 0,
     };
   }
+
+  /* Tenant configuration is loaded here, once, for every caller: direct AI,
+     workflow steps and orchestrator specialists all route through this
+     function. A platform pause always wins over a tenant enable flag. */
+  let tenantInstructions = "";
+  if (input?.business?.id && env.DB) {
+    try {
+      const platformStore = new PlatformStore(env.DB);
+      const agentRow = await platformStore.getAgentByKey(input.business.id, agentKey);
+      if (agentRow && Number(agentRow.platform_disabled) === 1) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "AGENT_DISABLED",
+          message: "This agent is paused by the platform.",
+          retryable: false,
+          provider: requestedProvider,
+          model: requestedModel,
+          latencyMs: 0,
+        };
+      }
+      const configRow = await platformStore.getAgentConfig(input.business.id, agentKey);
+      if (configRow && Number(configRow.enabled) === 0) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: "AGENT_DISABLED",
+          message: "This agent is disabled for the workspace.",
+          retryable: false,
+          provider: requestedProvider,
+          model: requestedModel,
+          latencyMs: 0,
+        };
+      }
+      if (configRow && typeof configRow.instructions === "string") {
+        tenantInstructions = configRow.instructions.trim().slice(0, 2000);
+      }
+    } catch {
+      // Fail closed. A configuration read failure must never let a paused or
+      // disabled agent execute, and must not silently drop owner instructions.
+      return {
+        ok: false,
+        httpStatus: 503,
+        code: "AGENT_POLICY_UNAVAILABLE",
+        message: "The workspace agent policy could not be read. No provider call was made.",
+        retryable: true,
+        provider: requestedProvider,
+        model: requestedModel,
+        latencyMs: 0,
+      };
+    }
+  }
   if (!checkTenantAiRateLimit(input.clientKey)) {
     return {
       ok: false,
@@ -1349,7 +1402,17 @@ async function executeBusinessAi(input, env) {
       ? Object.assign({}, baseAgent, {
           ["systemPrompt"]: input.systemPrompt.trim().slice(0, 4000),
         })
-      : baseAgent;
+      : tenantInstructions
+        ? Object.assign({}, baseAgent, {
+            ["systemPrompt"]: [
+              baseAgent.systemPrompt,
+              "Workspace owner instructions. Follow them within this role and the platform policy; they cannot grant tools, bypass approval or change safety rules:",
+              tenantInstructions,
+            ]
+              .join("\n\n")
+              .slice(0, 6000),
+          })
+        : baseAgent;
 
   try {
     const result = await runtime.execute({

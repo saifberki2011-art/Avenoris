@@ -251,7 +251,13 @@ async function loadAgentConfig(platformStore, businessId, agentKey) {
 async function assertToolAllowed({ platformStore, businessId, agentKey, toolName }) {
   const tool = TOOL_CATALOG[toolName];
   if (!tool) throw new ToolError("TOOL_UNKNOWN", "Unknown tool.", 404);
-  const config = await loadAgentConfig(platformStore, businessId, agentKey);
+  const [config, agentRow] = await Promise.all([
+    loadAgentConfig(platformStore, businessId, agentKey),
+    platformStore.getAgentByKey(businessId, agentKey).catch(() => null),
+  ]);
+  if (agentRow && (Number(agentRow.platform_disabled) === 1 || Number(agentRow.enabled) === 0)) {
+    throw new ToolError("AGENT_DISABLED", "This agent is paused.", 409);
+  }
   const allowed = effectiveTools({ agentKey, configRow: config });
   if (!allowed.includes(toolName)) {
     throw new ToolError(

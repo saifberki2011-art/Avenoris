@@ -1,6 +1,8 @@
 /* Read-only Bot City projection built exclusively from stored tenant data.
    It never moves agents, invents progress or exposes prompts/provider secrets. */
 
+import { agentIsEnabled } from "./store.js";
+
 function agentCatalogById(options) {
   if (typeof options.getAgentCatalog !== "function") return new Map();
   const catalog = options.getAgentCatalog();
@@ -48,7 +50,8 @@ export async function buildBotCityProjection(store, membership, options) {
   const agentsPayload = agents.map((agent) => {
     const agentTasks = tasks.filter((task) => task.agent_id === agent.id);
     const profile = catalog.get(agent.agent_key) ?? {};
-    const effectiveEnabled = Boolean(agent.enabled) && profile.enabled !== false;
+    const platformPaused = Number(agent.platform_disabled || 0) === 1;
+    const effectiveEnabled = agentIsEnabled(agent) && profile.enabled !== false;
     const approvalTask = agentTasks.find((task) => task.status === "needs_approval");
     const activeTask =
       approvalTask ??
@@ -64,6 +67,7 @@ export async function buildBotCityProjection(store, membership, options) {
       role: profile.role ?? null,
       enabled: effectiveEnabled,
       storedEnabled: Boolean(agent.enabled),
+      platformPaused,
       policyDisabled: profile.policyDisabled === true,
       status: botCityStatus(effectiveEnabled, agentTasks),
       available: effectiveEnabled,

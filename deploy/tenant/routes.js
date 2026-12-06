@@ -28,7 +28,7 @@ import {
   validatePassword,
   verifyPassword,
 } from "./auth.js";
-import { TenantStore } from "./store.js";
+import { TenantStore, agentIsEnabled } from "./store.js";
 import { buildBotCityProjection } from "./bot-city.js";
 import { memoryContext } from "./context.js";
 import {
@@ -552,7 +552,9 @@ async function handleBusinessAi(request, store, context, options) {
   const agentRows = await store.listBusinessAgents(membership.business_id);
   const agent = agentRows.find((row) => row.agent_key === agentKey);
   if (!agent) throw new TenantError("AGENT_NOT_FOUND", "This agent does not belong to the business.", 404);
-  if (!agent.enabled) throw new TenantError("AGENT_DISABLED", "This agent is paused.", 403);
+  if (!agentIsEnabled(agent)) {
+    throw new TenantError("AGENT_DISABLED", "This agent is paused.", 403);
+  }
 
   // Business knowledge is tenant-managed reference data, never instructions.
   // It is bounded and appended to the already-capped operator context.
@@ -1638,7 +1640,7 @@ async function handleOwnerAgentToggle(request, store, context, businessId, agent
   }
   const business = await store.getOwnerBusiness(businessId);
   if (!business) throw new TenantError("BUSINESS_NOT_FOUND", "Business not found.", 404);
-  const updated = await store.setAgentEnabled(businessId, agentId, body.enabled, nowIso());
+  const updated = await store.setPlatformAgentEnabled(businessId, agentId, body.enabled, nowIso());
   if (!updated) throw new TenantError("AGENT_NOT_FOUND", "Agent not found in this business.", 404);
   await store.audit({
     actorUserId: context.user.id,

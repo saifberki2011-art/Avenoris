@@ -13,6 +13,12 @@ export const DEFAULT_BUSINESS_AGENTS = Object.freeze([
   ["scheduling", "Scheduling Agent"],
 ]);
 
+/* Effective agent state: a tenant can enable an agent, but a platform pause is
+   absolute and is never cleared by a tenant write. */
+export function agentIsEnabled(agent) {
+  return Boolean(agent?.enabled) && Number(agent?.platform_disabled || 0) === 0;
+}
+
 export class TenantStore {
   constructor(db) {
     this.db = db;
@@ -526,7 +532,7 @@ export class TenantStore {
 
   async listBusinessAgents(businessId) {
     return this.all(
-      `SELECT id, agent_key, name, enabled, config_json, created_at
+      `SELECT id, agent_key, name, enabled, platform_disabled, config_json, created_at
          FROM agents WHERE business_id = ? ORDER BY name ASC`,
       businessId,
     );
@@ -1572,6 +1578,19 @@ export class TenantStore {
     const result = await this.run(
       "UPDATE agents SET enabled = ? WHERE id = ? AND business_id = ?",
       enabled ? 1 : 0,
+      agentId,
+      businessId,
+    );
+    return Number(result?.meta?.changes ?? 0) > 0;
+  }
+
+  /* Platform pause is separate from the tenant's own enable flag. Only the
+     platform owner path writes platform_disabled; a tenant PUT cannot clear it. */
+  async setPlatformAgentEnabled(businessId, agentId, enabled, now) {
+    const result = await this.run(
+      "UPDATE agents SET enabled = ?, platform_disabled = ? WHERE id = ? AND business_id = ?",
+      enabled ? 1 : 0,
+      enabled ? 0 : 1,
       agentId,
       businessId,
     );

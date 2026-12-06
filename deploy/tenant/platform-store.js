@@ -123,6 +123,22 @@ export class PlatformStore {
     return this.getDocument(businessId, id);
   }
 
+  async getAgentByKey(businessId, agentKey) {
+    return this.first(
+      "SELECT * FROM agents WHERE business_id = ? AND agent_key = ? LIMIT 1",
+      businessId,
+      agentKey,
+    );
+  }
+
+  async listDocumentStorageKeys(businessId) {
+    const rows = await this.all(
+      "SELECT storage_key FROM documents WHERE business_id = ? AND storage = 'r2' AND storage_key IS NOT NULL",
+      businessId,
+    );
+    return rows.map((row) => row.storage_key).filter(Boolean);
+  }
+
   async getDocument(businessId, documentId) {
     return this.first(
       "SELECT * FROM documents WHERE business_id = ? AND id = ? LIMIT 1",
@@ -133,7 +149,7 @@ export class PlatformStore {
 
   async listDocuments(businessId, limit = 50) {
     return this.all(
-      `SELECT id, name, mime_type, size_bytes, storage, status, text_chars, extraction, error, created_at, updated_at
+      `SELECT id, name, mime_type, size_bytes, storage, status, text_chars, error, created_at, updated_at
          FROM documents WHERE business_id = ? ORDER BY created_at DESC LIMIT ?`,
       businessId,
       Math.min(Math.max(Number(limit) || 50, 1), 100),
@@ -1032,6 +1048,8 @@ export class PlatformStore {
       "orchestrator_runs",
       "orchestrator_steps",
       "orchestrator_messages",
+      "workflow_runs",
+      "workflow_run_steps",
       "ai_usage",
       "audit_log",
       "background_jobs",
@@ -1081,9 +1099,11 @@ export class PlatformStore {
       "DELETE FROM sessions WHERE active_business_id = ?",
       "DELETE FROM businesses WHERE id = ?",
     ];
-    for (const sql of statements) {
-      await this.run(sql, businessId);
-    }
+    /* D1 batch is transactional on the remote platform and on the local
+       adapter, so a mid-way failure cannot leave a half-deleted tenant. */
+    await this.db.batch(
+      statements.map((sql) => this.db.prepare(sql).bind(businessId)),
+    );
   }
 
   async businessOwnerCount(businessId) {

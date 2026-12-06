@@ -542,7 +542,7 @@ async function loadWorkspace() {
       api('/api/business/ai/status'),
       optional('/api/health')
     ]);
-    const [usage, team, memory, workflows, orchestrations, integrations, documents, tools, monitoring, n8n, errors, owner, ownerAudit, ownerRequests] = await Promise.all([
+    const [usage, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, n8n, errors, owner, ownerAudit, ownerRequests] = await Promise.all([
       optional('/api/business/ai-usage'),
       optional('/api/business/team'),
       optional('/api/business/memory'),
@@ -551,6 +551,7 @@ async function loadWorkspace() {
       optional('/api/business/integrations'),
       optional('/api/business/documents'),
       optional('/api/business/tools'),
+      optional('/api/business/tools/executions'),
       optional('/api/business/monitoring'),
       optional('/api/business/n8n'),
       optional('/api/business/errors'),
@@ -559,7 +560,7 @@ async function loadWorkspace() {
       isPlatformOwner() ? optional('/api/owner/requests') : Promise.resolve(null)
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, memory, workflows, orchestrations, integrations, documents, tools, monitoring, n8n, errors, owner, ownerRequests };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, n8n, errors, owner, ownerRequests };
     state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
@@ -810,7 +811,7 @@ function renderCommand() {
       ? (ai.reason || 'The AI provider is not configured on this Worker.')
       : !enabled.length
         ? 'No specialist is enabled by server policy.'
-        : 'Sensitive external actions are held for a human decision. The runtime has no external tools.';
+        : 'Sensitive external actions are held for a human decision. The model itself has no tools; approved tool calls run at a separate boundary.';
 
   $('#view').innerHTML = `
     ${pageHead(`Workspace / ${business.name}`, 'Mission control', `${business.industry} · ${overview.membership?.role || 'member'} workspace · ${business.slug}`, `
@@ -955,7 +956,7 @@ function renderAgentCenter() {
       }).join('')}
     </div>
     <div id="agent-empty" hidden>${empty('No specialist matches', 'Change the search, status or department filter.', 'search')}</div>
-    <p class="section-note" style="margin-top:12px">Agent management is read-only. The backend exposes no enable, disable or configuration endpoint.</p>`;
+    <p class="section-note" style="margin-top:12px">Open a specialist to edit tenant instructions, narrow its tool permissions or pause it. A platform pause always wins over a tenant enable.</p>`;
   applyAgentFilters();
 }
 
@@ -1099,7 +1100,7 @@ function renderCityPage() {
           <div class="fact-row"><span>Task progress</span><strong>not measured</strong></div>
           <div class="fact-row"><span>Agent activity events</span><strong>not stored</strong></div>
           <div class="fact-row"><span>Movement and conversations</span><strong>not exposed</strong></div>
-          <div class="fact-row"><span>Agent management</span><strong>no endpoint</strong></div>
+          <div class="fact-row"><span>Agent configuration</span><strong>tenant inspector</strong></div>
         </div>
         <p class="section-note" style="margin-top:12px">Bot City is a read-only projection of stored agent and task state. The floor plan is information design, not a live simulation.</p>
       </div>`)}
@@ -1136,7 +1137,7 @@ function renderDepartmentsPage() {
           </div>
           ${members.length ? `<div class="detail-list" style="margin-top:14px">${members.map((agent) => `<button class="detail-list-row" type="button" data-agent="${esc(agent.id)}"><span>${esc(agent.name)}</span><b>${esc(statusMeta(agent.status).label)}</b></button>`).join('')}</div>` : `<div style="margin-top:14px">${notice('No specialist is provisioned for this department. The structure exists for future staffing.', 'warning')}</div>`}
         </div>`)}
-        ${panel('Boundary', 'read-only', `<div class="panel-body"><p class="section-note">Workflows are a real tenant surface; integrations remain schema-only with no public API. No department relationship is invented here.</p></div>`)}
+        ${panel('Boundary', 'stored state', `<div class="panel-body"><p class="section-note">Workflows, integrations, n8n and tools are real tenant surfaces. An external connection appears only after the provider answers a health check; no department relationship is invented here.</p></div>`)}
       </div>
     </div>`;
 }
@@ -1475,6 +1476,12 @@ function renderIntegrationsPage() {
   const chain = ai.chain || [];
   const n8n = state.data.n8n && !state.data.n8n.__unavailable ? state.data.n8n : null;
   const connected = connections.filter((row) => row.status === 'connected').length;
+  const toolsEnvelope = state.data.tools && !state.data.tools.__unavailable ? state.data.tools : null;
+  const toolCatalog = toolsEnvelope?.tools || [];
+  const toolAgents = toolsEnvelope?.agents || [];
+  const toolExecutions = (state.data.toolExecutions && !state.data.toolExecutions.__unavailable
+    ? state.data.toolExecutions.executions
+    : []) || [];
 
   $('#view').innerHTML = `
     ${pageHead('Workspace / Connections', 'Integrations', 'Real connection state, encrypted credentials and a health check per provider. Nothing is marked connected until the provider answers.', `<span class="head-meta">${connected} connected · ${connections.length} configured</span>`)}
@@ -1491,6 +1498,20 @@ function renderIntegrationsPage() {
     <section class="section">
       <div class="section-head"><div><h2 class="section-title">Provider connections</h2><p class="section-note">OAuth tokens and API keys are encrypted with the server key before storage.</p></div><span class="head-meta">${catalog.length} providers</span></div>
       <div class="integration-grid">${catalog.map((entry) => integrationCard(entry, byProvider.get(entry.id))).join('') || '<div class="small-empty">No provider catalog returned.</div>'}</div>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Tool execution</h2><p class="section-note">Read tools run immediately. A write tool is parked as pending approval and runs exactly once after an owner decision.</p></div><span class="head-meta">${toolCatalog.length} tools</span></div>
+      <form id="tool-run-form" class="panel"><div class="panel-body stack" style="gap:12px">
+        <div class="form-row">
+          <label class="field grow"><span>Agent</span><select name="agentKey" required>${toolAgents.map((agent) => `<option value="${esc(agent.key)}">${esc(agent.name)}</option>`).join('')}</select></label>
+          <label class="field grow"><span>Tool</span><select name="toolName" required>${toolCatalog.map((tool) => `<option value="${esc(tool.name)}">${esc(tool.label)} · ${esc(tool.risk)}</option>`).join('')}</select></label>
+        </div>
+        <label class="field"><span>Input (JSON)</span><textarea name="input" rows="3" placeholder='{"query": "refund policy"}'>{}</textarea></label>
+        <div class="form-actions"><button class="button primary" type="submit">Run tool</button><span class="panel-meta">The server enforces agent permission, tenant scope and approval.</span></div>
+      </div></form>
+      <div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>Tool</th><th>Agent</th><th>Status</th><th>Attempts</th><th>Created</th><th>Error</th></tr></thead><tbody>
+        ${toolExecutions.map((row) => `<tr><td>${esc(row.tool)}</td><td>${esc(row.agentKey)}</td><td>${statusPill(row.status)}</td><td>${number(row.attempts)}</td><td>${esc(timeFormat.format(new Date(row.createdAt)))}</td><td>${esc(short(row.error || '—', 60))}</td></tr>`).join('') || '<tr><td colspan="6"><div class="small-empty">No tool executions yet.</div></td></tr>'}
+      </tbody></table></div>
     </section>
     <section class="section">
       <div class="section-head"><div><h2 class="section-title">n8n</h2><p class="section-note">Workflow automation stays in n8n; Avenoris owns the tenant mapping, approval and execution record.</p></div><span class="head-meta">${n8n?.connection ? esc(n8n.connection.status) : 'not connected'}</span></div>
@@ -1614,9 +1635,9 @@ function renderN8nPage() {
           <label class="field grow"><span>Template</span><select name="templateKey" required>${templates.map((template) => `<option value="${esc(template.key)}">${esc(template.name)}</option>`).join('')}</select></label>
         </div>
         <div class="form-row">
-          <label class="field grow"><span>Webhook path</span><input name="webhookPath" type="text" placeholder="avenoris-email"></label>
-          <label class="field grow"><span>Mode</span><select name="mode"><option value="webhook">Webhook (recommended)</option><option value="api">API run</option></select></label>
+          <label class="field grow"><span>Webhook path</span><input name="webhookPath" type="text" required placeholder="avenoris-email"></label>
         </div>
+        <p class="panel-meta">Register the template in n8n with a Webhook trigger. Avenoris signs every trigger; API-run mode is not offered because it needs a recent n8n release, a destination node and the workflow:execute scope.</p>
         <div class="form-actions"><button class="button primary" type="submit">Register workflow</button><button class="button secondary" type="button" data-n8n-remote>List remote workflows</button></div>
         <div id="n8n-remote-list" class="stack" style="gap:6px"></div>
       </div></form>
@@ -2214,7 +2235,8 @@ function renderAgentDetail(agent) {
       <div class="detail-field"><span>Status</span><strong>${statusDot(agent.status)}${esc(meta.label)}</strong></div>
       <div class="detail-field"><span>Available</span><strong>${agent.available ? 'yes' : 'no'}</strong></div>
       <div class="detail-field"><span>Stored enabled</span><strong>${agent.storedEnabled ? 'yes' : 'no'}</strong></div>
-      <div class="detail-field"><span>Policy paused</span><strong>${agent.policyDisabled ? 'yes' : 'no'}</strong></div>
+              <div class="detail-field"><span>Policy paused</span><strong>${agent.policyDisabled ? 'yes' : 'no'}</strong></div>
+      <div class="detail-field"><span>Platform paused</span><strong>${agent.platformPaused ? 'yes' : 'no'}</strong></div>
       <div class="detail-field"><span>Tasks in window</span><strong>${number(agent.taskCountInWindow)}</strong></div>
       <div class="detail-field"><span>Failures / rejections</span><strong>${number(agent.recentFailedExecutions)} / ${number(agent.recentRejectedApprovals)}</strong></div>
     </div></section>
@@ -2238,6 +2260,7 @@ function renderAgentDetail(agent) {
           <div class="fact-list" style="margin-top:6px">${(toolsAgent?.platformTools || []).map((tool) => `<label class="fact-row"><span><input type="checkbox" name="tools" value="${esc(tool)}" ${(toolsAgent?.allowedTools || []).includes(tool) ? 'checked' : ''}> ${esc(tool)}</span><strong>${(toolsAgent?.allowedTools || []).includes(tool) ? 'allowed' : 'off'}</strong></label>`).join('') || '<div class="fact-row"><span>No tool policy returned</span><strong>read-only</strong></div>'}</div>
         </div>
         <label class="memory-check"><input type="checkbox" name="enabled" ${agent.enabled ? 'checked' : ''}> Agent enabled</label>
+        ${agent.platformPaused ? '<p class="section-note">This specialist is paused by the platform. A workspace owner cannot re-enable it.</p>' : ''}
         <div class="form-actions"><button class="button small primary" type="submit">Save agent</button></div>
       </form>
       <p class="section-note">Tenant instructions are appended server-side. Tool permissions can only be narrowed from the platform policy, and every write tool still requires human approval.</p>
@@ -2749,11 +2772,34 @@ async function registerN8nWorkflow(form) {
       body: JSON.stringify({
         name: form.elements.name?.value || '',
         templateKey: form.elements.templateKey?.value || '',
-        webhookPath: form.elements.webhookPath?.value || '',
-        mode: form.elements.mode?.value || 'webhook'
+        webhookPath: form.elements.webhookPath?.value || ''
       })
     });
     toast('Workflow registered.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function runTool(form) {
+  try {
+    let input = {};
+    const raw = form.elements.input?.value?.trim();
+    if (raw) {
+      try { input = JSON.parse(raw); } catch { throw new Error('Tool input must be valid JSON.'); }
+    }
+    const result = await api('/api/business/tools/execute', {
+      method: 'POST', headers: csrfJson(),
+      body: JSON.stringify({
+        agentKey: form.elements.agentKey?.value || '',
+        tool: form.elements.toolName?.value || '',
+        input
+      })
+    });
+    toast(result.execution?.status === 'pending_approval'
+      ? 'Write tool parked for owner approval.'
+      : `Tool ${result.execution?.status || 'finished'}.`);
     await loadWorkspace();
   } catch (error) {
     toast(error.message);
@@ -2885,6 +2931,7 @@ function init() {
     if (event.target.id === 'agent-config-form') { event.preventDefault(); saveAgentConfig(event.target); }
     if (event.target.id === 'n8n-connection-form') { event.preventDefault(); saveN8nConnection(event.target); }
     if (event.target.id === 'n8n-workflow-form') { event.preventDefault(); registerN8nWorkflow(event.target); }
+    if (event.target.id === 'tool-run-form') { event.preventDefault(); runTool(event.target); }
   });
 
   $('#view').addEventListener('input', (event) => {

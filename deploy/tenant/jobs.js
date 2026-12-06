@@ -7,8 +7,6 @@
    so a killed isolate cannot strand a job permanently. */
 
 import { executeN8nTrigger } from "./n8n.js";
-import { processDocument } from "./documents.js";
-import { executeApprovedTool } from "./tools.js";
 
 const LEASE_MS = 2 * 60 * 1000;
 
@@ -37,23 +35,6 @@ export async function runDueJobs({
           platformStore,
           env,
           executionId: payload.executionId,
-          now: nowIso(),
-        });
-      } else if (job.kind === "document.process") {
-        await processDocument({
-          platformStore,
-          env,
-          businessId: job.business_id,
-          documentId: payload.documentId,
-          now: nowIso(),
-        });
-      } else if (job.kind === "tool.execute") {
-        await executeApprovedTool({
-          platformStore,
-          env,
-          businessId: job.business_id,
-          userId: payload.userId || null,
-          approvalTaskId: payload.approvalTaskId,
           now: nowIso(),
         });
       } else {
@@ -92,30 +73,3 @@ export async function runDueJobs({
   return summary;
 }
 
-export function pumpJobs(ctx, { platformStore, env, limit = 3 } = {}) {
-  if (!ctx || typeof ctx.waitUntil !== "function") return;
-  ctx.waitUntil(
-    runDueJobs({ platformStore, env, limit }).catch((error) => {
-      console.error(
-        JSON.stringify({
-          level: "error",
-          event: "jobs.pump_failed",
-          message: String(error?.message || "unknown"),
-          at: nowIso(),
-        }),
-      );
-    }),
-  );
-}
-
-export async function enqueueDocumentJob({ platformStore, businessId, documentId, now = nowIso() }) {
-  return platformStore.enqueueJob({
-    id: crypto.randomUUID(),
-    businessId,
-    kind: "document.process",
-    payload: { documentId },
-    runAt: now,
-    maxAttempts: 3,
-    now,
-  });
-}

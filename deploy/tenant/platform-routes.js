@@ -137,7 +137,6 @@ function documentView(row) {
     storage: row.storage,
     status: row.status,
     textChars: row.text_chars,
-    extraction: row.extraction,
     error: row.error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -146,10 +145,13 @@ function documentView(row) {
 
 function agentView(agent, config) {
   const platformTools = AGENT_TOOL_DEFAULTS[agent.agent_key] || [];
+  const platformPaused = Number(agent.platform_disabled || 0) === 1;
   return {
     key: agent.agent_key,
     name: agent.name,
-    enabled: Boolean(agent.enabled) && (config ? Number(config.enabled) !== 0 : true),
+    enabled: !platformPaused && Boolean(agent.enabled) && (config ? Number(config.enabled) !== 0 : true),
+    tenantEnabled: Boolean(agent.enabled),
+    platformPaused,
     platformTools,
     allowedTools: effectiveTools({ agentKey: agent.agent_key, configRow: config }),
     instructions: config?.instructions || "",
@@ -160,7 +162,7 @@ function agentView(agent, config) {
 function sanitizeExportRow(row) {
   const clean = {};
   for (const [key, value] of Object.entries(row || {})) {
-    if (/(credential|secret|token|password|_hash|content_b64)/i.test(key)) continue;
+    if (/(credential|secret|token|password|_hash|content_b64|_enc$|api_key)/i.test(key)) continue;
     clean[key] = value;
   }
   return clean;
@@ -299,6 +301,13 @@ export async function handlePlatformTenantRequest(request, env, { store, context
             "SELECT id, business_id, kind, status, attempts, run_at, last_error FROM background_jobs ORDER BY created_at DESC LIMIT 50",
           ),
         });
+      }
+      /* Manual drain for recovery when the deploy has no Cron Trigger. It also
+         requeues an expired lease, so an interrupted job cannot stay stuck. */
+      if (path === "/api/owner/jobs/pump" && method === "POST") {
+        requireCsrf(request, context.session);
+        const summary = await runDueJobs({ platformStore, env, limit: 10 });
+        return json({ ok: true, summary });
       }
       return null;
     }
@@ -618,7 +627,10 @@ export async function handlePlatformTenantRequest(request, env, { store, context
           JSON.stringify({ enabled, tools: selected, instructionsLength: instructions.length }),
           now,
         );
-        return json({ ok: true, agent: agentView(agent, saved) });
+        const refreshed = (await store.listBusinessAgents(businessId)).find(
+          (row) => row.agent_key === agentKey,
+        );
+        return json({ ok: true, agent: agentView(refreshed || agent, saved) });
       }
       return json({ ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use GET or PUT." } }, 405);
     }
@@ -826,6 +838,28 @@ export async function handlePlatformTenantRequest(request, env, { store, context
         JSON.stringify({ name: membership.name, requestedBy: context.user.email }),
         now,
       );
+      /* Remove object-storage files first. If that fails, abort before the
+         database batch so the workspace is never half-deleted. */
+      const storageKeys = await platformStore.listDocumentStorageKeys(businessId);
+      if (storageKeys.length) {
+        if (!env.FILES || typeof env.FILES.delete !== "function") {
+          throw new TenantError(
+            "OBJECT_STORAGE_UNAVAILABLE",
+            "Documents are stored in object storage but no FILES binding is available; deletion was not started.",
+            503,
+          );
+        }
+        for (const key of storageKeys) {
+          const removed = await env.FILES.delete(key).catch(() => false);
+          if (removed === false) {
+            throw new TenantError(
+              "OBJECT_DELETE_FAILED",
+              "A stored document could not be removed from object storage; deletion was not started.",
+              502,
+            );
+          }
+        }
+      }
       await platformStore.deleteBusinessCascade(businessId);
       return json(
         { ok: true, deleted: true },

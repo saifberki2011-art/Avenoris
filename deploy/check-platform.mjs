@@ -26,6 +26,7 @@ const migrations = [
   "0005_legacy_knowledge_permissions.sql",
   "0006_orchestrator.sql",
   "0007_platform.sql",
+  "0008_agent_policy.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrations) {
@@ -510,6 +511,35 @@ assert(
 );
 const n8nRow = await platformStore.getN8nConnection(a.business.id);
 assert(n8nRow.webhook_secret_enc && !n8nRow.webhook_secret_enc.includes("whsec"), "n8n secrets are encrypted");
+const originalSecret = (await openJson(env, n8nRow.webhook_secret_enc)).webhookSecret;
+
+const n8nUpdate = await request("/api/business/n8n/connection", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { baseUrl: "https://n8n.test" },
+});
+assert(n8nUpdate.payload.webhookSecretIssued === false, "updating a connection does not issue a new secret");
+assert(n8nUpdate.payload.connection.status === "connected", "an update without a new key keeps a verified connection");
+const updatedRow = await platformStore.getN8nConnection(a.business.id);
+assert(
+  (await openJson(env, updatedRow.webhook_secret_enc)).webhookSecret === originalSecret,
+  "the webhook secret is stable across an update",
+);
+assert(updatedRow.api_key_enc !== null, "the stored API key survives an update without a new key");
+
+const apiMode = await request("/api/business/n8n/workflows", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    name: "API mode",
+    templateKey: "email-automation",
+    remoteId: "remote-1",
+    mode: "api",
+  },
+});
+assert(apiMode.response.status === 400, "API-run mode is refused instead of pretending to support it");
 
 const remote = await request("/api/business/n8n/workflows/remote", { cookie: a.cookie });
 assert(remote.payload.workflows[0].id === "remote-1", "remote n8n workflows are listed");
@@ -725,6 +755,67 @@ assert(monitoring.payload.monitoring.documents.documents >= 1, "monitoring reads
 assert(monitoring.payload.monitoring.tools.completed >= 1, "monitoring reads stored tool counts");
 assert(monitoring.payload.monitoring.usage.rows >= 1, "monitoring reads stored usage rows");
 
+/* ------------------------------------------- agent policy and instructions */
+
+const documentList = await request("/api/business/documents", { cookie: a.cookie });
+assert(
+  documentList.payload.documents.every((document) => !("extraction" in document)),
+  "the document list does not return full extracted text",
+);
+
+const researchAgent = (await store.listBusinessAgents(a.business.id)).find(
+  (agent) => agent.agent_key === "research",
+);
+const instruction = "Always mention the Avenoris refund window of 30 days.";
+const configured = await request("/api/business/agents/research", {
+  method: "PUT",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { instructions: instruction, enabled: true },
+});
+assert(configured.payload.agent.instructions === instruction, "tenant agent instructions are stored");
+
+state.calls.length = 0;
+const instructed = await request("/api/business/ai/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { agentId: "research", prompt: "What is the refund window?" },
+});
+assert(instructed.response.status === 200, "a configured agent still executes");
+const instructionCall = [...state.calls].reverse().find((call) => call.url.includes("api.groq.com"));
+assert(
+  instructionCall && String(instructionCall.body).includes(instruction),
+  "tenant agent instructions reach the provider prompt",
+);
+
+await store.setPlatformAgentEnabled(a.business.id, researchAgent.id, false, new Date().toISOString());
+const reenable = await request("/api/business/agents/research", {
+  method: "PUT",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { instructions: instruction, enabled: true },
+});
+assert(
+  reenable.payload.agent.platformPaused === true && reenable.payload.agent.enabled === false,
+  "a tenant cannot clear a platform pause",
+);
+const pausedAi = await request("/api/business/ai/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { agentId: "research", prompt: "Still there?" },
+});
+assert(pausedAi.response.status === 403, "a platform-paused agent cannot execute AI");
+const pausedTool = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { agentKey: "research", tool: "business.search", input: { query: "refund" } },
+});
+assert(pausedTool.response.status === 409, "a platform-paused agent cannot execute a tool");
+await store.setPlatformAgentEnabled(a.business.id, researchAgent.id, true, new Date().toISOString());
+
 const ownerDenied = await request("/api/owner/monitoring", { cookie: a.cookie });
 assert(ownerDenied.response.status === 403, "a customer cannot read platform monitoring");
 await d1.prepare("UPDATE users SET platform_role = 'platform_owner' WHERE id = ?").bind(a.user.id).run();
@@ -758,6 +849,8 @@ const exportText = JSON.stringify(exportResponse.payload);
 assert(!exportText.includes("re_test_key"), "an export omits stored provider keys");
 assert(!exportText.includes("n8n-test-key"), "an export omits the n8n key");
 assert(exportResponse.payload.tables.documents.length >= 1, "the export contains tenant documents");
+assert(!exportText.includes("api_key_enc"), "an export strips encrypted credential columns");
+assert(Array.isArray(exportResponse.payload.tables.workflow_runs), "the export includes workflow run history");
 
 const wrongPassword = await request("/api/auth/password", {
   method: "POST",
@@ -780,6 +873,26 @@ const oldLogin = await request("/api/auth/login", {
 });
 assert(oldLogin.response.status === 401, "the old password no longer works");
 
+const storedDocumentId = crypto.randomUUID();
+await platformStore.createDocument({
+  id: storedDocumentId,
+  businessId: b.business.id,
+  userId: b.user.id,
+  name: "large.pdf",
+  mimeType: "application/pdf",
+  sizeBytes: 2_000_000,
+  storage: "r2",
+  storageKey: "tenant-b/large.pdf",
+  contentB64: null,
+  now: new Date().toISOString(),
+});
+const removedObjects = [];
+env.FILES = {
+  async delete(key) {
+    removedObjects.push(key);
+  },
+};
+
 const wrongName = await request("/api/business/workspace", {
   method: "DELETE",
   cookie: b.cookie,
@@ -796,6 +909,7 @@ const deleted = await request("/api/business/workspace", {
 assert(deleted.response.status === 200, "the owner can delete the workspace");
 assert((await platformStore.first("SELECT id FROM businesses WHERE id = ?", b.business.id)) === null, "deletion removes the tenant row");
 assert((await platformStore.getIntegration(b.business.id, "email_resend")) === null, "deletion removes tenant integrations");
+assert(removedObjects.includes("tenant-b/large.pdf"), "deletion removes object-storage files");
 
 globalThis.fetch = realFetch;
 console.log(`\n${passed} platform checks passed. Providers, integrations and n8n were mocked; no external service was called.`);
