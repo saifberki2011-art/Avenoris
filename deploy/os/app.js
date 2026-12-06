@@ -1,10 +1,10 @@
 /*
  * Avenoris OS client.
  *
- * Unslop direction: an operating surface at first light. Warm paper, graphite
- * ink, one ember signal and a deep control deck. Every status, count, task and
- * activity row comes from the authenticated backend. The agent network is a
- * topology of stored state; paths animate only while a stored task is active.
+ * Unslop direction: a quiet owner's desk. Warm white surfaces, graphite ink
+ * and one deep moss signal. The private Agency Center leads with portfolio,
+ * execution and attention; the customer workspace remains a separate scope.
+ * Every status, count, task and activity row comes from the backend.
  *
  * Unslop by Damir Sokolovsky (@heydamir), CC BY 4.0. See .agents/skills/unslop.
  */
@@ -134,16 +134,62 @@ const NAV_GROUPS = [
       { id: 'memory', label: 'Shared memory', icon: 'memory' },
       { id: 'knowledge', label: 'Business brain', icon: 'memory' }
     ]
-  },
-  {
-    label: 'Agency',
-    platformOnly: true,
-    items: [{ id: 'platform', label: 'Agency center', icon: 'businesses' }]
   }
 ];
 
-const ROUTE_TITLES = Object.fromEntries(NAV_GROUPS.flatMap((group) => group.items.map((item) => [item.id, item.label])));
+const AGENCY_NAV_GROUPS = [
+  {
+    label: 'Agency',
+    items: [
+      { id: 'overview', label: 'Overview', icon: 'command' },
+      { id: 'clients', label: 'Clients', icon: 'businesses', count: 'clients' },
+      { id: 'platform', label: 'Agency center', icon: 'departments' }
+    ]
+  },
+  {
+    label: 'Workforce',
+    items: [
+      { id: 'agents', label: 'Agents', icon: 'agents' },
+      { id: 'bot-city', label: 'Bot City', icon: 'city' },
+      { id: 'tasks', label: 'Tasks', icon: 'tasks', count: 'tasks' },
+      { id: 'approvals', label: 'Approvals', icon: 'approvals', count: 'approvals' },
+      { id: 'workflows', label: 'Workflows', icon: 'workflows' },
+      { id: 'orchestrator', label: 'Orchestrator', icon: 'orchestra' }
+    ]
+  },
+  {
+    label: 'Knowledge and connections',
+    items: [
+      { id: 'business-brains', label: 'Business brains', icon: 'memory' },
+      { id: 'integrations', label: 'Integrations', icon: 'integrations' },
+      { id: 'ai-engine', label: 'AI engine', icon: 'ai' },
+      { id: 'n8n', label: 'n8n workflows', icon: 'workflows' }
+    ]
+  },
+  {
+    label: 'Operations',
+    items: [
+      { id: 'monitoring', label: 'Monitoring', icon: 'activity' },
+      { id: 'usage', label: 'Usage and costs', icon: 'usage' },
+      { id: 'activity', label: 'Activity', icon: 'activity' },
+      { id: 'settings', label: 'Settings', icon: 'settings' }
+    ]
+  },
+  {
+    label: 'Active client workspace',
+    items: [
+      { id: 'command', label: 'Mission control', icon: 'command' },
+      { id: 'knowledge', label: 'Business brain', icon: 'memory' },
+      { id: 'team', label: 'Team', icon: 'team' }
+    ]
+  }
+];
+
+const ROUTE_TITLES = Object.fromEntries([...NAV_GROUPS, ...AGENCY_NAV_GROUPS].flatMap((group) => group.items.map((item) => [item.id, item.label])));
 const ROUTES = new Set(Object.keys(ROUTE_TITLES));
+ROUTE_TITLES['workspace-settings'] = 'Workspace settings';
+ROUTES.add('workspace-settings');
+const OWNER_ROUTES = new Set(['overview', 'clients', 'business-brains', 'platform']);
 
 const state = {
   me: null,
@@ -159,6 +205,8 @@ const state = {
   agentDept: 'all',
   taskQuery: '',
   taskStatus: 'all',
+  clientQuery: '',
+  clientStatus: 'all',
   activityKind: 'all',
   hasRendered: false,
   counted: new Set(),
@@ -599,7 +647,13 @@ function showApp() {
   $('#account-name').textContent = user.name || 'Operator';
   $('#account-avatar').textContent = initials(user.name);
   $('#account-role').textContent = state.me.activeBusiness?.role || (isPlatformOwner() ? 'Platform owner' : 'Member');
-  if (!location.hash) history.replaceState(null, '', state.me.activeBusiness ? '#command' : '#platform');
+  if (!location.hash) history.replaceState(null, '', isPlatformOwner() ? '#overview' : (state.me.activeBusiness ? '#command' : '#platform'));
+  const scope = $('#scope-bar');
+  if (scope) {
+    scope.hidden = !isPlatformOwner();
+    const client = $('#scope-client');
+    if (client) client.textContent = state.me.activeBusiness ? state.me.activeBusiness.name : 'No active client workspace';
+  }
   syncBodyLock();
 }
 
@@ -627,11 +681,15 @@ async function loadPlatformWorkspace() {
 
 function renderNav() {
   const counts = state.data?.overview?.counts || {};
-  let groups = NAV_GROUPS.filter((group) => !group.platformOnly || isPlatformOwner());
-  if (!state.me?.activeBusiness) groups = groups.filter((group) => group.platformOnly);
+  let groups = isPlatformOwner() ? AGENCY_NAV_GROUPS : NAV_GROUPS;
+  if (!state.me?.activeBusiness) {
+    groups = groups.map((group) => ({ ...group, items: group.items.filter((item) => OWNER_ROUTES.has(item.id) || item.id === 'settings') })).filter((group) => group.items.length);
+  }
+  const pendingRequests = (state.data?.ownerRequests?.requests || []).filter((request) => request.status === 'pending').length;
   const countFor = (item) => {
     if (item.count === 'tasks') return Number(counts.tasksActive || 0);
     if (item.count === 'approvals') return Number(counts.tasksApproval || 0);
+    if (item.count === 'clients') return pendingRequests;
     return 0;
   };
   $('#nav-scroll').innerHTML = groups.map((group) => `<div class="nav-group">
@@ -647,7 +705,7 @@ function renderNav() {
 }
 
 function navigate(route) {
-  if (!ROUTES.has(route)) route = 'command';
+  if (!ROUTES.has(route)) route = isPlatformOwner() ? 'overview' : 'command';
   closeInspector();
   closeNav();
   if (location.hash === `#${route}`) renderPage();
@@ -696,10 +754,12 @@ function syncBodyLock() {
 
 function renderPage() {
   if (!state.me || !state.data || !$('#app') || $('#app').hidden) return;
-  const raw = location.hash.replace(/^#\/?/, '') || 'command';
-  let route = ROUTES.has(raw) ? raw : 'command';
-  if (!state.me.activeBusiness) route = 'platform';
+  const raw = location.hash.replace(/^#\/?/, '') || (isPlatformOwner() ? 'overview' : 'command');
+  let route = ROUTES.has(raw) ? raw : (isPlatformOwner() ? 'overview' : 'command');
+  if (!state.me.activeBusiness && !OWNER_ROUTES.has(route) && route !== 'settings') route = 'overview';
   state.route = route;
+  const crumbRoot = $('#crumb-root');
+  if (crumbRoot) crumbRoot.textContent = isPlatformOwner() ? 'Agency' : 'Workspace';
   $('#page-crumb').textContent = ROUTE_TITLES[route] || 'Mission control';
   document.title = `${ROUTE_TITLES[route] || 'Mission control'} · Avenoris`;
   $$('.nav-item').forEach((item) => {
@@ -710,6 +770,9 @@ function renderPage() {
   });
 
   const pages = {
+    overview: renderAgencyOverview,
+    clients: renderClientsPage,
+    'business-brains': renderBusinessBrainsPage,
     command: renderCommand,
     agents: renderAgentCenter,
     'bot-city': renderCityPage,
@@ -728,6 +791,7 @@ function renderPage() {
     knowledge: renderKnowledgePage,
     team: renderTeamPage,
     settings: renderSettingsPage,
+    'workspace-settings': renderWorkspaceSettingsPage,
     memory: renderMemoryPage,
     platform: renderPlatformPage
   };
@@ -2045,6 +2109,11 @@ function renderTeamPage() {
 
 /* — Settings — */
 function renderSettingsPage() {
+  if (isPlatformOwner()) return renderAgencySettingsPage();
+  return renderWorkspaceSettingsPage();
+}
+
+function renderWorkspaceSettingsPage() {
   const { overview } = state.data;
   const business = overview.business;
   const profile = business.profile || {};
@@ -2176,6 +2245,249 @@ function applyMemoryFilter() {
   $$('[data-memory-card]').forEach((card) => {
     card.hidden = Boolean(query) && !card.textContent.toLowerCase().includes(query);
   });
+}
+
+/* — Private agency center — */
+function ownerPageGuard(title) {
+  if (isPlatformOwner()) return true;
+  $('#view').innerHTML = `${pageHead('Agency / Private', title, 'This surface is reserved for the platform owner.')}
+    <section class="panel"><div class="panel-body">${empty('Private control center', 'Your account does not have the platform_owner role. No platform-wide data is requested or shown.', 'lock')}</div></section>`;
+  return false;
+}
+
+function clientStatusCounts(businesses) {
+  return businesses.reduce((counts, business) => {
+    counts[business.status] = (counts[business.status] || 0) + 1;
+    return counts;
+  }, {});
+}
+
+function agencyStamp() {
+  return new Intl.DateTimeFormat('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date());
+}
+
+function renderAgencyOverview() {
+  if (!ownerPageGuard('Overview')) return;
+  const owner = state.data?.owner;
+  if (!owner || owner.__unavailable) {
+    $('#view').innerHTML = `${pageHead('Agency / Overview', 'Agency overview', 'The private control plane for Avenoris.')}
+      ${notice(owner?.message || 'The platform overview is unavailable for this session.', 'warning')}`;
+    return;
+  }
+  const totals = owner.totals || {};
+  const businesses = owner.businesses || [];
+  const requests = state.data.ownerRequests && !state.data.ownerRequests.__unavailable ? state.data.ownerRequests.requests || [] : [];
+  const pending = requests.filter((request) => request.status === 'pending');
+  const taskRows = state.data.tasks?.tasks || [];
+  const approvals = taskRows.filter((task) => task.status === 'needs_approval');
+  const failed = taskRows.filter((task) => task.status === 'failed');
+  const connections = state.data.integrations && !state.data.integrations.__unavailable ? state.data.integrations.connections || [] : [];
+  const attentionIntegrations = connections.filter((row) => row.status !== 'connected');
+  const statuses = clientStatusCounts(businesses);
+  const active = Number(totals.activeBusinesses || statuses.active || 0);
+  const totalClients = Number(totals.businesses || businesses.length || 0);
+  const inactive = Math.max(0, Number(totals.inactiveBusinesses || statuses.inactive || totalClients - active));
+  const ai = state.data.ai?.ai || owner.ai || {};
+  const health = healthStatus();
+  const business = state.data.overview?.business || null;
+  const topClients = [...businesses].sort((a, b) => Number(b.tokens || 0) - Number(a.tokens || 0)).slice(0, 6);
+  const audit = owner.audit || [];
+  const attention = [
+    pending.length ? { tone: 'attention', title: `${plural(pending.length, 'workspace request')} waiting`, copy: 'Approve or reject access to the platform.', route: 'platform' } : null,
+    approvals.length ? { tone: 'attention', title: `${plural(approvals.length, 'approval')} waiting`, copy: `In ${business?.name || 'the active workspace'}.`, route: 'approvals' } : null,
+    failed.length ? { tone: 'failed', title: `${plural(failed.length, 'failed task')}`, copy: 'Open the task center to inspect the stored error.', route: 'tasks' } : null,
+    attentionIntegrations.length ? { tone: 'attention', title: `${plural(attentionIntegrations.length, 'integration')} need attention`, copy: 'Connection state is not healthy.', route: 'integrations' } : null,
+    !ai.configured ? { tone: 'paused', title: 'AI engine not connected', copy: 'Execution stays disabled until a provider is configured.', route: 'ai-engine' } : null
+  ].filter(Boolean);
+
+  $('#view').innerHTML = `
+    ${pageHead('Agency / Private', 'Agency overview', `The operating state of the business on ${agencyStamp()}. Every figure is read from the owner API or the active client workspace.`, `<span class="agency-stamp">${icon('lock')} Platform owner</span>`)}
+    ${metrics([
+      { label: 'Active clients', count: active, suffix: totalClients ? `/${totalClients}` : '', note: `${number(inactive)} inactive · ${number(pending.length)} request${pending.length === 1 ? '' : 's'} waiting` },
+      { label: 'Running tasks', count: totals.runningTasks || 0, note: `${number(totals.completedTasks || 0)} completed · ${number(totals.tasks || 0)} recorded` },
+      { label: 'Awaiting approval', count: totals.approvalTasks || 0, note: 'across every client workspace', signal: Number(totals.approvalTasks || 0) > 0 },
+      { label: 'Failed executions', count: totals.failedTasks || 0, note: 'across every client workspace', signal: Number(totals.failedTasks || 0) > 0 }
+    ])}
+    <section class="portfolio-band" aria-label="Client portfolio composition">
+      <div class="portfolio-lead">
+        <span class="portfolio-kicker">Portfolio health</span>
+        <strong>${totalClients ? `${active} of ${totalClients} clients active` : 'No client workspaces yet'}</strong>
+        <span>${totalClients ? 'One control plane for every workspace, agent and execution.' : 'Approve a workspace request to create the first client.'}</span>
+      </div>
+      <div class="portfolio-scale" aria-hidden="true">
+        <span class="portfolio-fill" style="--active:${totalClients ? Math.max(0, Math.min(100, (active / totalClients) * 100)) : 0}%"></span>
+      </div>
+      <div class="portfolio-legend">
+        <span><i class="legend-swatch live"></i>Active <b>${active}</b></span>
+        <span><i class="legend-swatch neutral"></i>Inactive <b>${inactive}</b></span>
+        <span><i class="legend-swatch attention"></i>Requests <b>${pending.length}</b></span>
+      </div>
+    </section>
+    <div class="grid-main">
+      <div class="stack">
+        <section class="panel">
+          <div class="panel-head"><h2>Client portfolio</h2><span class="panel-meta">${plural(businesses.length, 'workspace')}</span></div>
+          ${topClients.length ? `<div class="client-table">
+            <div class="client-table-head"><span>Client</span><span>Status</span><span class="num">Agents</span><span class="num">Tasks</span><span class="num">Tokens</span><span></span></div>
+            ${topClients.map((client) => `<button class="client-table-row" type="button" data-business-open="${esc(client.id)}">
+              <span class="client-identity"><span class="client-mark">${esc(initials(client.name))}</span><span><strong>${esc(client.name)}</strong><span>${esc(client.industry)}</span></span></span>
+              <span>${statePill(client.status)}</span>
+              <span class="num">${number(client.agents)}</span>
+              <span class="num">${number(client.tasks)}</span>
+              <span class="num">${number(client.tokens)}</span>
+              <span class="client-go">${icon('chevron')}</span>
+            </button>`).join('')}
+          </div>` : `<div class="panel-body">${empty('No clients yet', 'Approved workspace requests appear here after onboarding.', 'businesses')}</div>`}
+          <div class="panel-foot"><span class="panel-meta">Ordered by recorded token usage</span><button class="text-link" type="button" data-route="clients">All clients ${icon('arrow')}</button></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Needs attention</h2><span class="panel-meta">${attention.length ? `${attention.length} item${attention.length === 1 ? '' : 's'}` : 'clear'}</span></div>
+          <div class="panel-body tight">
+            ${attention.length ? attention.map((item) => `<button class="attention-row" type="button" data-route="${esc(item.route)}">
+              <span class="kind-dot ${item.tone}"></span><span class="list-main"><span class="list-title">${esc(item.title)}</span><span class="list-sub">${esc(item.copy)}</span></span>${icon('chevron')}
+            </button>`).join('') : `<div class="attention-clear">${icon('check')}<span><strong>Nothing needs a decision</strong><span>No pending request, approval, failed task or connection issue in the loaded state.</span></span></div>`}
+          </div>
+        </section>
+      </div>
+      <div class="stack">
+        ${panel('Platform health', health.available ? 'reported by Worker' : 'not reported', `<div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>Database</span><strong>${esc(health.database || 'not reported')}</strong></div>
+          <div class="fact-row"><span>AI engine</span><strong>${ai.configured ? 'connected' : 'not configured'}</strong></div>
+          <div class="fact-row"><span>Provider</span><strong>${esc(providerLabel(ai.provider))}</strong></div>
+          <div class="fact-row"><span>Agents</span><strong>${number(totals.agents || 0)}</strong></div>
+          <div class="fact-row"><span>Provider requests</span><strong>${number(totals.requests || 0)}</strong></div>
+          <div class="fact-row"><span>Recorded cost</span><strong>${Number(totals.costMicros || 0) ? `$${(Number(totals.costMicros) / 1e6).toFixed(4)}` : 'no priced usage'}</strong></div>
+          <div class="fact-row"><span>Active client</span><strong>${esc(business?.name || 'none')}</strong></div>
+        </div><p class="section-note" style="margin-top:12px">Health and execution totals reflect the current Worker response. Unpriced provider rows stay unpriced.</p></div>`)}
+        ${panel('Recent platform activity', 'newest 7', audit.length ? `<div class="panel-body tight">${audit.slice(0, 7).map((entry) => `<div class="audit-row"><span class="audit-mark">${icon('activity')}</span><span class="list-main"><span class="list-title">${esc(String(entry.action || 'platform event').replaceAll('.', ' · '))}</span><span class="list-sub"><span>${esc(entry.targetType || 'platform')}</span><span class="sep">·</span><span>${esc(relative(entry.createdAt))}</span></span></span></div>`).join('')}</div>` : `<div class="panel-body">${empty('No platform events', 'Audit rows appear when the owner changes a tenant or reviews a request.', 'activity')}</div>`)}
+        ${panel('Quick access', 'private only', `<div class="panel-body tight">
+          <button class="list-row" type="button" data-route="clients"><span class="list-main"><span class="list-title">Clients</span><span class="list-sub">Portfolio, requests and tenant controls</span></span><span class="list-chevron">${icon('chevron')}</span></button>
+          <button class="list-row" type="button" data-route="business-brains"><span class="list-main"><span class="list-title">Business brains</span><span class="list-sub">Tenant-scoped knowledge</span></span><span class="list-chevron">${icon('chevron')}</span></button>
+          <button class="list-row" type="button" data-route="monitoring"><span class="list-main"><span class="list-title">Monitoring</span><span class="list-sub">Errors, queues and execution health</span></span><span class="list-chevron">${icon('chevron')}</span></button>
+        </div>`)}
+      </div>
+    </div>`;
+}
+
+function renderClientsPage() {
+  if (!ownerPageGuard('Clients')) return;
+  const owner = state.data?.owner;
+  if (!owner || owner.__unavailable) {
+    $('#view').innerHTML = `${pageHead('Agency / Clients', 'Clients', 'Every customer workspace in one private portfolio.')}${notice(owner?.message || 'The client portfolio is unavailable.', 'warning')}`;
+    return;
+  }
+  const businesses = owner.businesses || [];
+  const requests = state.data.ownerRequests && !state.data.ownerRequests.__unavailable ? state.data.ownerRequests.requests || [] : [];
+  const pending = requests.filter((request) => request.status === 'pending');
+  const statuses = clientStatusCounts(businesses);
+  const totalAgents = businesses.reduce((sum, row) => sum + Number(row.agents || 0), 0);
+  const totalTasks = businesses.reduce((sum, row) => sum + Number(row.tasks || 0), 0);
+  $('#view').innerHTML = `
+    ${pageHead('Agency / Clients', 'Clients', 'The complete portfolio. Each workspace is isolated on the server; this view is the only cross-tenant surface.', `<button class="button secondary" type="button" data-route="platform">${icon('inbox')} Requests${pending.length ? ` · ${pending.length}` : ''}</button>`)}
+    ${metrics([
+      { label: 'Clients', count: businesses.length, note: `${number(statuses.active || 0)} active · ${number(statuses.inactive || 0)} inactive` },
+      { label: 'Onboarding', count: statuses.onboarding || 0, note: 'workspace not activated yet' },
+      { label: 'Agents', count: totalAgents, note: 'provisioned across clients' },
+      { label: 'Tasks', count: totalTasks, note: 'recorded across clients' }
+    ])}
+    <div class="grid-main" style="margin-top:16px">
+      <section class="panel">
+        <div class="panel-head"><h2>Portfolio</h2><span class="panel-meta" id="client-count">${businesses.length} clients</span></div>
+        <div class="client-toolbar">
+          <label class="client-search">${icon('search')}<input id="client-search" type="search" placeholder="Search clients" value="${esc(state.clientQuery)}" aria-label="Search clients"></label>
+          <div class="segmented client-filter" role="group" aria-label="Filter clients by status">
+            ${['all', 'active', 'onboarding', 'inactive'].map((status) => `<button class="segment${state.clientStatus === status ? ' active' : ''}" type="button" data-client-filter="${status}">${status === 'all' ? 'All' : esc(statusMeta(status).label)}</button>`).join('')}
+          </div>
+        </div>
+        <div class="client-list">
+          <div class="client-list-head"><span>Client</span><span>Workspace</span><span class="num">Agents</span><span class="num">Tasks</span><span class="num">Tokens</span><span></span></div>
+          <div id="client-rows">${businesses.map((client) => `<button class="client-row" type="button" data-client-row data-client-name="${esc(`${client.name} ${client.slug} ${client.industry}`.toLowerCase())}" data-client-status="${esc(client.status)}" data-business-open="${esc(client.id)}">
+            <span class="client-identity"><span class="client-mark">${esc(initials(client.name))}</span><span><strong>${esc(client.name)}</strong><span>${esc(client.slug)}</span></span></span>
+            <span>${statePill(client.status)}<span class="client-industry">${esc(client.industry)}</span></span>
+            <span class="num">${number(client.agents)}</span><span class="num">${number(client.tasks)}</span><span class="num">${number(client.tokens)}</span><span class="client-go">${icon('chevron')}</span>
+          </button>`).join('')}</div>
+          <div id="client-empty" hidden>${empty('No client matches', 'Change the search or status filter.', 'businesses')}</div>
+        </div>
+        <div class="panel-foot"><span class="panel-meta">Open a client for agents, tasks, limits and platform controls</span><span class="panel-meta">server-side tenant boundary</span></div>
+      </section>
+      <div class="stack">
+        ${panel('Workspace requests', `${pending.length} pending`, pending.length ? `<div class="panel-body tight">${pending.slice(0, 5).map((request) => `<button class="request-row" type="button" data-route="platform"><span class="client-mark small">${esc(initials(request.businessName))}</span><span class="list-main"><span class="list-title">${esc(request.businessName)}</span><span class="list-sub">${esc(request.contactName)} · ${esc(relative(request.createdAt))}</span></span>${icon('chevron')}</button>`).join('')}</div><div class="panel-foot"><button class="text-link" type="button" data-route="platform">Review requests ${icon('arrow')}</button></div>` : `<div class="panel-body">${empty('No requests waiting', 'New public applications appear here for review.', 'inbox')}</div>`)}
+        ${panel('Portfolio composition', 'stored tenant rows', `<div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>Active</span><strong>${number(statuses.active || 0)}</strong></div>
+          <div class="fact-row"><span>Onboarding</span><strong>${number(statuses.onboarding || 0)}</strong></div>
+          <div class="fact-row"><span>Inactive</span><strong>${number(statuses.inactive || 0)}</strong></div>
+          <div class="fact-row"><span>Requests pending</span><strong>${number(pending.length)}</strong></div>
+        </div><p class="section-note" style="margin-top:12px">Counts come from the owner overview and request API. Suspending a client never deletes its data.</p></div>`)}
+      </div>
+    </div>`;
+  applyClientFilters();
+}
+
+function applyClientFilters() {
+  const query = $('#client-search')?.value.toLowerCase().trim() || '';
+  const status = state.clientStatus || 'all';
+  state.clientQuery = query;
+  let visible = 0;
+  $$('[data-client-row]').forEach((row) => {
+    const matches = (!query || row.dataset.clientName.includes(query)) && (status === 'all' || row.dataset.clientStatus === status);
+    row.hidden = !matches;
+    if (matches) visible += 1;
+  });
+  const total = $$('[data-client-row]').length;
+  const count = $('#client-count');
+  if (count) count.textContent = `${visible} of ${total} clients`;
+  const emptyState = $('#client-empty');
+  if (emptyState) emptyState.hidden = visible > 0;
+}
+
+function renderBusinessBrainsPage() {
+  if (!ownerPageGuard('Business brains')) return;
+  const owner = state.data?.owner;
+  const envelope = state.data.documents;
+  const documents = envelope && !envelope.__unavailable ? envelope.documents || [] : [];
+  const stats = envelope && !envelope.__unavailable ? envelope.stats || {} : {};
+  const business = state.data.overview?.business;
+  $('#view').innerHTML = `
+    ${pageHead('Agency / Knowledge', 'Business brains', 'Company knowledge is isolated per tenant. This private view shows the portfolio and the active brain; client documents are only read inside that client workspace.', `<button class="button secondary" type="button" data-route="knowledge">${icon('memory')} Open active brain</button>`)}
+    ${metrics([
+      { label: 'Client brains', count: owner?.businesses?.length || 0, note: 'one scope per workspace' },
+      { label: 'Active documents', count: stats.documents || 0, note: business?.name || 'no active client' },
+      { label: 'Extracted text', count: stats.textChars || 0, note: 'characters in active brain' },
+      { label: 'Stored bytes', count: stats.bytes || 0, note: 'active brain storage' }
+    ])}
+    <div class="grid-main" style="margin-top:16px">
+      <section class="panel">
+        <div class="panel-head"><h2>${esc(business?.name || 'Active business')} brain</h2><span class="panel-meta">${envelope?.__unavailable ? 'unavailable' : `${documents.length} documents`}</span></div>
+        ${envelope?.__unavailable ? `<div class="panel-body">${notice(envelope.message || 'The document API is unavailable.', 'warning')}</div>` : documents.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Document</th><th>Status</th><th class="num">Characters</th><th class="num">Updated</th></tr></thead><tbody>${documents.slice(0, 8).map((doc) => `<tr><td class="primary">${esc(doc.name)}<span class="task-sub">${esc(doc.storage)}</span></td><td>${statusPill(doc.status)}</td><td class="num">${number(doc.textChars)}</td><td class="num">${esc(date(doc.updatedAt || doc.createdAt))}</td></tr>`).join('')}</tbody></table></div><div class="panel-foot"><span class="panel-meta">Extraction and storage remain tenant-scoped</span><button class="text-link" type="button" data-route="knowledge">Manage documents ${icon('arrow')}</button></div>` : `<div class="panel-body">${empty('This brain is empty', 'Upload company documents from the active business brain to give its agents context.', 'memory')}</div>`}
+      </section>
+      <div class="stack">
+        ${panel('Client scopes', 'open a workspace', `<div class="panel-body tight">${(owner?.businesses || []).map((client) => `<button class="client-scope-row" type="button" data-business-open="${esc(client.id)}"><span class="client-mark small">${esc(initials(client.name))}</span><span class="list-main"><span class="list-title">${esc(client.name)}</span><span class="list-sub">${esc(client.industry)} · ${number(client.tasks)} tasks</span></span>${statePill(client.status)}</button>`).join('') || `<div class="panel-body">${empty('No clients', 'A client workspace is created after a request is approved.', 'businesses')}</div>`}</div>`)}
+        ${panel('Isolation rule', 'enforced server-side', `<div class="panel-body"><p class="section-note" style="margin:0">A document, memory row and search result are always filtered by the authenticated tenant. The agency view never mixes one client's knowledge into another and does not expose document contents across tenants.</p></div>`)}
+      </div>
+    </div>`;
+}
+
+function renderAgencySettingsPage() {
+  if (!ownerPageGuard('Settings')) return;
+  const owner = state.data?.owner;
+  const totals = owner?.totals || {};
+  const business = state.data.overview?.business;
+  const ai = state.data.ai?.ai || {};
+  const health = healthStatus();
+  const user = state.me?.user || {};
+  $('#view').innerHTML = `
+    ${pageHead('Agency / Settings', 'Agency settings', 'Private configuration and access boundaries for the Avenoris control plane.', `<span class="agency-stamp">${icon('lock')} Owner only</span>`)}
+    <div class="grid-main">
+      <div class="stack">
+        ${panel('Owner access', 'server verified', `<div class="panel-body"><div class="settings-identity"><span class="avatar large">${esc(initials(user.name))}</span><span><strong>${esc(user.name || 'Owner')}</strong><span>${esc(user.email || 'email not returned')}</span></span><span class="state live">${statusDot('live')}platform owner</span></div><div class="fact-list" style="margin-top:16px"><div class="fact-row"><span>Authorization</span><strong>platform_owner role</strong></div><div class="fact-row"><span>Session</span><strong>HttpOnly · CSRF protected</strong></div><div class="fact-row"><span>Tenant scope</span><strong>cross-tenant owner only</strong></div><div class="fact-row"><span>Customer access</span><strong>blocked server-side</strong></div></div><p class="section-note" style="margin-top:12px">The navigation is not the security boundary. Every /api/owner endpoint checks the authenticated role on the Worker.</p></div>`)}
+        ${panel('Active workspace', business?.name || 'No active client', `<div class="panel-body"><div class="fact-list"><div class="fact-row"><span>Client</span><strong>${esc(business?.name || 'none selected')}</strong></div><div class="fact-row"><span>Role in workspace</span><strong>${esc(state.me?.activeBusiness?.role || 'none')}</strong></div><div class="fact-row"><span>Slug</span><strong>${esc(business?.slug || '—')}</strong></div><div class="fact-row"><span>Industry</span><strong>${esc(business?.industry || '—')}</strong></div></div>${business ? `<div class="form-actions" style="margin-top:12px"><button class="button secondary" type="button" data-route="command">Open active workspace ${icon('arrow')}</button><button class="button ghost" type="button" data-route="workspace-settings">Workspace settings</button><button class="button ghost" type="button" data-route="clients">Manage clients</button></div>` : `<div class="form-actions" style="margin-top:12px"><button class="button secondary" type="button" data-route="clients">Manage clients</button></div>`}<p class="section-note" style="margin-top:10px">A customer can never navigate here; the platform role is required by the API, not by this screen.</p></div>`)}
+        ${panel('Platform posture', health.available ? 'reported' : 'unavailable', `<div class="panel-body"><div class="fact-list"><div class="fact-row"><span>Database</span><strong>${esc(health.database || 'not reported')}</strong></div><div class="fact-row"><span>AI provider</span><strong>${esc(providerLabel(ai.provider))}</strong></div><div class="fact-row"><span>AI configured</span><strong>${ai.configured ? 'yes' : 'no'}</strong></div><div class="fact-row"><span>Execution</span><strong>${esc(ai.executionMode || 'disabled')}</strong></div><div class="fact-row"><span>Clients</span><strong>${number(totals.businesses || 0)}</strong></div><div class="fact-row"><span>Accounts</span><strong>${number(totals.users || 0)}</strong></div></div>${business ? `<div class="form-actions" style="margin-top:12px"><button class="button secondary" type="button" data-route="ai-engine">AI engine</button><button class="button ghost" type="button" data-route="monitoring">Monitoring</button></div>` : '<p class="section-note" style="margin-top:12px">Select or provision a client workspace before opening tenant-scoped engine and monitoring screens.</p>'}</div>`)}
+      </div>
+      <div class="stack">
+        ${panel('Guardrails', 'always enforced', `<div class="panel-body"><div class="fact-list"><div class="fact-row"><span>Tenant isolation</span><strong>required</strong></div><div class="fact-row"><span>Approval gate</span><strong>write actions</strong></div><div class="fact-row"><span>Secrets in browser</span><strong>never</strong></div><div class="fact-row"><span>Public site changes</span><strong>owner approval only</strong></div><div class="fact-row"><span>Deployments</span><strong>owner approval only</strong></div></div><p class="section-note" style="margin-top:12px">This screen has no endpoint to weaken these rules. Deployment, publication and production changes remain outside the dashboard.</p></div>`)}
+        ${panel('Private surfaces', 'navigation', `<div class="panel-body tight"><button class="list-row" type="button" data-route="platform"><span class="list-main"><span class="list-title">Agency center</span><span class="list-sub">Requests, tenants and platform audit</span></span>${icon('chevron')}</button><button class="list-row" type="button" data-route="clients"><span class="list-main"><span class="list-title">Clients</span><span class="list-sub">Portfolio and workspace controls</span></span>${icon('chevron')}</button><button class="list-row" type="button" data-route="usage"><span class="list-main"><span class="list-title">Usage and costs</span><span class="list-sub">Provider usage, limits and spend</span></span>${icon('chevron')}</button></div>`)}
+      </div>
+    </div>`;
 }
 
 /* — Agency center — */
@@ -2551,7 +2863,7 @@ async function submitAuth(event) {
     } else {
       await loadWorkspace();
       if (!ROUTES.has(location.hash.replace(/^#\/?/, ''))) {
-        history.replaceState(null, '', '#command');
+        history.replaceState(null, '', isPlatformOwner() ? '#overview' : '#command');
       }
     }
   } catch (err) {
@@ -3086,6 +3398,14 @@ function init() {
     if (n8nRun) { event.preventDefault(); runN8nWorkflow(n8nRun.dataset.n8nRun); return; }
     const n8nDelete = target.closest('[data-n8n-delete]');
     if (n8nDelete) { event.preventDefault(); deleteN8nWorkflow(n8nDelete.dataset.n8nDelete); return; }
+    const clientFilter = target.closest('[data-client-filter]');
+    if (clientFilter) {
+      event.preventDefault();
+      state.clientStatus = clientFilter.dataset.clientFilter;
+      $$('[data-client-filter]').forEach((button) => button.classList.toggle('active', button === clientFilter));
+      applyClientFilters();
+      return;
+    }
     const route = target.closest('[data-route]');
     if (route) { event.preventDefault(); navigate(route.dataset.route); return; }
     const agent = target.closest('[data-agent]');
@@ -3140,6 +3460,7 @@ function init() {
     if (event.target.id === 'agent-search') applyAgentFilters();
     if (event.target.id === 'task-search') applyTaskFilters();
     if (event.target.id === 'memory-search') applyMemoryFilter();
+    if (event.target.id === 'client-search') applyClientFilters();
   });
 
   $('#view').addEventListener('change', (event) => {

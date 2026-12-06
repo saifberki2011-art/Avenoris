@@ -9,7 +9,7 @@
   <meta name="description" content="Avenoris is the operating surface for a company's AI specialists: agent status, task execution, approvals and runtime diagnostics in one place.">
   <title>Avenoris — AI operating system</title>
   <link rel="preload" href="/os/fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/os/app.css">
+  <link rel="stylesheet" href="/os/app.css?v=20261206-4">
 </head>
 <body>
   <a class="skip-link" href="#view">Skip to workspace</a>
@@ -146,12 +146,19 @@
     <div class="shell-body">
       <header class="topbar">
         <button id="open-nav" class="icon-button nav-open" aria-label="Open navigation" type="button"></button>
-        <div class="crumb" aria-label="Breadcrumb"><span>Workspace</span><span class="crumb-sep" aria-hidden="true">/</span><strong id="page-crumb">Mission control</strong></div>
+        <div class="crumb" aria-label="Breadcrumb"><span id="crumb-root">Workspace</span><span class="crumb-sep" aria-hidden="true">/</span><strong id="page-crumb">Mission control</strong></div>
         <div class="topbar-actions">
           <span id="sync-state" class="sync-state">Snapshot</span>
           <button id="refresh" class="button ghost small" type="button"></button>
         </div>
       </header>
+      <div id="scope-bar" class="scope-bar" hidden>
+        <span class="scope-private"><span class="scope-lock-dot" aria-hidden="true"></span>Private agency center</span>
+        <span class="scope-sep" aria-hidden="true"></span>
+        <span class="scope-client-label">Active client</span>
+        <strong id="scope-client">No active client workspace</strong>
+        <button class="scope-switch" type="button" data-route="clients">Manage clients</button>
+      </div>
       <div id="error-banner" class="banner" role="alert" hidden><span id="error-text"></span><button id="retry" class="button ghost small" type="button">Retry</button></div>
       <main id="view" tabindex="-1"></main>
     </div>
@@ -167,6 +174,6 @@
   </aside>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/os/app.js" defer></script>
+  <script src="/os/app.js?v=20261206-4" defer></script>
 </body>
 </html>
