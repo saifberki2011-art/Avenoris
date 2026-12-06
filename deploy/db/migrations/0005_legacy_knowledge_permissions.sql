@@ -10,3 +10,6 @@ UPDATE business_memberships
 SET permissions_json = json_insert(permissions_json, '$[#]', 'memory.read')
 WHERE status = 'active'
   AND permissions_json NOT LIKE '%"memory.read"%';
+
+INSERT OR IGNORE INTO schema_migrations (version, applied_at)
+VALUES ('0005_legacy_knowledge_permissions', CURRENT_TIMESTAMP);

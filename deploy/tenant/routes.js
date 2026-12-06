@@ -67,6 +67,14 @@ function nowIso() {
   return new Date().toISOString();
 }
 
+async function sweepStaleWorkflowRuns(store, businessId) {
+  return store.failStaleWorkflowRuns({
+    businessId,
+    cutoff: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+    now: nowIso(),
+  });
+}
+
 function sessionExpiry() {
   return new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
 }
@@ -794,11 +802,7 @@ async function handleBusinessWorkflows(request, store, context, options) {
   if (request.method === "GET") {
     requirePermission(membership, "workflows.read");
     const workflows = await store.listBusinessWorkflows(membership.business_id);
-    await store.failStaleWorkflowRuns({
-      businessId: membership.business_id,
-      cutoff: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
-      now: nowIso(),
-    });
+    await sweepStaleWorkflowRuns(store, membership.business_id);
     const workflowNames = new Map(workflows.map((workflow) => [workflow.id, workflow.name]));
     const runs = await store.listWorkflowRuns(membership.business_id, "", 20);
     const allSteps = await store.listWorkflowRunStepsForRuns(
@@ -906,6 +910,7 @@ async function handleBusinessOverview(request, store, context) {
   if (request.method !== "GET") return null;
   const membership = await activeMembership(context, store);
   requirePermission(membership, "overview.read");
+  await sweepStaleWorkflowRuns(store, membership.business_id);
   const overview = await store.getBusinessOverview(membership.business_id, context.user.id);
   if (!overview.business) throw new TenantError("BUSINESS_NOT_FOUND", "Business not found.", 404);
   return json({
@@ -1038,6 +1043,7 @@ async function handleBusinessTasks(request, store, context) {
   if (request.method !== "GET") return null;
   const membership = await activeMembership(context, store);
   requirePermission(membership, "tasks.read");
+  await sweepStaleWorkflowRuns(store, membership.business_id);
   return json({
     ok: true,
     tasks: await store.listBusinessTasks(membership.business_id),
@@ -1107,11 +1113,35 @@ async function decideTask({ request, store, context, membership, task, options, 
         options,
       });
     } catch (error) {
-      if (error instanceof WorkflowValidationError) {
-        workflowRun = { error: error.message };
-      } else {
-        throw error;
+      const message =
+        error instanceof WorkflowValidationError
+          ? error.message
+          : "The decision was recorded, but the workflow could not resume.";
+      const current = await store.getWorkflowRun(membership.business_id, workflowStep.run_id);
+      if (current && current.status !== "completed" && current.status !== "failed") {
+        await store.finishWorkflowRun({
+          id: current.id,
+          businessId: membership.business_id,
+          status: "failed",
+          output: current.output_text,
+          error: message,
+          now: nowIso(),
+        });
+        await store.audit({
+          actorUserId: context.user.id,
+          businessId: membership.business_id,
+          action: "workflow.run_resume_failed",
+          targetType: "workflow_run",
+          targetId: current.id,
+          metadata: { taskId: task.id, error: String(error?.message || "resume failed") },
+          now: nowIso(),
+        });
       }
+      workflowRun = {
+        id: current?.id || workflowStep.run_id,
+        status: current?.status === "completed" ? "completed" : "failed",
+        error: message,
+      };
     }
   }
   return { status, workflowRun };

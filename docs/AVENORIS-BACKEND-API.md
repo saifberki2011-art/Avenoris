@@ -1431,7 +1431,8 @@ workspace's Sites list, so publication from here is not possible. See
 - Integrations have a schema table but no API endpoints yet.
 - Workflow execution is synchronous: a run makes up to six provider calls in
   one request. Runs that stay `running` for more than 15 minutes are closed as
-  failed when the workflow list is next loaded; there is no background queue.
+  failed (with their step and task) when the overview, task list or workflow
+  list is next loaded, and the closure is audited; there is no background queue.
 - There is no agent enable/disable or configuration endpoint yet; `agents.manage`
   is reserved and Bot City is read-only.
 - There is no generic manual task-creation endpoint and no task-detail endpoint.

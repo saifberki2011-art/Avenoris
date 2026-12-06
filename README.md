@@ -135,7 +135,7 @@ No external AI provider is called and no AI key is required.
 ```bash
 bun run check:onboarding # public request, approval, invitation, surface and isolation checks
 bun run check:tenant    # 128 tenant, auth, knowledge, approval and isolation checks
-bun run check:workflows # 50 workflow execution, chaining, concurrency, stale-run and approval checks
+bun run check:workflows # 53 workflow execution, chaining, concurrency, stale-run and approval checks
 bun run check:ai        # 69 AI engine, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
 bun run build           # bundles the backend Worker graph to build/worker.js

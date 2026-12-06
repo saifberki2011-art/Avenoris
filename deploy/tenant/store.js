@@ -671,6 +671,24 @@ export class TenantStore {
       );
     }
     await this.db.batch(statements);
+    for (const id of ids) {
+      await this.audit({
+        actorUserId: null,
+        businessId,
+        action: "workflow.run_stale_closed",
+        targetType: "workflow_run",
+        targetId: id,
+        metadata: { error },
+        now,
+      });
+      await this.addActivity({
+        businessId,
+        actorUserId: null,
+        kind: "error",
+        detail: `An interrupted workflow run was closed: ${error}`,
+        now,
+      });
+    }
     return ids.length;
   }
 

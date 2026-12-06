@@ -244,6 +244,12 @@ const runRows = await d1
 assert(runRows.results.length === 1, "one workflow run is stored");
 
 const staleRunId = crypto.randomUUID();
+const staleTaskId = crypto.randomUUID();
+const staleStepId = crypto.randomUUID();
+const staleAgent = await d1
+  .prepare("SELECT id, agent_key FROM agents WHERE business_id = ? ORDER BY agent_key LIMIT 1")
+  .bind(a.businessId)
+  .first();
 await d1
   .prepare(
     `INSERT INTO workflow_runs
@@ -252,12 +258,45 @@ await d1
   )
   .bind(staleRunId, a.businessId, templateWorkflowId)
   .run();
+await d1
+  .prepare(
+    `INSERT INTO tasks
+      (id, business_id, user_id, agent_id, title, status, prompt, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'Stale task', 'running', 'Stale prompt', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')`,
+  )
+  .bind(staleTaskId, a.businessId, a.userId, staleAgent.id)
+  .run();
+await d1
+  .prepare(
+    `INSERT INTO workflow_run_steps
+      (id, run_id, business_id, step_index, agent_key, title, instruction, status, task_id, created_at, updated_at)
+     VALUES (?, ?, ?, 0, ?, 'Stale step', 'Stale instruction', 'running', ?, '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')`,
+  )
+  .bind(staleStepId, staleRunId, a.businessId, staleAgent.agent_key, staleTaskId)
+  .run();
 const swept = await request("/api/business/workflows", { cookie: a.cookie });
 const staleRun = swept.payload.runs.find((run) => run.id === staleRunId);
 assert(
   staleRun?.status === "failed" && /interrupted/.test(staleRun?.error || ""),
   "a run left running by an interrupted Worker is closed honestly",
 );
+const staleStep = await d1
+  .prepare("SELECT status FROM workflow_run_steps WHERE id = ?")
+  .bind(staleStepId)
+  .first();
+const staleTask = await d1
+  .prepare("SELECT status FROM tasks WHERE id = ?")
+  .bind(staleTaskId)
+  .first();
+assert(
+  staleStep.status === "failed" && staleTask.status === "failed",
+  "stale cleanup closes the run's step and task together",
+);
+const staleAudit = await d1
+  .prepare("SELECT action FROM audit_log WHERE target_id = ? AND action = 'workflow.run_stale_closed'")
+  .bind(staleRunId)
+  .first();
+assert(Boolean(staleAudit), "stale cleanup writes an audit trail");
 
 const crossList = await request("/api/business/workflows", { cookie: b.cookie });
 assert(
@@ -394,6 +433,11 @@ assert(
 // Existing memberships predate business knowledge. Simulate one, apply the
 // additive migration, and prove the owner can read and write without a
 // permission widening anywhere else.
+const migrationRecord = await d1
+  .prepare("SELECT version FROM schema_migrations WHERE version = '0005_legacy_knowledge_permissions'")
+  .first();
+assert(Boolean(migrationRecord), "the legacy grant migration registers its version");
+
 const legacy = await seedTenant({
   email: "workflow-legacy@avenoris.test",
   name: "Legacy Owner",

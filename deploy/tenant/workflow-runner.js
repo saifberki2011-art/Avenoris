@@ -573,7 +573,3 @@ export async function resumeWorkflowAfterDecision({
     priorOutputs,
   });
 }
-
-export async function getWorkflowRunDetail(store, businessId, runId) {
-  return detail(store, businessId, runId);
-}
