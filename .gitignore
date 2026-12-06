@@ -6,3 +6,6 @@ dist-ssr
 *.local
 .DS_Store
 *.tsbuildinfo
+
+# External upstream checkouts used for inspection only
+/vendor/
