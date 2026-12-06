@@ -20,6 +20,9 @@ const required = [
   "deploy/tenant/bot-city.js",
   "deploy/db/migrations/0001_multitenant.sql",
   "deploy/db/migrations/0002_onboarding.sql",
+  "deploy/db/migrations/0003_business_memory.sql",
+  "deploy/db/migrations/0004_workflow_runs.sql",
+  "deploy/tenant/workflow-runner.js",
   "deploy/public/index.html",
   "deploy/check-ai.mjs",
   "deploy/check-tenant.mjs",
@@ -67,6 +70,24 @@ for (const table of ["workspace_requests", "invitations"]) {
     `onboarding schema defines ${table}`,
   );
 }
+const memoryMigration = readFileSync(
+  join(root, "deploy/db/migrations/0003_business_memory.sql"),
+  "utf8",
+);
+ok(
+  memoryMigration.includes("CREATE TABLE IF NOT EXISTS business_memory"),
+  "memory schema defines business_memory",
+);
+const workflowMigration = readFileSync(
+  join(root, "deploy/db/migrations/0004_workflow_runs.sql"),
+  "utf8",
+);
+for (const table of ["workflow_runs", "workflow_run_steps"]) {
+  ok(
+    workflowMigration.includes(`CREATE TABLE IF NOT EXISTS ${table}`),
+    `workflow schema defines ${table}`,
+  );
+}
 
 const store = readFileSync(join(root, "deploy/tenant/store.js"), "utf8");
 for (const key of ["research", "assistant", "sales", "operations", "developer", "support", "scheduling"]) {
@@ -74,6 +95,14 @@ for (const key of ["research", "assistant", "sales", "operations", "developer", 
 }
 
 const routes = readFileSync(join(root, "deploy/tenant/routes.js"), "utf8");
+ok(
+  routes.includes("/api/business/memory"),
+  "routes expose tenant-scoped business memory",
+);
+ok(
+  routes.includes("/api/business/workflows"),
+  "routes expose tenant-scoped workflows",
+);
 for (const path of [
   "/api/auth/register",
   "/api/auth/login",

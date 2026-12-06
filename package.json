@@ -13,10 +13,11 @@
     "typecheck": "bun deploy/check-backend.mjs",
     "check:tenant": "bun deploy/check-tenant.mjs",
     "check:onboarding": "bun deploy/check-onboarding.mjs",
+    "check:workflows": "bun deploy/check-workflows.mjs",
     "check:ai": "bun deploy/check-ai.mjs",
     "check:live": "bun deploy/check-live.mjs",
     "check:dashboard": "bun deploy/check-dashboard.mjs",
-    "check": "bun run typecheck && bun run check:ai && bun run check:tenant && bun run check:onboarding && bun run build && bun run check:dashboard"
+    "check": "bun run typecheck && bun run check:ai && bun run check:tenant && bun run check:onboarding && bun run check:workflows && bun run build && bun run check:dashboard"
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0"

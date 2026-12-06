@@ -201,6 +201,8 @@ export class TenantStore {
           "agents.manage",
           "tasks.read",
           "workflows.read",
+          "memory.read",
+          "memory.write",
           "activity.read",
           "team.manage",
           "settings.manage",
@@ -286,6 +288,8 @@ export class TenantStore {
           "agents.manage",
           "tasks.read",
           "workflows.read",
+          "memory.read",
+          "memory.write",
           "activity.read",
           "team.manage",
           "settings.manage",
@@ -332,8 +336,97 @@ export class TenantStore {
     return this.batch(statements);
   }
 
+  async listBusinessMemory(businessId, { query = "", limit = 50 } = {}) {
+    const boundedLimit = Math.max(1, Math.min(100, Number(limit) || 50));
+    const search = String(query || "").trim().slice(0, 80);
+    const rows = search
+      ? await this.all(
+          `SELECT * FROM business_memory
+            WHERE business_id = ? AND (title LIKE ? OR content LIKE ?)
+            ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
+          businessId,
+          `%${search}%`,
+          `%${search}%`,
+          boundedLimit,
+        )
+      : await this.all(
+          `SELECT * FROM business_memory
+            WHERE business_id = ?
+            ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
+          businessId,
+          boundedLimit,
+        );
+    return rows.map((row) => this.memoryView(row));
+  }
+
+  memoryView(row) {
+    return {
+      id: row.id,
+      title: row.title,
+      content: row.content,
+      kind: row.kind,
+      pinned: Boolean(row.pinned),
+      source: row.source,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async getBusinessMemory(businessId, memoryId) {
+    const row = await this.first(
+      "SELECT * FROM business_memory WHERE business_id = ? AND id = ? LIMIT 1",
+      businessId,
+      memoryId,
+    );
+    return row ? this.memoryView(row) : null;
+  }
+
+  async createBusinessMemory({ id, businessId, userId, title, content, kind, pinned, now }) {
+    await this.run(
+      `INSERT INTO business_memory
+        (id, business_id, title, content, kind, pinned, source, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?)`,
+      id,
+      businessId,
+      title,
+      content,
+      kind,
+      pinned ? 1 : 0,
+      userId,
+      now,
+      now,
+    );
+    return this.getBusinessMemory(businessId, id);
+  }
+
+  async updateBusinessMemory({ businessId, memoryId, title, content, kind, pinned, now }) {
+    const result = await this.run(
+      `UPDATE business_memory
+          SET title = ?, content = ?, kind = ?, pinned = ?, updated_at = ?
+        WHERE business_id = ? AND id = ?`,
+      title,
+      content,
+      kind,
+      pinned ? 1 : 0,
+      now,
+      businessId,
+      memoryId,
+    );
+    if (!Number(result?.meta?.changes ?? 0)) return null;
+    return this.getBusinessMemory(businessId, memoryId);
+  }
+
+  async deleteBusinessMemory(businessId, memoryId) {
+    const result = await this.run(
+      "DELETE FROM business_memory WHERE business_id = ? AND id = ?",
+      businessId,
+      memoryId,
+    );
+    return Number(result?.meta?.changes ?? 0) > 0;
+  }
+
   async getBusinessOverview(businessId, userId) {
-    const [business, membership, members, agents, tasks, activity, usage, workflows, integrations] =
+    const [business, membership, members, agents, tasks, activity, usage, workflows, integrations, memory] =
       await Promise.all([
         this.getBusiness(businessId),
         this.getMembership(userId, businessId),
@@ -379,6 +472,10 @@ export class TenantStore {
              FROM integrations WHERE business_id = ?`,
           businessId,
         ),
+        this.first(
+          "SELECT COUNT(*) AS count FROM business_memory WHERE business_id = ?",
+          businessId,
+        ),
       ]);
 
     return {
@@ -408,6 +505,7 @@ export class TenantStore {
         workflowsActive: Number(workflows?.active ?? 0),
         integrations: Number(integrations?.total ?? 0),
         integrationsConnected: Number(integrations?.connected ?? 0),
+        memory: Number(memory?.count ?? 0),
       },
       usage: {
         requests: Number(usage?.requests ?? 0),
@@ -454,6 +552,189 @@ export class TenantStore {
     return this.all(
       `SELECT id, agent_key, name, enabled, config_json, created_at
          FROM agents WHERE business_id = ? ORDER BY name ASC`,
+      businessId,
+    );
+  }
+
+  workflowView(row) {
+    let config = {};
+    try {
+      config = JSON.parse(row.config_json || "{}");
+    } catch {
+      config = {};
+    }
+    return {
+      id: row.id,
+      name: row.name,
+      status: row.status,
+      steps: Array.isArray(config.steps) ? config.steps : [],
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async listBusinessWorkflows(businessId) {
+    const rows = await this.all(
+      `SELECT w.*, (SELECT COUNT(*) FROM workflow_runs r WHERE r.workflow_id = w.id) AS runs
+         FROM workflows w WHERE w.business_id = ? ORDER BY w.created_at DESC LIMIT 50`,
+      businessId,
+    );
+    return rows.map((row) => ({ ...this.workflowView(row), runs: Number(row.runs ?? 0) }));
+  }
+
+  async getBusinessWorkflow(businessId, workflowId) {
+    const row = await this.first(
+      "SELECT * FROM workflows WHERE business_id = ? AND id = ? LIMIT 1",
+      businessId,
+      workflowId,
+    );
+    return row ? this.workflowView(row) : null;
+  }
+
+  async createBusinessWorkflow({ id, businessId, name, steps, now }) {
+    await this.run(
+      `INSERT INTO workflows (id, business_id, name, status, config_json, created_at, updated_at)
+       VALUES (?, ?, ?, 'active', ?, ?, ?)`,
+      id,
+      businessId,
+      name,
+      JSON.stringify({ steps }),
+      now,
+      now,
+    );
+    return this.getBusinessWorkflow(businessId, id);
+  }
+
+  async createWorkflowRun({ id, businessId, workflowId, inputText, userId, now }) {
+    await this.run(
+      `INSERT INTO workflow_runs
+        (id, business_id, workflow_id, status, input_text, started_by, created_at, updated_at)
+       VALUES (?, ?, ?, 'running', ?, ?, ?, ?)`,
+      id,
+      businessId,
+      workflowId,
+      inputText || "",
+      userId,
+      now,
+      now,
+    );
+    return this.getWorkflowRun(businessId, id);
+  }
+
+  async getWorkflowRun(businessId, runId) {
+    return this.first(
+      "SELECT * FROM workflow_runs WHERE business_id = ? AND id = ? LIMIT 1",
+      businessId,
+      runId,
+    );
+  }
+
+  async listWorkflowRuns(businessId, workflowId = "", limit = 10) {
+    const bounded = Math.min(Math.max(Number(limit) || 10, 1), 50);
+    const rows = workflowId
+      ? await this.all(
+          `SELECT * FROM workflow_runs WHERE business_id = ? AND workflow_id = ?
+            ORDER BY created_at DESC LIMIT ?`,
+          businessId,
+          workflowId,
+          bounded,
+        )
+      : await this.all(
+          `SELECT * FROM workflow_runs WHERE business_id = ?
+            ORDER BY created_at DESC LIMIT ?`,
+          businessId,
+          bounded,
+        );
+    return rows;
+  }
+
+  async listWorkflowRunSteps(businessId, runId) {
+    return this.all(
+      `SELECT * FROM workflow_run_steps WHERE business_id = ? AND run_id = ?
+        ORDER BY step_index ASC`,
+      businessId,
+      runId,
+    );
+  }
+
+  async createWorkflowStep({
+    id,
+    runId,
+    businessId,
+    stepIndex,
+    agentKey,
+    title,
+    instruction,
+    taskId,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO workflow_run_steps
+        (id, run_id, business_id, step_index, agent_key, title, instruction,
+         status, task_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)`,
+      id,
+      runId,
+      businessId,
+      stepIndex,
+      agentKey,
+      title,
+      instruction,
+      taskId,
+      now,
+      now,
+    );
+    return this.first(
+      "SELECT * FROM workflow_run_steps WHERE id = ? AND business_id = ? LIMIT 1",
+      id,
+      businessId,
+    );
+  }
+
+  async updateWorkflowStep({ id, businessId, status, output, error, now }) {
+    await this.run(
+      `UPDATE workflow_run_steps SET status = ?, output = ?, error = ?, updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      status,
+      output ?? null,
+      error ?? null,
+      now,
+      id,
+      businessId,
+    );
+  }
+
+  async getWorkflowStepByTask(businessId, taskId) {
+    return this.first(
+      `SELECT * FROM workflow_run_steps WHERE business_id = ? AND task_id = ? LIMIT 1`,
+      businessId,
+      taskId,
+    );
+  }
+
+  async finishWorkflowRun({ id, businessId, status, output, error, now }) {
+    await this.run(
+      `UPDATE workflow_runs
+          SET status = ?, output_text = ?, error = ?, updated_at = ?,
+              completed_at = CASE WHEN ? IN ('completed', 'failed', 'cancelled') THEN ? ELSE NULL END
+        WHERE id = ? AND business_id = ?`,
+      status,
+      output ?? null,
+      error ?? null,
+      now,
+      status,
+      now,
+      id,
+      businessId,
+    );
+  }
+
+  async updateTaskStatus(id, businessId, status, now) {
+    await this.run(
+      "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND business_id = ?",
+      status,
+      now,
+      id,
       businessId,
     );
   }

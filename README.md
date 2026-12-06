@@ -37,8 +37,8 @@ remains available only in the backup described below.
 - Session authentication, PBKDF2 password hashing, `__Host-` cookies, CSRF,
   exact-origin checks, rate limits, platform/business roles and tenant isolation.
 - D1 schema and migrations for users, businesses, memberships, sessions, agents,
-  tasks, activities, workflows, integrations, AI usage, audit logs, workspace
-  requests and invitations.
+  tasks, activities, workflows, workflow runs and steps, business knowledge,
+  integrations, AI usage, audit logs, workspace requests and invitations.
 - Worker routes, owner administration and the legacy operator-only AI surface.
 - A read-only `/api/business/bot-city` projection based on real stored agent and
   task data. It does not invent movement, conversations, progress or activity.
@@ -51,8 +51,8 @@ remains available only in the backup described below.
   `/login/` and signed-in customers to `/os/#command`.
 - `/os/` — the authenticated product client: Mission control, Agent center, Bot
   City, Departments, Task center, Approvals, Workflows, Integrations, AI engine,
-  Usage and costs, Analytics, Activity, Team, Settings, Shared memory, and the
-  platform-owner-only Agency center.
+  Usage and costs, Analytics, Activity, Team, Settings, Business knowledge, and
+  the platform-owner-only Agency center.
 - `/agency/` — Worker-gated Agency Center entry. Anonymous `401`, customer `403`,
   platform owner `302` to `/os/#platform`.
 
@@ -71,9 +71,34 @@ Registration creates an account only and refuses to provision a workspace.
 
 The client renders only backend data. It distinguishes configured from
 unconfigured AI, verified from unverified integration rows, and real task
-records from empty states. It does not simulate agent activity, connections,
-progress or workflow execution. Motion is native CSS/SVG plus View Transitions,
-with a reduced-motion path and no animation dependency.
+records from empty states. It does not simulate agent activity or connections.
+Workflow runs, step progress and approvals are persisted from real provider
+calls; when the provider is unconfigured the run fails and records that failure.
+Motion is native CSS/SVG plus View Transitions, with a reduced-motion path and
+no animation dependency.
+
+## Business knowledge and workflows
+
+- `POST /api/business/memory` stores a tenant-scoped fact, preference, process or
+  client note. Owners write; members read. The newest and pinned entries are
+  injected as labelled reference data into direct AI calls and workflow steps.
+- `GET /api/business/workflows` returns installed workflows, their steps and
+  durable run history. `POST /api/business/workflows` installs a template or a
+  validated custom sequence (up to six provisioned-agent steps).
+- `POST /api/business/workflows/:id/run` executes the sequence through the real
+  AI engine, creating a task and step row for every step. A sensitive step pauses
+  the run as `needs_approval`; approving the task resumes the next step, rejecting
+  closes the run.
+- No progress, output or approval state is fabricated. Provider failures close
+  the step and run as `failed` with a stored error.
+
+## Foundation notes
+
+- `docs/AETHON-AUDIT.md` — evidence-based audit of Aethon Agency OS, its real
+  versus partial features, security findings, licensing and the port map.
+- `docs/FREE-HOSTING.md` — the €0 hosting investigation and exact limits.
+- `docs/CUA-SETUP.md` — CUA Driver installation, agent connection, verification
+  evidence and security boundary.
 
 ## Run locally
 
@@ -109,8 +134,9 @@ No external AI provider is called and no AI key is required.
 
 ```bash
 bun run check:onboarding # public request, approval, invitation, surface and isolation checks
-bun run check:tenant    # 115 tenant, auth, approval, Bot City and isolation checks
-bun run check:ai        # AI engine, allowlist, limits, approval and telemetry checks
+bun run check:tenant    # 128 tenant, auth, knowledge, approval and isolation checks
+bun run check:workflows # 32 workflow execution, isolation and approval-resume checks
+bun run check:ai        # 69 AI engine, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
 bun run build           # bundles the backend Worker graph to build/worker.js
 bun run check:dashboard # local dashboard HTTP/secondary smoke check
@@ -141,9 +167,10 @@ deploy/
   tenant/routes.js          authenticated API handlers
   tenant/bot-city.js        read-only Bot City projection (real stored data)
   tenant/store.js           tenant-scoped D1 access layer
+  tenant/workflow-runner.js durable multi-step executor and templates
   tenant/local-d1.mjs       shared local SQLite D1 adapter (dev/tests only)
   empty-assets/             legacy sentinel, no longer used by the manifest
-  db/migrations/            0001 schema + 0002 gated onboarding
+  db/migrations/            0001 schema, 0002 onboarding, 0003 knowledge, 0004 runs
   check-onboarding.mjs      end-to-end onboarding and access-boundary checks
   check-tenant.mjs          tenant/auth/API integration checks
   check-ai.mjs              AI Engine checks

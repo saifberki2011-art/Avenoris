@@ -299,13 +299,23 @@ export function permissionsForRole(role) {
         "agents.manage",
         "tasks.read",
         "workflows.read",
+        "memory.read",
+        "memory.write",
         "activity.read",
         "team.manage",
         "settings.manage",
         "usage.read",
         "ai.execute",
       ]
-    : ["overview.read", "agents.read", "tasks.read", "workflows.read", "activity.read", "usage.read"];
+    : [
+        "overview.read",
+        "agents.read",
+        "tasks.read",
+        "workflows.read",
+        "memory.read",
+        "activity.read",
+        "usage.read",
+      ];
 }
 
 export function assertOwner(membership) {

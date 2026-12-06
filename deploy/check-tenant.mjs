@@ -11,7 +11,7 @@ import {
 } from "./tenant/auth.js";
 
 const d1 = new LocalD1();
-for (const file of ["0001_multitenant.sql", "0002_onboarding.sql"]) {
+for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_business_memory.sql", "0004_workflow_runs.sql"]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }
 d1.exec("PRAGMA foreign_keys = ON");
@@ -28,14 +28,21 @@ const env = {
 // The tenant AI route is exercised against a fake provider. No request leaves
 // this process; the same policy and approval gate used by the Worker applies.
 const realFetch = globalThis.fetch;
-globalThis.fetch = async () =>
-  new Response(
+let lastProviderBody = null;
+globalThis.fetch = async (_url, init) => {
+  try {
+    lastProviderBody = JSON.parse(init?.body || "{}");
+  } catch {
+    lastProviderBody = null;
+  }
+  return new Response(
     JSON.stringify({
       choices: [{ message: { content: "Tenant-scoped research draft." } }],
       usage: { prompt_tokens: 31, completion_tokens: 9, total_tokens: 40 },
     }),
     { status: 200, headers: { "content-type": "application/json" } },
   );
+};
 let sequence = 0;
 let passed = 0;
 
@@ -490,6 +497,103 @@ const cAi = await request("/api/business/ai/execute", {
   body: { agentId: "research", prompt: "Draft a brief." },
 });
 assert(cAi.response.status === 403, "member cannot execute AI without the permission");
+
+const memoryCreate = await request("/api/business/memory", {
+  method: "POST",
+  cookie: cookieA,
+  csrf: csrfA,
+  body: {
+    title: "Holiday hours",
+    content: "We are closed on 25 and 26 December and reopen on 27 December.",
+    kind: "fact",
+    pinned: true,
+  },
+});
+assert(memoryCreate.response.status === 201, "owner can add tenant business knowledge");
+const memoryId = memoryCreate.payload.memory.id;
+const memoryA = await request("/api/business/memory", { cookie: cookieA });
+assert(
+  memoryA.payload.entries.some((entry) => entry.id === memoryId && entry.pinned === true),
+  "business knowledge is listed for its tenant",
+);
+const memoryB = await request("/api/business/memory", { cookie: cookieB });
+assert(
+  memoryB.response.status === 200 &&
+    !memoryB.payload.entries.some((entry) => entry.id === memoryId),
+  "business knowledge is not visible to another tenant",
+);
+const crossMemory = await request(`/api/business/memory/${memoryId}`, {
+  method: "PATCH",
+  cookie: cookieB,
+  csrf: csrfB,
+  body: { title: "Stolen", content: "Cross-tenant write.", kind: "fact" },
+});
+assert(crossMemory.response.status === 404, "another tenant cannot update A's knowledge");
+const memberMemory = await request("/api/business/memory", { cookie: cookieC });
+assert(
+  memberMemory.response.status === 200 &&
+    memberMemory.payload.entries.some((entry) => entry.id === memoryId),
+  "a member can read the tenant knowledge base",
+);
+const memberMemoryWrite = await request("/api/business/memory", {
+  method: "POST",
+  cookie: cookieC,
+  csrf: csrfC,
+  body: { title: "Member entry", content: "Members cannot write.", kind: "fact" },
+});
+assert(memberMemoryWrite.response.status === 403, "a member cannot write tenant knowledge");
+const aiWithMemory = await request("/api/business/ai/execute", {
+  method: "POST",
+  cookie: cookieA,
+  csrf: csrfA,
+  body: { agentId: "assistant", prompt: "Draft a holiday notice for clients." },
+});
+assert(aiWithMemory.response.status === 200, "AI execution still succeeds with tenant knowledge");
+assert(
+  JSON.stringify(lastProviderBody || {}).includes("Holiday hours"),
+  "business knowledge is injected into the provider context",
+);
+const memoryUpdate = await request(`/api/business/memory/${memoryId}`, {
+  method: "PATCH",
+  cookie: cookieA,
+  csrf: csrfA,
+  body: {
+    title: "Holiday hours",
+    content: "Closed 25-26 December; reopen 27 December at 09:00.",
+    kind: "process",
+    pinned: true,
+  },
+});
+assert(
+  memoryUpdate.response.status === 200 && memoryUpdate.payload.memory.kind === "process",
+  "owner can update tenant knowledge",
+);
+const memorySearch = await request("/api/business/memory?q=reopen", { cookie: cookieA });
+assert(
+  memorySearch.payload.entries.some((entry) => entry.id === memoryId),
+  "business knowledge supports a tenant-scoped search",
+);
+const memoryDelete = await request(`/api/business/memory/${memoryId}`, {
+  method: "DELETE",
+  cookie: cookieA,
+  csrf: csrfA,
+});
+assert(memoryDelete.response.status === 200, "owner can remove tenant knowledge");
+const memoryAfterDelete = await request("/api/business/memory", { cookie: cookieA });
+assert(
+  !memoryAfterDelete.payload.entries.some((entry) => entry.id === memoryId),
+  "deleted knowledge is no longer listed",
+);
+const memoryAudit = await d1
+  .prepare("SELECT action FROM audit_log WHERE target_id = ? ORDER BY created_at")
+  .bind(memoryId)
+  .all();
+assert(
+  ["memory.created", "memory.updated", "memory.deleted"].every((action) =>
+    memoryAudit.results.some((row) => row.action === action),
+  ),
+  "knowledge changes are written to the audit log",
+);
 
 const tasksBeforeDecision = await request("/api/business/tasks", { cookie: cookieA });
 const pendingTask = tasksBeforeDecision.payload.tasks.find(

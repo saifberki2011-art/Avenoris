@@ -20,7 +20,7 @@ try {
 }
 
 const db = new LocalD1();
-for (const file of ["0001_multitenant.sql", "0002_onboarding.sql"]) {
+for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_business_memory.sql", "0004_workflow_runs.sql"]) {
   db.exec(
     readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"),
   );

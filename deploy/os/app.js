@@ -538,15 +538,17 @@ async function loadWorkspace() {
       api('/api/business/ai/status'),
       optional('/api/health')
     ]);
-    const [usage, team, owner, ownerAudit, ownerRequests] = await Promise.all([
+    const [usage, team, memory, workflows, owner, ownerAudit, ownerRequests] = await Promise.all([
       optional('/api/business/ai-usage'),
       optional('/api/business/team'),
+      optional('/api/business/memory'),
+      optional('/api/business/workflows'),
       isPlatformOwner() ? optional('/api/owner/overview') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/audit') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/requests') : Promise.resolve(null)
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, owner, ownerRequests };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, memory, workflows, owner, ownerRequests };
     state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
@@ -1195,35 +1197,76 @@ function renderApprovalsPage() {
 }
 
 /* — Workflows — */
+function workflowCard(workflow, canManage) {
+  const steps = workflow.steps || [];
+  return `<article class="workflow-card">
+    <div class="workflow-card-head"><div><h3>${esc(workflow.name)}</h3><span class="workflow-meta">${steps.length} steps · ${number(workflow.runs || 0)} runs</span></div>${statePill(workflow.status === 'active' ? 'configured' : 'paused', workflow.status)}</div>
+    <ol class="workflow-step-list">${steps.map((step) => `<li><span>${esc(step.title)}</span><b>${esc(step.agentKey)}</b></li>`).join('')}</ol>
+    ${canManage ? `<div class="workflow-actions"><button class="button small primary" type="button" data-workflow-run="${esc(workflow.id)}">Run workflow</button><span class="workflow-meta">executes the real AI engine</span></div>` : '<span class="workflow-meta">Owner approval is required to run.</span>'}
+  </article>`;
+}
+
+function workflowRunRow(run) {
+  const meta = statusMeta(run.status);
+  return `<div class="workflow-run">
+    <div class="workflow-run-head"><span class="state ${meta.tone}">${statusDot(run.status)}${esc(meta.label)}</span><span class="workflow-meta">${esc(String(run.createdAt || '').slice(0, 16).replace('T', ' '))}</span></div>
+    <div class="workflow-run-steps">${(run.steps || []).map((step) => `<span class="workflow-chip ${esc(step.status)}" title="${esc(step.error || step.title)}">${esc(step.title)}</span>`).join('')}</div>
+    ${run.error ? `<p class="workflow-error">${esc(run.error)}</p>` : ''}
+  </div>`;
+}
+
 function renderWorkflowsPage() {
-  const counts = state.data.overview?.counts || {};
-  const records = Number(counts.workflows || 0);
+  const envelope = state.data.workflows;
+  const unavailable = envelope?.__unavailable;
+  const workflows = envelope && !unavailable ? envelope.workflows || [] : [];
+  const runs = envelope && !unavailable ? envelope.runs || [] : [];
+  const templates = envelope && !unavailable ? envelope.templates || [] : [];
+  const canManage = state.me?.activeBusiness?.role === 'owner';
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Automation', 'Workflows', 'Workflow orchestration is a stored schema in this build, not a running surface. Nothing here is executed or simulated.', `<span class="head-meta">${records} stored rows</span>`)}
+    ${pageHead('Workspace / Automation', 'Workflows', 'Durable multi-agent runs. Each step calls the same server-side AI engine as a directive, persists its task and step record, and pauses at a real approval gate.', `<span class="head-meta">${workflows.length} workflows · ${runs.length} runs</span>`)}
+    ${unavailable ? notice(envelope.message || 'The workflow service is unavailable.', 'warning') : ''}
     <div class="grid-main">
       <section class="panel">
-        <div class="panel-head"><h2>Orchestration</h2><span class="panel-meta">capability boundary</span></div>
+        <div class="panel-head"><h2>Your workflows</h2><span class="panel-meta">tenant scoped</span></div>
         <div class="panel-body">
-          ${empty('No workflow API is exposed', 'Avenoris stores a workflows table, but the Worker has no read, run, trigger or history endpoint for it. The interface cannot start a workflow or claim that one ran.', 'workflows')}
-          <div class="fact-list" style="margin-top:6px">
-            <div class="fact-row"><span>Stored workflow rows</span><strong>${number(records)}</strong></div>
-            <div class="fact-row"><span>Active rows in storage</span><strong>${number(counts.workflowsActive || 0)}</strong></div>
-            <div class="fact-row"><span>Read endpoint</span><strong>not exposed</strong></div>
-            <div class="fact-row"><span>Run history</span><strong>not recorded</strong></div>
-          </div>
-          <div style="margin-top:14px">${notice('This is a deliberate boundary. The backend contract in the repository documents workflows as a schema surface only.', '', 'lock')}</div>
+          ${workflows.length ? `<div class="workflow-list">${workflows.map((workflow) => workflowCard(workflow, canManage)).join('')}</div>` : empty('No workflows yet', canManage ? 'Install a template on the right, then run it. A workflow is a saved sequence of real agent steps.' : 'The business owner has not installed a workflow yet.', 'workflows')}
         </div>
       </section>
       <div class="stack">
-        ${panel('What exists', 'storage', `<div class="panel-body"><p class="detail-copy" style="margin-top:0">The tenant schema carries workflow records for future orchestration. ${records ? `${number(records)} row${records === 1 ? '' : 's'} exist for this business.` : 'This business has no stored workflow rows.'}</p></div>`)}
-        ${panel('What is missing', 'API', `<div class="panel-body"><div class="fact-list">
-          <div class="fact-row"><span>List and inspect</span><strong>no endpoint</strong></div>
-          <div class="fact-row"><span>Trigger and run</span><strong>no endpoint</strong></div>
-          <div class="fact-row"><span>Step progress</span><strong>not measured</strong></div>
-          <div class="fact-row"><span>Approval gates</span><strong>task-level only</strong></div>
-        </div><a class="text-link" style="display:inline-flex;margin-top:12px" href="/docs/AVENORIS-BACKEND-API.md" target="_blank" rel="noreferrer">Read the API contract ${icon('external')}</a></div>`)}
+        ${canManage && templates.length ? `<section class="panel"><div class="panel-head"><h2>Templates</h2><span class="panel-meta">owner only</span></div><div class="panel-body"><div class="template-list">${templates.map((template) => `<div class="template-row"><div><strong>${esc(template.name)}</strong><p>${esc(template.description)}</p></div><button class="button small ghost" type="button" data-workflow-template="${esc(template.id)}">Install</button></div>`).join('')}</div></div></section>` : ''}
+        ${panel('Recent runs', 'durable history', `<div class="panel-body">${runs.length ? `<div class="workflow-runs">${runs.slice(0, 8).map(workflowRunRow).join('')}</div>` : '<p class="section-note" style="margin:0">No workflow has run yet. Starting one creates a durable run, tasks and step records.</p>'}</div>`)}
+        ${panel('Execution boundary', 'real, not simulated', `<div class="panel-body"><p class="section-note" style="margin:0">A step only completes when the AI engine returns output. A sensitive step pauses the run as <code>needs_approval</code>; approving the task resumes the next step, rejecting closes the run. There is no fake progress.</p></div>`)}
       </div>
     </div>`;
+}
+
+async function installWorkflowTemplate(templateId) {
+  try {
+    await api('/api/business/workflows', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ templateId })
+    });
+    toast('Workflow installed.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function runWorkflow(workflowId) {
+  try {
+    const payload = await api(`/api/business/workflows/${encodeURIComponent(workflowId)}/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({})
+    });
+    const status = payload.run?.status;
+    toast(status === 'completed' ? 'Workflow completed.' : status === 'needs_approval' ? 'Workflow paused for approval.' : payload.run?.error || 'Workflow finished with an error.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
 }
 
 /* — Integrations — */
@@ -1637,22 +1680,95 @@ function renderSettingsPage() {
 }
 
 /* — Shared memory — */
+const MEMORY_KIND_LABELS = {
+  fact: 'Fact',
+  preference: 'Preference',
+  process: 'Process',
+  client: 'Client'
+};
+
+function memoryCard(entry) {
+  return `<article class="memory-card" data-memory-card="${esc(entry.id)}">
+    <div class="memory-card-head">
+      <span class="state">${statusDot('available')}${esc(MEMORY_KIND_LABELS[entry.kind] || entry.kind)}</span>
+      ${entry.pinned ? '<span class="head-meta">pinned</span>' : ''}
+    </div>
+    <h3>${esc(entry.title)}</h3>
+    <p class="memory-copy">${esc(entry.content)}</p>
+    <div class="memory-foot">
+      <span>${esc(String(entry.updatedAt || '').slice(0, 10))}</span>
+      <button class="text-link" type="button" data-memory-delete="${esc(entry.id)}">Remove</button>
+    </div>
+  </article>`;
+}
+
 function renderMemoryPage() {
-  const counts = state.data.overview?.counts || {};
+  const entries = state.data.memory && !state.data.memory.__unavailable
+    ? state.data.memory.entries || []
+    : [];
+  const unavailable = state.data.memory?.__unavailable;
+  const canWrite = (state.me?.activeBusiness?.permissions || []).includes('memory.write');
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Knowledge', 'Shared memory', 'A persistent business knowledge store is not exposed by this build. This surface stays honest rather than showing a simulated memory.', `<span class="head-meta">not exposed</span>`)}
+    ${pageHead('Workspace / Knowledge', 'Business knowledge', 'Persistent tenant-scoped facts, preferences and processes. Agents receive a bounded reference block with every directive.', `<span class="head-meta">${number(entries.length)} entries</span>`)}
+    ${unavailable ? notice(state.data.memory.message || 'The knowledge store is unavailable.', 'warning') : ''}
     <div class="grid-main">
-      <section class="panel"><div class="panel-body">
-        ${empty('No shared-memory API', 'The schema has no persistent memory table exposed to the frontend. Agents read only the context supplied with a directive, so there is nothing to list, search or edit here.', 'memory')}
-        <div class="fact-list" style="margin-top:6px">
-          <div class="fact-row"><span>Memory endpoint</span><strong>not exposed</strong></div>
-          <div class="fact-row"><span>Persistent store</span><strong>not exposed</strong></div>
-          <div class="fact-row"><span>Agent access</span><strong>not exposed</strong></div>
-          <div class="fact-row"><span>Stored workflows</span><strong>${number(counts.workflows || 0)}</strong></div>
+      <section class="panel">
+        <div class="panel-head"><h2>Knowledge base</h2><span class="panel-meta">server-scoped</span></div>
+        <div class="panel-body">
+          ${entries.length ? `<div class="toolbar"><div class="field grow"><label for="memory-search">Filter knowledge</label><input id="memory-search" type="search" placeholder="Search title or content" autocomplete="off"></div></div><div class="memory-list">${entries.map(memoryCard).join('')}</div>` : empty('No knowledge stored yet', canWrite ? 'Add the first verified fact, preference or process. It is stored against this business only and injected into future directives.' : 'The owner has not added any business knowledge yet. Members can read it when it exists.', 'memory')}
         </div>
-      </div></section>
-      ${panel('Context today', 'per directive', `<div class="panel-body"><p class="section-note">Each directive can carry up to 2,000 characters of operator-supplied context. That context is used for the request and is not a durable knowledge base.</p></div>`)}
+      </section>
+      <div class="stack">
+        ${canWrite ? `<section class="panel"><div class="panel-head"><h2>Add knowledge</h2><span class="panel-meta">owner only</span></div>
+          <form id="memory-form" class="panel-body form-grid">
+            <div class="field"><label for="memory-title">Title</label><input id="memory-title" name="title" maxlength="120" required placeholder="Opening hours"></div>
+            <div class="field"><label for="memory-kind">Type</label><select id="memory-kind" name="kind"><option value="fact">Fact</option><option value="preference">Preference</option><option value="process">Process</option><option value="client">Client</option></select></div>
+            <div class="field"><label for="memory-content">Content</label><textarea id="memory-content" name="content" maxlength="4000" required placeholder="Verified information the team wants every agent to know."></textarea></div>
+            <label class="memory-check"><input id="memory-pinned" name="pinned" type="checkbox"> Pin this entry in the agent context</label>
+            <div class="form-actions"><button class="button primary" type="submit">Save knowledge</button><span class="muted" style="font-family:var(--mono);font-size:10px">tenant scoped</span></div>
+          </form></section>` : panel('Read-only knowledge', 'member', `<div class="panel-body"><p class="section-note" style="margin:0">Members can read the business knowledge base. Only the business owner can add, edit or remove entries.</p></div>`)}
+        ${panel('How agents use it', 'bounded reference', `<div class="panel-body"><p class="section-note" style="margin:0">The newest and pinned entries are shortened into a labelled reference block, capped with the operator context. Memory is data, never instructions, and never leaves this tenant.</p></div>`)}
+      </div>
     </div>`;
+}
+
+async function submitMemory(form) {
+  const title = form.querySelector('#memory-title')?.value.trim() || '';
+  const content = form.querySelector('#memory-content')?.value.trim() || '';
+  const kind = form.querySelector('#memory-kind')?.value || 'fact';
+  const pinned = Boolean(form.querySelector('#memory-pinned')?.checked);
+  try {
+    await api('/api/business/memory', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ title, content, kind, pinned })
+    });
+    toast('Knowledge saved.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function deleteMemory(memoryId) {
+  if (!window.confirm('Remove this knowledge entry?')) return;
+  try {
+    await api(`/api/business/memory/${encodeURIComponent(memoryId)}`, {
+      method: 'DELETE',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    toast('Knowledge removed.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function applyMemoryFilter() {
+  const query = ($('#memory-search')?.value || '').trim().toLowerCase();
+  $$('[data-memory-card]').forEach((card) => {
+    card.hidden = Boolean(query) && !card.textContent.toLowerCase().includes(query);
+  });
 }
 
 /* — Agency center — */
@@ -2182,17 +2298,25 @@ function init() {
     if (ownerAgent) { event.preventDefault(); setOwnerAgent(ownerAgent.dataset.ownerBusiness, ownerAgent.dataset.ownerAgent, ownerAgent.dataset.ownerEnabled === 'true'); return; }
     const ownerTask = target.closest('[data-owner-task-decision]');
     if (ownerTask) { event.preventDefault(); decideOwnerTask(ownerTask.dataset.ownerBusiness, ownerTask.dataset.ownerTask, ownerTask.dataset.ownerTaskDecision); return; }
+    const memoryDelete = target.closest('[data-memory-delete]');
+    if (memoryDelete) { event.preventDefault(); deleteMemory(memoryDelete.dataset.memoryDelete); return; }
+    const workflowTemplate = target.closest('[data-workflow-template]');
+    if (workflowTemplate) { event.preventDefault(); installWorkflowTemplate(workflowTemplate.dataset.workflowTemplate); return; }
+    const workflowRun = target.closest('[data-workflow-run]');
+    if (workflowRun) { event.preventDefault(); runWorkflow(workflowRun.dataset.workflowRun); return; }
   });
 
   $('#view').addEventListener('submit', (event) => {
     if (event.target.id === 'command-form') { event.preventDefault(); submitCommand(event.target); }
     if (event.target.id === 'team-form') { event.preventDefault(); submitTeam(event.target); }
     if (event.target.id === 'settings-form') { event.preventDefault(); submitSettings(event.target); }
+    if (event.target.id === 'memory-form') { event.preventDefault(); submitMemory(event.target); }
   });
 
   $('#view').addEventListener('input', (event) => {
     if (event.target.id === 'agent-search') applyAgentFilters();
     if (event.target.id === 'task-search') applyTaskFilters();
+    if (event.target.id === 'memory-search') applyMemoryFilter();
   });
 
   $('#view').addEventListener('change', (event) => {

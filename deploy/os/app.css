@@ -1158,6 +1158,34 @@ button.city-core:focus-visible { outline: 2px solid var(--accent); outline-offse
 .detail-field { display: grid; gap: 2px; padding: 9px 11px; background: var(--surface); }
 .detail-field span { color: var(--muted); font-size: 10px; }
 .detail-field strong { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10.5px; font-weight: 400; overflow-wrap: anywhere; }
+.workflow-list, .template-list, .workflow-runs { display: grid; gap: 10px; }
+.workflow-card { display: grid; gap: 10px; padding: 13px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.workflow-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.workflow-card h3 { margin: 0; font-family: var(--display); font-size: 15px; font-weight: 500; }
+.workflow-meta { color: var(--muted); font-family: var(--mono); font-size: 9.5px; }
+.workflow-step-list { display: grid; gap: 5px; margin: 0; padding-left: 18px; color: var(--ink-2); font-size: 11.5px; }
+.workflow-step-list li { display: flex; justify-content: space-between; gap: 10px; }
+.workflow-step-list b { color: var(--muted); font-family: var(--mono); font-size: 9.5px; font-weight: 400; }
+.workflow-actions { display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--line-soft); padding-top: 9px; }
+.template-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
+.template-row strong { display: block; font-size: 12px; font-weight: 600; }
+.template-row p { margin: 3px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; }
+.workflow-run { display: grid; gap: 7px; padding: 10px 11px; border: 1px solid var(--line); border-radius: 9px; }
+.workflow-run-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.workflow-run-steps { display: flex; flex-wrap: wrap; gap: 5px; }
+.workflow-chip { padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink-2); font-size: 9.5px; }
+.workflow-chip.completed { border-color: rgba(47, 106, 79, 0.3); color: #2f6a4f; }
+.workflow-chip.failed { border-color: rgba(153, 61, 47, 0.3); color: #993d2f; }
+.workflow-chip.needs_approval { border-color: rgba(154, 108, 37, 0.35); color: #8a5f1f; }
+.workflow-error { margin: 0; color: #993d2f; font-size: 10.5px; line-height: 1.45; }
+.memory-list { display: grid; gap: 10px; margin-top: 12px; }
+.memory-card { display: grid; gap: 7px; padding: 13px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.memory-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.memory-card h3 { margin: 0; font-family: var(--display); font-size: 15px; font-weight: 500; letter-spacing: -0.01em; }
+.memory-copy { margin: 0; color: var(--ink-2); font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.memory-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 3px; color: var(--muted); font-family: var(--mono); font-size: 9.5px; }
+.memory-check { display: flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: 11.5px; }
+.memory-check input { width: 15px; height: 15px; accent-color: var(--ink); }
 .detail-list { display: grid; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
 .detail-list-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 11px; border: 0; border-bottom: 1px solid var(--line-soft); background: transparent; color: inherit; text-align: left; font-size: 11.5px; }
 .detail-list-row:last-child { border-bottom: 0; }

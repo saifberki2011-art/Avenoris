@@ -221,6 +221,13 @@ membership. All tenant queries include the server-derived `business_id`.
 | GET | `/api/business/ai/status` | session | `usage.read` |
 | POST | `/api/business/ai/execute` | session + CSRF | `ai.execute` |
 | GET | `/api/business/ai-usage` | session | `usage.read` |
+| GET | `/api/business/memory` | session | `memory.read` |
+| POST | `/api/business/memory` | session + CSRF | `memory.write` / owner |
+| PATCH | `/api/business/memory/:id` | session + CSRF | `memory.write` / owner |
+| DELETE | `/api/business/memory/:id` | session + CSRF | `memory.write` / owner |
+| GET | `/api/business/workflows` | session | `workflows.read` |
+| POST | `/api/business/workflows` | session + CSRF | business owner |
+| POST | `/api/business/workflows/:id/run` | session + CSRF | business owner |
 | GET | `/api/owner/overview` | session | `platform_owner` |
 | GET | `/api/owner/audit` | session | `platform_owner` |
 | GET | `/api/owner/requests` | session | `platform_owner` |
@@ -335,7 +342,7 @@ Response `201`:
       "industry": "Barbershops & Salons",
       "status": "active",
       "role": "owner",
-      "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
+      "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "memory.read", "memory.write", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
     }
   ],
   "activeBusiness": {
@@ -345,7 +352,7 @@ Response `201`:
     "industry": "Barbershops & Salons",
     "status": "active",
     "role": "owner",
-    "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
+    "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "memory.read", "memory.write", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
   },
   "activeBusinessId": "business-uuid",
   "csrfToken": "opaque-csrf-token",
@@ -591,7 +598,7 @@ Permission: `overview.read`.
   },
   "membership": {
     "role": "owner",
-    "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
+    "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "memory.read", "memory.write", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
   },
   "counts": {
     "members": 1,
@@ -1224,6 +1231,122 @@ as `platform.business_status_changed`.
 
 ---
 
+## 13a. Business knowledge
+
+Business knowledge is persistent, tenant-scoped reference data. It is never
+shared between businesses, and it is injected as data (not instructions) into
+direct AI calls and workflow steps.
+
+### `GET /api/business/memory?q=`
+
+Permission: `memory.read`. Returns up to 100 entries, pinned first and newest
+first. `q` is an optional 80-character substring filter over title and content.
+
+```json
+{
+  "ok": true,
+  "entries": [
+    {
+      "id": "memory-uuid",
+      "title": "Holiday hours",
+      "content": "Closed 25-26 December; reopen 27 December at 09:00.",
+      "kind": "process",
+      "pinned": true,
+      "source": "manual",
+      "createdAt": "2026-12-06T12:00:00.000Z",
+      "updatedAt": "2026-12-06T12:00:00.000Z"
+    }
+  ]
+}
+```
+
+### `POST /api/business/memory`
+
+Requires `memory.write`, CSRF and an active business. `kind` is one of `fact`,
+`preference`, `process`, `client`; title is 3–120 characters and content is
+3–4,000. Returns `201` with `{ ok, memory }`. `PATCH` and `DELETE` use the same
+permission and return the updated entry or `{ ok, deleted: true }`.
+
+Every create, update and delete writes an `audit_log` row. Another tenant gets
+`404 MEMORY_NOT_FOUND` even with a valid id.
+
+---
+
+## 13b. Workflows
+
+A workflow is a saved sequence of 1–6 steps, each assigned to a provisioned
+business agent. A run executes the same server-side AI engine as a direct
+directive and persists one task and one `workflow_run_steps` row per step.
+
+### `GET /api/business/workflows`
+
+Permission: `workflows.read`. Returns installed workflows, the three built-in
+templates, and the 20 newest durable runs with their steps.
+
+```json
+{
+  "ok": true,
+  "workflows": [
+    {
+      "id": "workflow-uuid",
+      "name": "Client follow-up",
+      "status": "active",
+      "steps": [
+        { "agentKey": "research", "title": "Review the client", "instruction": "…" }
+      ],
+      "runs": 1
+    }
+  ],
+  "templates": [
+    { "id": "client-follow-up", "name": "Client follow-up", "description": "…", "steps": [] }
+  ],
+  "runs": [
+    {
+      "id": "run-uuid",
+      "workflowId": "workflow-uuid",
+      "status": "needs_approval",
+      "steps": [
+        { "index": 0, "title": "Review the client", "status": "completed", "taskId": "task-uuid" }
+      ]
+    }
+  ]
+}
+```
+
+### `POST /api/business/workflows`
+
+Business owner + CSRF. Install a template with `{ "templateId": "client-follow-up" }`
+or create a custom sequence:
+
+```json
+{
+  "name": "Approval pipeline",
+  "steps": [
+    { "agentKey": "research", "title": "Collect facts", "instruction": "…" },
+    { "agentKey": "support", "title": "Send update", "instruction": "…" }
+  ]
+}
+```
+
+Agent keys must be provisioned for that business; instructions are 10–1,500
+characters; names are 2–100 characters. Invalid input returns `400`.
+
+### `POST /api/business/workflows/:id/run`
+
+Business owner + CSRF. Optional `{ "input": "…" }` (max 1,000 characters).
+Returns `{ ok, run }` with the durable run and every step.
+
+Run statuses: `running`, `needs_approval`, `completed`, `failed`, `cancelled`.
+A sensitive step pauses the run and its task. Approving that task through
+`POST /api/business/tasks/:id/decision` resumes at the next step; rejecting it
+closes the run as `failed`. The decision response includes
+`workflow: { id, status }`.
+
+A provider failure closes the step, task and run as `failed` with a stored error.
+No progress or output is fabricated when the provider is unavailable.
+
+---
+
 ## 14. Data structures and D1 ownership
 
 The D1 migration is `deploy/db/migrations/0001_multitenant.sql`. Every
@@ -1238,13 +1361,17 @@ tenant-owned table carries `business_id`:
 | `agents` | seven business-owned agent rows | yes |
 | `tasks` | execution records and approvals | yes |
 | `activities` | business activity feed | yes |
-| `workflows` | schema/read surface (not yet exposed as an API) | yes |
-| `integrations` | schema/read surface (not yet exposed as an API) | yes |
+| `workflows` | saved step definitions | yes |
+| `workflow_runs` | durable run status, input, output, error | yes |
+| `workflow_run_steps` | per-step agent, task, status, output, error | yes |
+| `business_memory` | tenant knowledge entries | yes |
+| `integrations` | schema only (no integration API) | yes |
 | `ai_usage` | provider request metadata/tokens/latency | yes |
 | `audit_log` | security and admin events | optional business |
 
-The frontend never receives SQL credentials or direct database access. The
-Worker binds D1 as `DB`.
+The migrations are `0001_multitenant.sql`, `0002_onboarding.sql`,
+`0003_business_memory.sql` and `0004_workflow_runs.sql`. The frontend never
+receives SQL credentials or direct database access. The Worker binds D1 as `DB`.
 
 ---
 
