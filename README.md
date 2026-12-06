@@ -115,8 +115,9 @@ no animation dependency.
 
 ## Multi-agent orchestrator
 
-- `POST /api/business/orchestrations` takes one goal and asks the configured
-  cloud provider for a JSON delegation plan. The plan is validated against the
+- `POST /api/business/orchestrations` first runs an authorized read-only
+  business-knowledge lookup (recorded as a tool execution) and then asks the
+  configured cloud provider for a JSON delegation plan. The plan is validated against the
   business's enabled agents and a strict dependency rule before any task is
   created.
 - Each delegated step is a real persisted task with its own provider call,
@@ -213,7 +214,7 @@ bun run check:onboarding # public request, approval, invitation, surface and iso
 bun run check:tenant    # 128 tenant, auth, knowledge, approval and isolation checks
 bun run check:workflows # 53 workflow execution, chaining, concurrency, stale-run and approval checks
 bun run check:orchestrator # 58 planner, delegation, retry, verification, recovery, approval and isolation checks
-bun run check:platform  # 124 provider-chain, document, integration, n8n, tool, job, agent-policy and account checks
+bun run check:platform  # 134 provider-chain, document, integration, n8n, tool, job, agent-policy and account checks
 bun run check:ai        # 80 AI engine, provider adapter, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
 bun run build           # bundles the backend Worker graph to build/worker.js

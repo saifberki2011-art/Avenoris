@@ -1640,7 +1640,7 @@ async function handleOwnerAgentToggle(request, store, context, businessId, agent
   }
   const business = await store.getOwnerBusiness(businessId);
   if (!business) throw new TenantError("BUSINESS_NOT_FOUND", "Business not found.", 404);
-  const updated = await store.setPlatformAgentEnabled(businessId, agentId, body.enabled, nowIso());
+  const updated = await store.setPlatformAgentEnabled(businessId, agentId, body.enabled);
   if (!updated) throw new TenantError("AGENT_NOT_FOUND", "Agent not found in this business.", 404);
   await store.audit({
     actorUserId: context.user.id,

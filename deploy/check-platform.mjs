@@ -506,6 +506,10 @@ const n8nConnect = await request("/api/business/n8n/connection", {
 assert(n8nConnect.payload.connection.status === "connected", "n8n is verified through its workflow API");
 assert(n8nConnect.payload.webhookSecretIssued === true, "a webhook secret is issued when none is supplied");
 assert(
+  typeof n8nConnect.payload.webhookSecret === "string" && n8nConnect.payload.webhookSecret.length >= 20,
+  "the generated signing secret is returned once for configuration",
+);
+assert(
   !JSON.stringify(n8nConnect.payload).includes("n8n-test-key"),
   "the n8n API key is never returned",
 );
@@ -520,6 +524,7 @@ const n8nUpdate = await request("/api/business/n8n/connection", {
   body: { baseUrl: "https://n8n.test" },
 });
 assert(n8nUpdate.payload.webhookSecretIssued === false, "updating a connection does not issue a new secret");
+assert(n8nUpdate.payload.webhookSecret === null, "a stored signing secret is never returned again");
 assert(n8nUpdate.payload.connection.status === "connected", "an update without a new key keeps a verified connection");
 const updatedRow = await platformStore.getN8nConnection(a.business.id);
 assert(
@@ -814,7 +819,35 @@ const pausedTool = await request("/api/business/tools/execute", {
   body: { agentKey: "research", tool: "business.search", input: { query: "refund" } },
 });
 assert(pausedTool.response.status === 409, "a platform-paused agent cannot execute a tool");
+
+const tenantPause = await request("/api/business/agents/research", {
+  method: "PUT",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { instructions: instruction, enabled: false },
+});
+assert(tenantPause.payload.agent.enabled === false, "a tenant can pause its own agent");
 await store.setPlatformAgentEnabled(a.business.id, researchAgent.id, true, new Date().toISOString());
+const afterResume = await request("/api/business/agents/research", { cookie: a.cookie });
+assert(
+  afterResume.payload.agent.platformPaused === false && afterResume.payload.agent.enabled === false,
+  "a platform resume does not undo the tenant's own pause",
+);
+const unprovisionedTool = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { agentKey: "finance", tool: "business.search", input: { query: "refund" } },
+});
+assert(unprovisionedTool.response.status === 404, "an unprovisioned agent cannot execute a tool");
+await store.setPlatformAgentEnabled(a.business.id, researchAgent.id, true, new Date().toISOString());
+const reenabled = await request("/api/business/agents/research", {
+  method: "PUT",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { instructions: instruction, enabled: true },
+});
+assert(reenabled.payload.agent.enabled === true, "the tenant can re-enable its own agent");
 
 const ownerDenied = await request("/api/owner/monitoring", { cookie: a.cookie });
 assert(ownerDenied.response.status === 403, "a customer cannot read platform monitoring");
@@ -873,6 +906,16 @@ const oldLogin = await request("/api/auth/login", {
 });
 assert(oldLogin.response.status === 401, "the old password no longer works");
 
+const pendingN8n = await request("/api/business/n8n/connection", {
+  method: "POST",
+  cookie: b.cookie,
+  csrf: b.csrf,
+  body: { baseUrl: "https://n8n-b.test" },
+});
+assert(pendingN8n.response.status === 201, "a webhook-only n8n connection can be saved without an API key");
+assert(pendingN8n.payload.connection.status === "pending", "a connection without a key is pending, not an error");
+assert(typeof pendingN8n.payload.webhookSecret === "string", "the first connection returns its signing secret");
+
 const storedDocumentId = crypto.randomUUID();
 await platformStore.createDocument({
   id: storedDocumentId,
@@ -910,6 +953,7 @@ assert(deleted.response.status === 200, "the owner can delete the workspace");
 assert((await platformStore.first("SELECT id FROM businesses WHERE id = ?", b.business.id)) === null, "deletion removes the tenant row");
 assert((await platformStore.getIntegration(b.business.id, "email_resend")) === null, "deletion removes tenant integrations");
 assert(removedObjects.includes("tenant-b/large.pdf"), "deletion removes object-storage files");
+assert(deleted.payload.objectStorage?.removed === 1, "deletion reports the object storage outcome");
 
 globalThis.fetch = realFetch;
 console.log(`\n${passed} platform checks passed. Providers, integrations and n8n were mocked; no external service was called.`);

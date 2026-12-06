@@ -1584,12 +1584,12 @@ export class TenantStore {
     return Number(result?.meta?.changes ?? 0) > 0;
   }
 
-  /* Platform pause is separate from the tenant's own enable flag. Only the
-     platform owner path writes platform_disabled; a tenant PUT cannot clear it. */
-  async setPlatformAgentEnabled(businessId, agentId, enabled, now) {
+  /* Platform pause is separate from the tenant's own enable flag. Only this
+     path writes platform_disabled; a tenant PUT cannot clear it, and resuming an
+     agent does not overwrite the tenant's own pause. */
+  async setPlatformAgentEnabled(businessId, agentId, enabled) {
     const result = await this.run(
-      "UPDATE agents SET enabled = ?, platform_disabled = ? WHERE id = ? AND business_id = ?",
-      enabled ? 1 : 0,
+      "UPDATE agents SET platform_disabled = ? WHERE id = ? AND business_id = ?",
       enabled ? 0 : 1,
       agentId,
       businessId,

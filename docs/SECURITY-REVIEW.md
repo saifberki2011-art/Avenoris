@@ -73,8 +73,16 @@ certification. No penetration test against a live deployment was performed.
 12. **The document list returned full extracted text.** List responses now carry
     metadata only; extraction stays server-side for retrieval.
 13. **Export and deletion were incomplete.** Export now includes workflow run
-    history and strips every `*_enc`/`api_key` column; deletion removes R2
-    objects and runs the database cascade as one D1 batch.
+    history and strips every `*_enc`/`api_key` column; deletion runs the
+    database cascade as one D1 batch and reports object-storage cleanup.
+14. **A webhook-only n8n connection hit the status CHECK constraint.** An
+    unverified connection is now `pending`, its generated signing secret is
+    returned once for configuration, and the no-key path is covered by a test.
+15. **Platform resume overwrote the tenant's own agent pause.** Platform state
+    only writes `platform_disabled`; the tenant flag is preserved and the
+    inspector binds it separately.
+16. **Tool execution was possible for an agent with no tenant row.** It now
+    returns `404 AGENT_NOT_FOUND` instead of falling back to platform defaults.
 
 ## Residual risks
 
@@ -83,7 +91,7 @@ certification. No penetration test against a live deployment was performed.
 | No password reset / email verification | High | A locked-out customer cannot recover without an operator. Requires a transactional email provider and token tables. |
 | No 2FA / passkeys | Medium | Password-only accounts. |
 | AI rate limit is isolate-local | Medium | Durable with D1 for tools/webhooks, not yet for AI calls. |
-| AI and tool calls run inside the request | Medium | Long calls can hit host time limits; jobs cover n8n and document processing, not AI steps. |
+| AI and tool calls run inside the request | Medium | Long calls can hit host time limits; durable jobs currently cover n8n triggers only, not AI or tool steps. |
 | Documents are not malware-scanned | Medium | Extraction is bounded and text-only, but untrusted files are accepted. |
 | Document text is stored unencrypted in D1 | Medium | Tenant isolation applies; database-level encryption is not available in this design. |
 | Encryption key rotation is manual | Medium | See OPERATIONS.md. |
@@ -114,7 +122,7 @@ reviewed.
 
 ## Verification
 
-- `bun run check:platform` — 124 checks covering provider chain and fallback,
+- `bun run check:platform` — 134 checks covering provider chain and fallback,
   retries, cost, encryption, document extraction (including compressed PDF),
   document isolation, OAuth state/PKCE/callback/refresh, API-key health,
   credential secrecy, n8n connection/mapping/trigger/webhook signature/replay,

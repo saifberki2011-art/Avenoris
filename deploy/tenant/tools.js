@@ -255,7 +255,10 @@ async function assertToolAllowed({ platformStore, businessId, agentKey, toolName
     loadAgentConfig(platformStore, businessId, agentKey),
     platformStore.getAgentByKey(businessId, agentKey).catch(() => null),
   ]);
-  if (agentRow && (Number(agentRow.platform_disabled) === 1 || Number(agentRow.enabled) === 0)) {
+  if (!agentRow) {
+    throw new ToolError("AGENT_NOT_FOUND", "This agent is not provisioned for the workspace.", 404);
+  }
+  if (Number(agentRow.platform_disabled) === 1 || Number(agentRow.enabled) === 0) {
     throw new ToolError("AGENT_DISABLED", "This agent is paused.", 409);
   }
   const allowed = effectiveTools({ agentKey, configRow: config });

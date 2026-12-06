@@ -213,6 +213,13 @@ keeps the existing webhook secret; a secret is generated once, on first
 connection, and is not rotated by an unrelated edit. Supply a new value only
 when you intend to replace it.
 
+The generated signing secret is returned **once** in the create response (the
+product shows it in the n8n panel) so it can be configured on the receiving
+workflow. A connection without an API key is stored as `pending`, not `error`:
+webhook mode does not need the n8n API. In the receiving n8n workflow, compute
+`HMAC-SHA256(secret, timestamp + "." + body)` over the raw request body and
+compare it with `x-avenoris-signature` before acting on the payload.
+
 ### Why there is no API-run mode
 
 n8n's public API run endpoint requires a recent n8n release, the

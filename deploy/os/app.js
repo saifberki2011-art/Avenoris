@@ -1614,7 +1614,8 @@ function renderN8nPage() {
     ${unavailable ? notice(`The n8n API is unavailable (${envelope.code || envelope.status}).`, 'bad') : ''}
     <section class="section">
       <div class="section-head"><div><h2 class="section-title">Connection</h2><p class="section-note">API key and webhook secret are encrypted before storage and never returned.</p></div></div>
-      <form id="n8n-connection-form" class="panel"><div class="panel-body stack" style="gap:12px">
+      <form id="n8n-connection-form" class="panel">      ${state.lastN8nSecret ? notice(`Webhook signing secret (shown once): ${state.lastN8nSecret}`, 'warning', 'lock') : ''}
+      <div class="panel-body stack" style="gap:12px">
         <label class="field"><span>n8n base URL</span><input name="baseUrl" type="url" required placeholder="https://n8n.example.com" value="${esc(connection?.baseUrl || '')}"></label>
         <label class="field"><span>API key</span><input name="apiKey" type="password" autocomplete="off" placeholder="${connection?.hasApiKey ? 'Stored — leave empty to keep' : 'n8n API key'}"></label>
         <label class="field"><span>Webhook signing secret (optional)</span><input name="webhookSecret" type="password" autocomplete="off" placeholder="Generated when empty"></label>
@@ -2259,7 +2260,7 @@ function renderAgentDetail(agent) {
         <div><span class="panel-meta">Allowed tools</span>
           <div class="fact-list" style="margin-top:6px">${(toolsAgent?.platformTools || []).map((tool) => `<label class="fact-row"><span><input type="checkbox" name="tools" value="${esc(tool)}" ${(toolsAgent?.allowedTools || []).includes(tool) ? 'checked' : ''}> ${esc(tool)}</span><strong>${(toolsAgent?.allowedTools || []).includes(tool) ? 'allowed' : 'off'}</strong></label>`).join('') || '<div class="fact-row"><span>No tool policy returned</span><strong>read-only</strong></div>'}</div>
         </div>
-        <label class="memory-check"><input type="checkbox" name="enabled" ${agent.enabled ? 'checked' : ''}> Agent enabled</label>
+        <label class="memory-check"><input type="checkbox" name="enabled" ${agent.tenantEnabled ? 'checked' : ''} ${agent.platformPaused ? 'disabled' : ''}> Agent enabled</label>
         ${agent.platformPaused ? '<p class="section-note">This specialist is paused by the platform. A workspace owner cannot re-enable it.</p>' : ''}
         <div class="form-actions"><button class="button small primary" type="submit">Save agent</button></div>
       </form>
@@ -2536,7 +2537,7 @@ async function openBusiness(id) {
         <div class="detail-field"><span>Members</span><strong>${number(members.length)}</strong></div>
         <div class="detail-field"><span>Agents</span><strong>${number(agents.length)}</strong></div>
       </div></section>
-      <section class="detail-section"><h3>Agents</h3><div class="detail-list">${agents.map((agent) => `<div class="detail-list-row owner-agent-row"><span>${esc(agent.name)} <small>${esc(agent.agent_key)}</small></span><span class="row-actions"><b>${agent.enabled ? 'enabled' : 'paused'}</b><button class="button small ghost" type="button" data-owner-agent="${esc(agent.id)}" data-owner-business="${esc(business.id)}" data-owner-enabled="${agent.enabled ? 'false' : 'true'}">${agent.enabled ? 'Pause' : 'Enable'}</button></span></div>`).join('') || '<div class="small-empty">No agent rows.</div>'}</div></section>
+      <section class="detail-section"><h3>Agents</h3><div class="detail-list">${agents.map((agent) => { const platformPaused = Number(agent.platform_disabled || 0) === 1; return `<div class="detail-list-row owner-agent-row"><span>${esc(agent.name)} <small>${esc(agent.agent_key)}${agent.enabled ? '' : ' · tenant paused'}</small></span><span class="row-actions"><b>${platformPaused ? 'platform paused' : 'platform enabled'}</b><button class="button small ghost" type="button" data-owner-agent="${esc(agent.id)}" data-owner-business="${esc(business.id)}" data-owner-enabled="${platformPaused ? 'true' : 'false'}">${platformPaused ? 'Resume' : 'Pause'}</button></span></div>`; }).join('') || '<div class="small-empty">No agent rows.</div>'}</div></section>
       <section class="detail-section"><h3>Members</h3><div class="detail-list">${members.map((member) => `<div class="detail-list-row"><span>${esc(member.name)} <small>${esc(member.email)}</small></span><b>${esc(member.role)}</b></div>`).join('') || '<div class="small-empty">No members yet.</div>'}</div></section>
       <section class="detail-section"><h3>Newest tasks</h3><div class="detail-list">${tasks.slice(0, 8).map((task) => `<div class="detail-list-row"><span>${esc(task.title)} <small>${esc(statusMeta(task.status).label)}</small></span><span class="row-actions">${task.status === 'needs_approval' ? `<button class="button small primary" type="button" data-owner-task-decision="approve" data-owner-task="${esc(task.id)}" data-owner-business="${esc(business.id)}">Approve</button><button class="button small ghost" type="button" data-owner-task-decision="reject" data-owner-task="${esc(task.id)}" data-owner-business="${esc(business.id)}">Reject</button>` : `<b>${esc(statusMeta(task.status).label)}</b>`}</span></div>`).join('') || '<div class="small-empty">No tasks stored.</div>'}</div></section>
       <div>${notice('Platform administrators can inspect a tenant, pause or enable agents and decide approval-gated tasks. Customer work is changed only through these audited controls.', '', 'lock')}</div>
@@ -2738,7 +2739,10 @@ async function saveN8nConnection(form) {
       webhookSecret: form.elements.webhookSecret?.value || ''
     };
     const result = await api('/api/business/n8n/connection', { method: 'POST', headers: csrfJson(), body: JSON.stringify(body) });
-    toast(result.connection?.status === 'connected' ? 'n8n connected and verified.' : `n8n saved: ${result.connection?.health?.note || 'unverified'}`);
+    state.lastN8nSecret = result.webhookSecret || null;
+    toast(result.webhookSecret
+      ? 'n8n saved. Copy the webhook signing secret from the panel; it is shown once.'
+      : result.connection?.status === 'connected' ? 'n8n connected and verified.' : `n8n saved: ${result.connection?.health?.note || 'pending'}`);
     await loadWorkspace();
   } catch (error) {
     toast(error.message);

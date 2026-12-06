@@ -261,7 +261,7 @@ export async function saveN8nConnection({
     baseUrl: normalized,
     apiKeyEnc: credentialEnc,
     webhookSecretEnc: secretEnc,
-    status: health.verified ? "connected" : keyForCheck ? "error" : "unverified",
+    status: health.verified ? "connected" : keyForCheck ? "error" : "pending",
     health,
     lastCheckedAt: health.checkedAt,
     userId,
@@ -274,7 +274,13 @@ export async function saveN8nConnection({
     detail: health.note,
     now,
   });
-  return { connection: view(row, env), webhookSecretIssued };
+  /* The signing secret is shown once, at creation, so the owner can configure
+     the receiving n8n workflow. It is never returned again. */
+  return {
+    connection: view(row, env),
+    webhookSecretIssued,
+    webhookSecret: webhookSecretIssued ? secret : null,
+  };
 }
 
 export async function recheckN8nConnection({
@@ -428,6 +434,13 @@ export async function registerN8nWorkflow({
 export async function updateN8nWorkflow({ platformStore, businessId, workflowId, updates, now }) {
   const current = await platformStore.getN8nWorkflow(businessId, workflowId);
   if (!current) throw new N8nError("N8N_WORKFLOW_NOT_FOUND", "Workflow not found.", 404);
+  if (updates.mode === "api") {
+    throw new N8nError(
+      "N8N_API_MODE_UNAVAILABLE",
+      "API-run mode is not supported. Re-register the workflow with a webhook trigger.",
+      400,
+    );
+  }
   const row = await platformStore.updateN8nWorkflow({
     businessId,
     id: workflowId,
@@ -708,14 +721,6 @@ export async function receiveN8nWebhook({
     now,
   });
   return { ok: true, duplicate: false, eventId, matchedExecution: matched?.id || null };
-}
-
-export async function n8nSubscriberCount(platformStore, businessId) {
-  const row = await platformStore.first(
-    "SELECT COUNT(*) AS count FROM n8n_workflows WHERE business_id = ? AND active = 1",
-    businessId,
-  );
-  return Number(row?.count || 0);
 }
 
 export { TenantError as N8nTenantError };

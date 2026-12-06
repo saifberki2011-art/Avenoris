@@ -1105,8 +1105,10 @@ Success:
 ```
 
 `status` is `completed` or `needs_approval`. Sensitive external actions are
-gated by a server-side keyword policy for every agent. The runtime has no tools
-and cannot actually send, book, deploy, refund or mutate an external system.
+gated by a server-side keyword policy for every agent. The model runtime has no
+tools, so this call never sends, books, deploys, refunds or mutates anything by
+itself. A real effect requires a separate tool execution
+(`/api/business/tools/execute`) and, for every write tool, a human approval.
 
 Failure while holding a task:
 

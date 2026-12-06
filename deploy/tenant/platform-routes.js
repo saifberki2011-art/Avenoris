@@ -495,8 +495,23 @@ export async function handlePlatformTenantRequest(request, env, { store, context
         requireCsrf(request, context.session);
         const document = await platformStore.getDocument(businessId, documentId);
         if (!document) throw new TenantError("DOCUMENT_NOT_FOUND", "Document not found.", 404);
-        if (document.storage === "r2" && document.storage_key && env.FILES?.delete) {
-          await env.FILES.delete(document.storage_key).catch(() => {});
+        if (document.storage === "r2" && document.storage_key) {
+          if (!env.FILES || typeof env.FILES.delete !== "function") {
+            throw new TenantError(
+              "OBJECT_STORAGE_UNAVAILABLE",
+              "The stored object cannot be removed because no FILES binding is available; the document was kept.",
+              503,
+            );
+          }
+          try {
+            await env.FILES.delete(document.storage_key);
+          } catch {
+            throw new TenantError(
+              "OBJECT_DELETE_FAILED",
+              "The stored object could not be removed; the document was kept.",
+              502,
+            );
+          }
         }
         await platformStore.deleteDocument(businessId, documentId);
         await platformStore.run(
@@ -599,12 +614,10 @@ export async function handlePlatformTenantRequest(request, env, { store, context
         if (Array.isArray(body.allowedTools)) {
           selected = platformTools.filter((tool) => body.allowedTools.includes(tool));
         }
+        /* Default to the tenant's stored flag, not to true: saving an
+           instruction while a platform pause is active must not flip it on. */
         const enabled =
-          body.enabled === undefined
-            ? config
-              ? Number(config.enabled) !== 0
-              : true
-            : Boolean(body.enabled);
+          body.enabled === undefined ? Boolean(agent.enabled) : Boolean(body.enabled);
         const now = nowIso();
         const saved = await platformStore.upsertAgentConfig({
           id: crypto.randomUUID(),
@@ -838,31 +851,44 @@ export async function handlePlatformTenantRequest(request, env, { store, context
         JSON.stringify({ name: membership.name, requestedBy: context.user.email }),
         now,
       );
-      /* Remove object-storage files first. If that fails, abort before the
-         database batch so the workspace is never half-deleted. */
+      /* Object keys are collected before the cascade, then the database is
+         deleted as one batch. Files are removed afterwards: a failed object
+         delete can no longer leave a live tenant with missing files, and the
+         response reports how many objects still need attention. */
       const storageKeys = await platformStore.listDocumentStorageKeys(businessId);
-      if (storageKeys.length) {
-        if (!env.FILES || typeof env.FILES.delete !== "function") {
-          throw new TenantError(
-            "OBJECT_STORAGE_UNAVAILABLE",
-            "Documents are stored in object storage but no FILES binding is available; deletion was not started.",
-            503,
-          );
-        }
-        for (const key of storageKeys) {
-          const removed = await env.FILES.delete(key).catch(() => false);
-          if (removed === false) {
-            throw new TenantError(
-              "OBJECT_DELETE_FAILED",
-              "A stored document could not be removed from object storage; deletion was not started.",
-              502,
-            );
-          }
-        }
+      if (storageKeys.length && (!env.FILES || typeof env.FILES.delete !== "function")) {
+        throw new TenantError(
+          "OBJECT_STORAGE_UNAVAILABLE",
+          "Documents are stored in object storage but no FILES binding is available; deletion was not started.",
+          503,
+        );
       }
       await platformStore.deleteBusinessCascade(businessId);
+      const failures = [];
+      for (const key of storageKeys) {
+        try {
+          await env.FILES.delete(key);
+        } catch {
+          failures.push(key);
+        }
+      }
+      if (failures.length) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            event: "workspace.object_cleanup_failed",
+            businessId,
+            remaining: failures.length,
+            at: now,
+          }),
+        );
+      }
       return json(
-        { ok: true, deleted: true },
+        {
+          ok: true,
+          deleted: true,
+          objectStorage: { removed: storageKeys.length - failures.length, failed: failures.length },
+        },
         200,
         { "set-cookie": clearSessionCookie() },
       );

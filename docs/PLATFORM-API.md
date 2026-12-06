@@ -46,8 +46,9 @@ Limits: 5 MB, text/Markdown/CSV/JSON/HTML/XML/PDF. Files above 1.2 MB require a
 | `PUT` | `/api/business/agents/:key` | instructions (≤ 2000), tool subset, tenant enable |
 
 The response includes `platformPaused` and `tenantEnabled`. A platform pause
-(`POST /api/owner/businesses/:id/agents/:agentId` with `enabled: false`, platform
-owner only) always wins; a tenant write can never clear it. Instructions are
+(`PATCH /api/owner/businesses/:id/agents/:agentId` with `enabled: false`, platform
+owner only) always wins; a tenant write can never clear it, and resuming an
+agent does not overwrite the tenant's own pause. Instructions are
 injected into the system prompt for direct AI calls, workflow steps and
 orchestrator specialists.
 
@@ -70,7 +71,7 @@ history. The product client exposes both from the Integrations screen.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/business/n8n` | connection, templates, workflows, recent executions |
-| `POST` | `/api/business/n8n/connection` | save/update connection, verify |
+| `POST` | `/api/business/n8n/connection` | save/update connection, verify; returns a new signing secret once |
 | `POST` | `/api/business/n8n/connection/test` | re-check |
 | `POST` | `/api/business/n8n/connection/disconnect` | delete credentials |
 | `GET` | `/api/business/n8n/workflows` | local mappings + templates |

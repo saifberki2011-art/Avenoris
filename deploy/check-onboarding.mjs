@@ -486,7 +486,7 @@ const afterPause = await request(`/api/owner/businesses/${businessA}`, {
   cookie: ownerCookie,
 });
 assert(
-  afterPause.payload.agents.find((agent) => agent.id === targetAgent.id).enabled === 0,
+  afterPause.payload.agents.find((agent) => agent.id === targetAgent.id).platform_disabled === 1,
   "the agent change is persisted",
 );
 const deactivate = await request(`/api/owner/businesses/${businessA}`, {
