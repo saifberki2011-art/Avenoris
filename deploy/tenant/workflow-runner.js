@@ -483,19 +483,27 @@ async function executeSteps({
   }
 }
 
-export async function startWorkflow({
+export async function createQueuedWorkflow({
   store,
   context,
   membership,
   workflow,
   options,
   inputText = "",
+  now = new Date().toISOString(),
 }) {
-  if (typeof options.executeBusinessAi !== "function") {
+  if (typeof options?.executeBusinessAi !== "function") {
     throw new WorkflowValidationError(
       "The AI engine is not configured for workflow execution.",
       503,
       "AI_NOT_CONFIGURED",
+    );
+  }
+  if (!options?.env?.DB) {
+    throw new WorkflowValidationError(
+      "Durable execution is not configured.",
+      503,
+      "JOB_RUNTIME_UNAVAILABLE",
     );
   }
   const run = await store.createWorkflowRun({
@@ -504,7 +512,7 @@ export async function startWorkflow({
     workflowId: workflow.id,
     inputText: String(inputText || "").slice(0, 1000),
     userId: context.user.id,
-    now: new Date().toISOString(),
+    now,
   });
   await store.audit({
     actorUserId: context.user.id,
@@ -513,8 +521,130 @@ export async function startWorkflow({
     targetType: "workflow_run",
     targetId: run.id,
     metadata: { workflowId: workflow.id, steps: workflow.steps.length },
-    now: new Date().toISOString(),
+    now,
   });
+  await new PlatformStore(options.env.DB).enqueueJob({
+    id: crypto.randomUUID(),
+    businessId: membership.business_id,
+    kind: "workflow.start",
+    payload: { runId: run.id },
+    runAt: now,
+    maxAttempts: 1,
+    now,
+  });
+  await store.addActivity({
+    businessId: membership.business_id,
+    actorUserId: context.user.id,
+    kind: "automation",
+    detail: `Workflow queued: ${workflow.name}`,
+    now,
+  });
+  return detail(store, membership.business_id, run.id);
+}
+
+/* Called by the durable job runner for a workflow.start job. */
+export async function startQueuedWorkflow({
+  store,
+  env,
+  businessId,
+  runId,
+  executeBusinessAi,
+  now = new Date().toISOString(),
+}) {
+  const run = await store.getWorkflowRun(businessId, runId);
+  if (!run) return { status: "missing", started: false };
+  if (!["queued", "running"].includes(run.status)) {
+    return { status: run.status, started: false };
+  }
+  const user = run.started_by ? await store.findUserById(run.started_by) : null;
+  const membership = user ? await store.getMembership(user.id, businessId) : null;
+  if (!membership) {
+    await store.finishWorkflowRun({
+      id: run.id,
+      businessId,
+      status: "failed",
+      output: run.output_text || null,
+      error: "The operator who started this workflow is no longer an active member.",
+      now,
+    });
+    return { status: "failed", started: false, reason: "membership_missing" };
+  }
+  const workflow = await store.getBusinessWorkflow(businessId, run.workflow_id);
+  if (!workflow) {
+    await store.finishWorkflowRun({
+      id: run.id,
+      businessId,
+      status: "failed",
+      output: run.output_text || null,
+      error: "The workflow definition no longer exists.",
+      now,
+    });
+    return { status: "failed", started: false, reason: "workflow_missing" };
+  }
+  try {
+    const result = await startWorkflow({
+      store,
+      context: { user: { id: user.id, name: user.name, email: user.email } },
+      membership,
+      workflow,
+      options: { env, executeBusinessAi },
+      inputText: run.input_text,
+      existingRun: run,
+    });
+    return { status: result?.status || "unknown", started: true };
+  } catch (error) {
+    return failRun({
+      store,
+      run: await store.getWorkflowRun(businessId, run.id),
+      businessId,
+      error: String(error?.message || "Queued workflow failed.").slice(0, 300),
+      completedSteps: [],
+      options: { env, executeBusinessAi },
+    });
+  }
+}
+
+export async function startWorkflow({
+  store,
+  context,
+  membership,
+  workflow,
+  options,
+  inputText = "",
+  existingRun = null,
+}) {
+  if (typeof options.executeBusinessAi !== "function") {
+    throw new WorkflowValidationError(
+      "The AI engine is not configured for workflow execution.",
+      503,
+      "AI_NOT_CONFIGURED",
+    );
+  }
+  let run;
+  if (existingRun) {
+    run = existingRun;
+    if (!["queued", "running"].includes(run.status)) {
+      return detail(store, membership.business_id, run.id);
+    }
+  } else {
+    run = await store.createWorkflowRun({
+      id: crypto.randomUUID(),
+      businessId: membership.business_id,
+      workflowId: workflow.id,
+      inputText: String(inputText || "").slice(0, 1000),
+      userId: context.user.id,
+      now: new Date().toISOString(),
+    });
+    await store.audit({
+      actorUserId: context.user.id,
+      businessId: membership.business_id,
+      action: "workflow.run_started",
+      targetType: "workflow_run",
+      targetId: run.id,
+      metadata: { workflowId: workflow.id, steps: workflow.steps.length },
+      now: new Date().toISOString(),
+    });
+  }
   if (options.env?.DB) {
     const platformStore = new PlatformStore(options.env.DB);
     await platformStore

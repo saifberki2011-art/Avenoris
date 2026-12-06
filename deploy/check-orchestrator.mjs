@@ -31,6 +31,7 @@ const appOrigin = "https://avenoris.orchestrator.test";
 const env = {
   DB: d1,
   APP_ORIGIN: appOrigin,
+  EXECUTION_MODE: "inline",
   CLOUDFLARE_ACCOUNT_ID: "fake-account",
   CLOUDFLARE_AI_TOKEN: "fake-provider-token",
   INTEGRATION_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
@@ -733,6 +734,10 @@ assert(
   cancelledDetail.payload.run.steps[1].tool?.status === "denied",
   "the pending step tool is closed as denied",
 );
+assert(
+  cancelledDetail.payload.run.steps[1].status === "skipped",
+  "a cancelled approval step is no longer shown as waiting",
+);
 const cancelledToolRow = await d1
   .prepare("SELECT status FROM tool_executions WHERE business_id = ? AND approval_task_id = ?")
   .bind(toolTenant.businessId, cancelPausedTaskId)
@@ -741,6 +746,17 @@ assert(cancelledToolRow?.status === "denied", "the underlying tool execution is 
 const cancelledTaskRow = await store.getTask(toolTenant.businessId, cancelPausedTaskId);
 assert(cancelledTaskRow?.status === "failed", "the approval task is closed");
 assert(sentEmails.length === 1, "cancelling a paused run sends no email");
+const terminalCancel = await request(`/api/business/orchestrations/${toolRun.payload.run.id}/cancel`, {
+  method: "POST",
+  cookie: toolTenant.cookie,
+  csrf: toolTenant.csrf,
+});
+assert(terminalCancel.response.status === 409, "a completed orchestration cannot be cancelled");
+const completedApprovalTask = await store.getTask(toolTenant.businessId, toolApprovalId);
+assert(
+  completedApprovalTask?.status === "completed",
+  "cancelling a completed run does not rewrite its approval task",
+);
 
 // Cancelling while a step's provider call is in flight must not resurrect the
 // run or create a write approval after the owner cancelled it.

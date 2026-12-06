@@ -193,7 +193,7 @@ reviewed.
   usage-limit enforcement and audited override, job lease recovery and stale
   token rejection, orchestration recovery and cancellation, CUA permission and
   sanitization, monitoring, session revocation, export and tenant deletion.
-- `bun run check:orchestrator` — 96 checks covering plans, verification,
+- `bun run check:orchestrator` — 99 checks covering plans, verification,
   approvals, per-step read tools, write-tool approval, exactly-once execution,
   unknown/unauthorized tool rejection, cancellation during an in-flight
   provider call, rejection and concurrent runs.

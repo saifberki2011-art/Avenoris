@@ -8,8 +8,8 @@
 
 import { executeN8nTrigger } from "./n8n.js";
 import { TenantStore } from "./store.js";
-import { recoverOrchestration } from "./orchestrator.js";
-import { recoverWorkflow } from "./workflow-runner.js";
+import { recoverOrchestration, startQueuedOrchestration } from "./orchestrator.js";
+import { recoverWorkflow, startQueuedWorkflow } from "./workflow-runner.js";
 
 const LEASE_MS = 2 * 60 * 1000;
 
@@ -39,6 +39,59 @@ export async function runDueJobs({
           platformStore,
           env,
           executionId: payload.executionId,
+          now: nowIso(),
+        });
+      } else if (job.kind === "orchestration.start") {
+        if (typeof executeBusinessAi !== "function") {
+          throw Object.assign(new Error("Queued orchestration needs the AI runtime."), {
+            code: "EXECUTION_AI_UNAVAILABLE",
+          });
+        }
+        await platformStore.updateJobProgress({
+          id: job.id,
+          leaseToken: job.lease_token,
+          progress: { runId: payload.runId, stage: "planning" },
+          now: nowIso(),
+        });
+        const started = await startQueuedOrchestration({
+          store: new TenantStore(env.DB),
+          platformStore,
+          env,
+          businessId: job.business_id,
+          runId: payload.runId,
+          executeBusinessAi,
+          now: nowIso(),
+        });
+        await platformStore.updateJobProgress({
+          id: job.id,
+          leaseToken: job.lease_token,
+          progress: { runId: payload.runId, stage: "executed", result: started },
+          now: nowIso(),
+        });
+      } else if (job.kind === "workflow.start") {
+        if (typeof executeBusinessAi !== "function") {
+          throw Object.assign(new Error("Queued workflow needs the AI runtime."), {
+            code: "EXECUTION_AI_UNAVAILABLE",
+          });
+        }
+        await platformStore.updateJobProgress({
+          id: job.id,
+          leaseToken: job.lease_token,
+          progress: { runId: payload.runId, stage: "executing" },
+          now: nowIso(),
+        });
+        const started = await startQueuedWorkflow({
+          store: new TenantStore(env.DB),
+          env,
+          businessId: job.business_id,
+          runId: payload.runId,
+          executeBusinessAi,
+          now: nowIso(),
+        });
+        await platformStore.updateJobProgress({
+          id: job.id,
+          leaseToken: job.lease_token,
+          progress: { runId: payload.runId, stage: "executed", result: started },
           now: nowIso(),
         });
       } else if (job.kind === "workflow.watch") {

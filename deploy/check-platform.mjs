@@ -42,6 +42,7 @@ const encryptionKey = Buffer.alloc(32, 7).toString("base64");
 const env = {
   DB: d1,
   APP_ORIGIN: appOrigin,
+  EXECUTION_MODE: "inline",
   INTEGRATION_ENCRYPTION_KEY: encryptionKey,
   AI_PROVIDER: "groq",
   AI_FALLBACK_PROVIDERS: "gemini",

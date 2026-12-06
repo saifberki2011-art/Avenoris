@@ -39,6 +39,7 @@ const appOrigin = "https://acceptance.avenoris.test";
 const env = {
   DB: d1,
   APP_ORIGIN: appOrigin,
+  EXECUTION_MODE: "inline",
   CLOUDFLARE_ACCOUNT_ID: "acceptance-account",
   CLOUDFLARE_AI_TOKEN: "acceptance-provider-token",
   INTEGRATION_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString("base64"),

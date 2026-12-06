@@ -1075,6 +1075,18 @@ async function executePlan({
               })
               .catch(() => null);
           }
+          if (executed?.status === "pending_approval") {
+            await executionStore
+              .updateToolExecution({
+                businessId: membership.business_id,
+                id: executed.id,
+                status: "denied",
+                error: "Cancelled by an operator.",
+                finishedAt: new Date().toISOString(),
+                now: new Date().toISOString(),
+              })
+              .catch(() => null);
+          }
           await store
             .updateOrchestratorStepTool({
               stepId: step.id,
@@ -1307,15 +1319,26 @@ async function executePlan({
   }
 }
 
-export async function startOrchestration({ store, context, membership, goal, options }) {
+/* Create the durable run first and let a background job plan it. The HTTP
+   response is only the persisted queued run; it never waits for the provider
+   chain, which can outlive a request. */
+export async function createQueuedOrchestration({
+  store,
+  context,
+  membership,
+  goal,
+  options,
+  now = new Date().toISOString(),
+}) {
   if (typeof options?.executeBusinessAi !== "function") {
     throw new OrchestratorError("AI_NOT_CONFIGURED", "AI execution is not configured.", 503);
   }
+  if (!options?.env?.DB) {
+    throw new OrchestratorError("JOB_RUNTIME_UNAVAILABLE", "Durable execution is not configured.", 503);
+  }
   const normalizedGoal = validateOrchestratorGoal(goal);
-  const now = new Date().toISOString();
-  const runId = crypto.randomUUID();
   const run = await store.createOrchestratorRun({
-    id: runId,
+    id: crypto.randomUUID(),
     businessId: membership.business_id,
     goal: normalizedGoal,
     userId: context.user.id,
@@ -1326,9 +1349,116 @@ export async function startOrchestration({ store, context, membership, goal, opt
     businessId: membership.business_id,
     action: "orchestrator.run_created",
     targetType: "orchestrator_run",
-    targetId: runId,
+    targetId: run.id,
     now,
   });
+  await new PlatformStore(options.env.DB).enqueueJob({
+    id: crypto.randomUUID(),
+    businessId: membership.business_id,
+    kind: "orchestration.start",
+    payload: { runId: run.id },
+    runAt: now,
+    maxAttempts: 1,
+    now,
+  });
+  await store.addActivity({
+    businessId: membership.business_id,
+    actorUserId: context.user.id,
+    kind: "automation",
+    detail: `Orchestration queued: ${clampText(normalizedGoal, 100)}`,
+    now,
+  });
+  return detail(store, membership.business_id, run.id);
+}
+
+/* Called by the durable job runner for an orchestration.start job. */
+export async function startQueuedOrchestration({
+  store,
+  platformStore,
+  env,
+  businessId,
+  runId,
+  executeBusinessAi,
+  now = new Date().toISOString(),
+}) {
+  const run = await store.getOrchestratorRun(businessId, runId);
+  if (!run) return { status: "missing", started: false };
+  if (!["queued", "running"].includes(run.status)) {
+    return { status: run.status, started: false };
+  }
+  const user = run.started_by ? await store.findUserById(run.started_by) : null;
+  const membership = user ? await store.getMembership(user.id, businessId) : null;
+  if (!membership) {
+    await store.finishOrchestratorRun({
+      id: run.id,
+      businessId,
+      status: "failed",
+      output: run.output_text || null,
+      error: "The operator who started this orchestration is no longer an active member.",
+      now,
+    });
+    return { status: "failed", started: false, reason: "membership_missing" };
+  }
+  const context = { user: { id: user.id, name: user.name, email: user.email } };
+  try {
+    const result = await startOrchestration({
+      store,
+      context,
+      membership,
+      goal: run.goal,
+      existingRun: run,
+      options: { env, executeBusinessAi },
+    });
+    return { status: result?.status || "unknown", started: true };
+  } catch (error) {
+    await failRun({
+      store,
+      context,
+      membership,
+      run,
+      error: clampText(error?.message || "Queued orchestration failed.", 300),
+      now: new Date().toISOString(),
+    });
+    return { status: "failed", started: true };
+  }
+}
+
+export async function startOrchestration({
+  store,
+  context,
+  membership,
+  goal,
+  options,
+  existingRun = null,
+}) {
+  if (typeof options?.executeBusinessAi !== "function") {
+    throw new OrchestratorError("AI_NOT_CONFIGURED", "AI execution is not configured.", 503);
+  }
+  const normalizedGoal = validateOrchestratorGoal(goal);
+  const now = new Date().toISOString();
+  let run;
+  if (existingRun) {
+    run = existingRun;
+    if (!["queued", "running"].includes(run.status)) {
+      return detail(store, membership.business_id, run.id);
+    }
+  } else {
+    run = await store.createOrchestratorRun({
+      id: crypto.randomUUID(),
+      businessId: membership.business_id,
+      goal: normalizedGoal,
+      userId: context.user.id,
+      now,
+    });
+    await store.audit({
+      actorUserId: context.user.id,
+      businessId: membership.business_id,
+      action: "orchestrator.run_created",
+      targetType: "orchestrator_run",
+      targetId: run.id,
+      now,
+    });
+  }
 
   const allAgents = await store.listBusinessAgents(membership.business_id);
   const agents = allAgents.filter((agent) => agentIsEnabled(agent));
@@ -1705,6 +1835,13 @@ export async function cancelOrchestrationRun({
 }) {
   const run = await store.getOrchestratorRun(membership.business_id, runId);
   if (!run) throw new OrchestratorError("ORCHESTRATION_NOT_FOUND", "Orchestration not found.", 404);
+  if (["completed", "failed", "cancelled"].includes(run.status)) {
+    throw new OrchestratorError(
+      "ORCHESTRATION_NOT_CANCELLABLE",
+      `This orchestration is already ${run.status}.`,
+      409,
+    );
+  }
   const cancelled = await store.cancelOrchestration({
     id: run.id,
     businessId: membership.business_id,

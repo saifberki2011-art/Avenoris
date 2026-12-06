@@ -30,6 +30,7 @@ const appOrigin = "https://avenoris.workflow.test";
 const env = {
   DB: d1,
   APP_ORIGIN: appOrigin,
+  EXECUTION_MODE: "inline",
   CLOUDFLARE_ACCOUNT_ID: "fake-account",
   CLOUDFLARE_AI_TOKEN: "fake-provider-token",
 };

@@ -224,7 +224,7 @@ AI key. After you add one to `.env`, real calls go to that cloud provider.
 bun run check:onboarding # public request, approval, invitation, surface and isolation checks
 bun run check:tenant    # 128 tenant, auth, knowledge, approval and isolation checks
 bun run check:workflows # 60 workflow execution, chaining, concurrency, stale-run, recovery and approval checks
-bun run check:orchestrator # 96 planner, per-step tool, approval, cancellation-race, exactly-once and isolation checks
+bun run check:orchestrator # 99 planner, per-step tool, approval, cancellation-race, exactly-once and isolation checks
 bun run check:platform  # 211 provider-chain, document, integration, n8n, tool, job, lease, SSRF, limit, CUA and account checks
 bun run check:n8n       # 177 static checks over the six importable n8n templates
 bun run check:acceptance # 31 end-to-end business request and failure-path checks

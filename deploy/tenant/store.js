@@ -1103,7 +1103,7 @@ export class TenantStore {
       this.stmt(
         `UPDATE orchestrator_steps SET status = 'skipped', error = 'Cancelled by an operator.',
                 updated_at = ?
-          WHERE business_id = ? AND run_id = ? AND status IN ('queued', 'running')`,
+          WHERE business_id = ? AND run_id = ? AND status IN ('queued', 'running', 'needs_approval')`,
         now,
         businessId,
         id,

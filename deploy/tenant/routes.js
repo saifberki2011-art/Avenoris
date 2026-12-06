@@ -34,6 +34,7 @@ import { memoryContext } from "./context.js";
 import {
   WORKFLOW_TEMPLATES,
   WorkflowValidationError,
+  createQueuedWorkflow,
   resumeWorkflowAfterDecision,
   workflowRunView,
   startWorkflow,
@@ -46,6 +47,7 @@ import { denyApprovedTool, executeApprovedTool } from "./tools.js";
 import {
   OrchestratorError,
   cancelOrchestrationRun,
+  createQueuedOrchestration,
   getOrchestration,
   listOrchestrations,
   retryOrchestrationVerification,
@@ -53,9 +55,34 @@ import {
   resumeOrchestrationAfterToolDecision,
   startOrchestration,
 } from "./orchestrator.js";
+import { runDueJobs } from "./jobs.js";
 
 const authRateBuckets = new Map();
 const RATE_WINDOW_MS = 15 * 60 * 1000;
+
+/* Long work runs from the D1 job queue in production. Loopback development
+   stays inline so a local request shows its result immediately. Set
+   EXECUTION_MODE=background or inline to override either default. */
+function executionMode(env) {
+  const configured = String(env?.EXECUTION_MODE || "").toLowerCase();
+  if (configured === "inline" || configured === "background") return configured;
+  const origin = String(env?.APP_ORIGIN || "");
+  return /^https?:\/\/(127\.0\.0\.1|localhost)([:/]|$)/.test(origin)
+    ? "inline"
+    : "background";
+}
+
+function nudgeJobs(options, env) {
+  if (!env?.DB || typeof options?.waitUntil !== "function") return;
+  options.waitUntil(
+    runDueJobs({
+      platformStore: new PlatformStore(env.DB),
+      env,
+      limit: 1,
+      executeBusinessAi: options.executeBusinessAi,
+    }).catch(() => null),
+  );
+}
 
 function rateLimit(request, bucket, max = 20) {
   const key = `${bucket}:${request.headers.get("cf-connecting-ip") || "unknown"}`;
@@ -851,6 +878,17 @@ async function handleBusinessOrchestrations(request, store, context, options) {
     requireCsrf(request, context.session);
     const body = await readJson(request, 4 * 1024);
     try {
+      if (executionMode(options.env) === "background") {
+        const run = await createQueuedOrchestration({
+          store,
+          context,
+          membership,
+          goal: body.goal,
+          options,
+        });
+        nudgeJobs(options, options.env);
+        return json({ ok: true, run, queued: true }, 202);
+      }
       const run = await startOrchestration({
         store,
         context,
@@ -1066,6 +1104,18 @@ async function handleBusinessWorkflowRun(request, store, context, options, workf
   }
   let run;
   try {
+    if (executionMode(options.env) === "background") {
+      run = await createQueuedWorkflow({
+        store,
+        context,
+        membership,
+        workflow,
+        options,
+        inputText,
+      });
+      nudgeJobs(options, options.env);
+      return json({ ok: true, run, queued: true }, 202);
+    }
     run = await startWorkflow({
       store,
       context,
