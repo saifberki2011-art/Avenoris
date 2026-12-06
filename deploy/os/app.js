@@ -1439,6 +1439,48 @@ function integrationLabel(status) {
   return 'Not connected';
 }
 
+const APP_ICONS = {
+  claude: '/os/logos/claude.png',
+  google_calendar: '/os/logos/google-calendar.png',
+  google_maps: '/os/logos/google-maps.png',
+  google_gmail: '/os/logos/gmail.png',
+  hubspot: '/os/logos/hubspot.png',
+  whatsapp: '/os/logos/whatsapp.png',
+  n8n: '/os/logos/n8n.png',
+  resend: '/os/logos/resend.png',
+};
+
+function appTile({ id, name, kind, state, live = false, note = '' }) {
+  return `<div class="app-tile" title="${esc(note || state)}">
+    <img src="${APP_ICONS[id]}" alt="${esc(name)} logo" width="42" height="42">
+    <div><div class="app-name">${esc(name)}</div><div class="app-kind">${esc(kind)}</div></div>
+    <div class="app-state${live ? ' live' : ''}">${statusDot(live ? 'live' : 'idle')}${esc(state)}</div>
+  </div>`;
+}
+
+function renderAppShelf(byProvider, n8n) {
+  const appState = (provider) => {
+    const row = byProvider.get(provider);
+    return row?.status === 'connected'
+      ? { state: 'Verbonden', live: true }
+      : { state: row ? 'Aandacht nodig' : 'Niet gekoppeld', live: false };
+  };
+  const n8nConnected = n8n?.connection?.status === 'connected';
+  return `<section class="section">
+    <div class="section-head"><div><h2 class="section-title">Apps</h2><p class="section-note">De diensten waarmee Avenoris kan werken. De status komt uit de echte connection state.</p></div><span class="head-meta">${byProvider.size + (n8nConnected ? 1 : 0)} actief</span></div>
+    <div class="app-grid">
+      ${appTile({ id: 'claude', name: 'Claude', kind: 'AI-assistent', state: 'Model niet gekoppeld', note: 'Anthropic is nog niet als provider geconfigureerd.' })}
+      ${appTile({ id: 'google_calendar', name: 'Google Calendar', kind: 'Agenda & afspraken', ...appState('google_calendar') })}
+      ${appTile({ id: 'google_maps', name: 'Google Maps', kind: 'Locaties & routes', state: 'Binnenkort', note: 'Deze koppeling is nog niet beschikbaar.' })}
+      ${appTile({ id: 'google_gmail', name: 'Gmail', kind: 'E-mail', ...appState('google_gmail') })}
+      ${appTile({ id: 'hubspot', name: 'HubSpot', kind: 'CRM', ...appState('hubspot') })}
+      ${appTile({ id: 'whatsapp', name: 'WhatsApp', kind: 'Klantberichten', ...appState('whatsapp') })}
+      ${appTile({ id: 'n8n', name: 'n8n', kind: 'Automatisering', state: n8nConnected ? 'Verbonden' : 'Niet gekoppeld', live: n8nConnected })}
+      ${appTile({ id: 'resend', name: 'Resend', kind: 'Transactionele e-mail', ...appState('resend') })}
+    </div>
+  </section>`;
+}
+
 function integrationCard(entry, connection) {
   const status = connection?.status || 'not_connected';
   const health = connection?.health || {};
@@ -1446,7 +1488,7 @@ function integrationCard(entry, connection) {
   const formId = `integration-form-${entry.id}`;
   return `<article class="panel integration-card">
     <div class="integration-top">
-      <span class="integration-mark">${icon(entry.category === 'CRM' ? 'hubspot' : entry.category === 'Calendar' ? 'calendar' : entry.category === 'Email' ? 'gmail' : entry.category === 'Messaging' ? 'whatsapp' : 'webhook')}</span>
+      <span class="integration-mark">${APP_ICONS[entry.id] ? `<img src="${APP_ICONS[entry.id]}" alt="" width="22" height="22" loading="lazy">` : icon(entry.category === 'CRM' ? 'hubspot' : entry.category === 'Calendar' ? 'calendar' : entry.category === 'Email' ? 'gmail' : entry.category === 'Messaging' ? 'whatsapp' : 'webhook')}</span>
       <span class="state ${integrationTone(status)}">${statusDot(status === 'connected' ? 'live' : status === 'error' ? 'attention' : 'idle')}${esc(integrationLabel(status))}</span>
     </div>
     <div><div class="integration-name">${esc(entry.label)}</div><div class="integration-kind">${esc(entry.category)} · ${esc(entry.auth === 'oauth2' ? 'OAuth 2.0' : entry.auth === 'webhook' ? 'Signed webhook' : 'API credential')}</div></div>
@@ -1495,6 +1537,7 @@ function renderIntegrationsPage() {
     ${pageHead('Workspace / Connections', 'Integrations', 'Real connection state, encrypted credentials and a health check per provider. Nothing is marked connected until the provider answers.', `<span class="head-meta">${connected} connected · ${connections.length} configured</span>`)}
     ${unavailable ? notice(`The integration API is unavailable (${envelope.code || envelope.status}). No connection state is inferred.`, 'bad') : ''}
     ${!envelope?.encryptionConfigured ? notice('INTEGRATION_ENCRYPTION_KEY is not configured on the server. Credentials cannot be stored until it is set.', 'warning', 'lock') : ''}
+    ${renderAppShelf(byProvider, n8n)}
     <section class="section">
       <div class="section-head"><div><h2 class="section-title">AI provider chain</h2><p class="section-note">The primary provider is tried first. A retryable outage moves to the next configured provider.</p></div><span class="head-meta">${chain.filter((entry) => entry.ready).length} ready</span></div>
       <div class="fact-list">

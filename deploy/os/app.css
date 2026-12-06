@@ -1428,3 +1428,70 @@ table.data th, .nav-label, .panel-meta, .head-meta, .sync-state, .runtime-copy s
   .row-actions { justify-content: flex-start; }
   .request-cell { min-width: 220px; }
 }
+
+/* Clean white app pass — bright, quiet, recognizable product surfaces. */
+:root {
+  --paper: #f6f7fb;
+  --paper-deep: #eef1f6;
+  --surface: #ffffff;
+  --surface-2: #f7f8fb;
+  --surface-3: #eef1f6;
+  --ink: #101218;
+  --ink-2: #3d4350;
+  --muted: #6f7685;
+  --line: rgba(16, 18, 24, 0.09);
+  --line-soft: rgba(16, 18, 24, 0.055);
+  --line-strong: rgba(16, 18, 24, 0.15);
+  --accent: #2f6bff;
+  --accent-strong: #1f4fd0;
+  --accent-soft: #eaf0ff;
+  --accent-line: rgba(47, 107, 255, 0.22);
+  --shadow-sm: 0 1px 2px rgba(16, 18, 24, 0.04), 0 8px 24px rgba(16, 18, 24, 0.035);
+}
+html, body { background: var(--paper); }
+.sidebar, .topbar { background: #ffffff; }
+.topbar { border-bottom: 1px solid var(--line); }
+.panel, .section, .integration-card, .card, .stat, .feature-card { background: var(--surface); }
+.deck, .network-panel, .city-panel {
+  color: var(--ink) !important;
+  background: #ffffff !important;
+  border: 1px solid var(--line) !important;
+}
+.deck-head p, .deck-note, .deck-hint, .network-head p, .network-legend,
+.network-node .node-state, .network-core span { color: var(--muted) !important; }
+.deck .field label { color: var(--ink-2) !important; }
+.deck .field input, .deck .field textarea, .deck .field select,
+.deck input, .deck textarea, .deck select {
+  color: var(--ink) !important;
+  background: #ffffff !important;
+  border-color: var(--line-strong) !important;
+}
+.deck textarea:focus, .deck select:focus {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 3px var(--accent-soft) !important;
+}
+.deck .eyebrow.light { color: var(--muted) !important; }
+.deck-controls .button.on-dark { color: #fff; background: var(--accent); border-color: var(--accent); }
+.network-node, .network-core {
+  color: var(--ink) !important;
+  background: var(--surface-2) !important;
+  border-color: var(--line) !important;
+}
+.network-node:hover, .network-node:focus-visible { background: var(--accent-soft) !important; }
+.glyph.dark { color: var(--ink) !important; background: var(--surface-2) !important; border-color: var(--line) !important; }
+
+/* App shelf */
+.app-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(174px, 1fr)); gap: 12px; }
+.app-tile {
+  display: flex; flex-direction: column; gap: 12px; min-height: 142px;
+  padding: 16px; text-align: left; background: #fff;
+  border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: var(--shadow-sm); transition: border-color var(--fast) var(--ease), transform var(--fast) var(--ease);
+}
+.app-tile:hover { border-color: var(--line-strong); transform: translateY(-1px); }
+.app-tile img { width: 42px; height: 42px; object-fit: contain; border-radius: 10px; }
+.app-tile .app-name { font-size: 14px; font-weight: 550; letter-spacing: -0.01em; }
+.app-tile .app-kind { margin-top: 2px; color: var(--muted); font-size: 12px; }
+.app-tile .app-state { margin-top: auto; display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11.5px; }
+.app-tile .app-state.live { color: var(--live); }
+.integration-mark img { width: 22px; height: 22px; object-fit: contain; border-radius: 5px; }
