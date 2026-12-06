@@ -1,0 +1,1179 @@
+/* Real multi-agent orchestration.
+   A plan is produced by the server-side AI provider, validated against the
+   tenant's enabled agents, then executed as durable tasks. No plan, agent or
+   output is ever synthesized locally when the provider is unavailable. */
+
+import { memoryContext, stepContext } from "./context.js";
+
+export const MAX_ORCHESTRATOR_GOAL = 2000;
+export const MAX_ORCHESTRATOR_STEPS = 6;
+
+export class OrchestratorError extends Error {
+  constructor(code, message, status = 400) {
+    super(message);
+    this.name = "OrchestratorError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+function clampText(value, max) {
+  return String(value ?? "").trim().slice(0, max);
+}
+
+function parseJson(value, fallback) {
+  try {
+    return JSON.parse(value || "");
+  } catch {
+    return fallback;
+  }
+}
+
+export function validateOrchestratorGoal(value) {
+  const goal = typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
+  if (goal.length < 10) {
+    throw new OrchestratorError("INVALID_GOAL", "Describe a goal of at least 10 characters.");
+  }
+  if (goal.length > MAX_ORCHESTRATOR_GOAL) {
+    throw new OrchestratorError(
+      "GOAL_TOO_LONG",
+      `Goals are limited to ${MAX_ORCHESTRATOR_GOAL} characters.`,
+    );
+  }
+  return goal;
+}
+
+function planObject(raw) {
+  const text = String(raw ?? "");
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start === -1 || end <= start) return null;
+  return parseJson(text.slice(start, end + 1), null);
+}
+
+export function parseOrchestratorPlan(raw, agentKeys) {
+  const parsed = planObject(raw);
+  const data = parsed && typeof parsed.plan === "object" ? parsed.plan : parsed;
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new OrchestratorError(
+      "INVALID_PLAN",
+      "The planner did not return a usable JSON plan.",
+      502,
+    );
+  }
+  const allowed = agentKeys instanceof Set ? agentKeys : new Set(agentKeys || []);
+  const rawSteps = Array.isArray(data.steps) ? data.steps : [];
+  if (!rawSteps.length || rawSteps.length > MAX_ORCHESTRATOR_STEPS) {
+    throw new OrchestratorError(
+      "INVALID_PLAN",
+      `A plan needs between 1 and ${MAX_ORCHESTRATOR_STEPS} delegated steps.`,
+      502,
+    );
+  }
+  const seen = new Set();
+  const steps = rawSteps.map((rawStep, index) => {
+    const step = rawStep && typeof rawStep === "object" ? rawStep : {};
+    const agentKey = clampText(step.agentKey, 64);
+    const title = clampText(step.title, 120);
+    const instruction = clampText(step.instruction, 1200);
+    if (!allowed.has(agentKey)) {
+      throw new OrchestratorError(
+        "INVALID_PLAN_AGENT",
+        `The planner selected an agent this business cannot use (${agentKey || "empty"}).`,
+        502,
+      );
+    }
+    if (title.length < 2 || instruction.length < 10) {
+      throw new OrchestratorError("INVALID_PLAN_STEP", "A plan step is incomplete.", 502);
+    }
+    if (seen.has(title.toLowerCase())) {
+      throw new OrchestratorError("INVALID_PLAN_STEP", "A plan step title is duplicated.", 502);
+    }
+    seen.add(title.toLowerCase());
+    const dependsOnRaw = Array.isArray(step.dependsOn) ? step.dependsOn : [];
+    if (dependsOnRaw.length > 3) {
+      throw new OrchestratorError("INVALID_PLAN_DEPENDENCY", "Too many step dependencies.", 502);
+    }
+    const dependsOn = [];
+    for (const dependency of dependsOnRaw) {
+      if (
+        !Number.isInteger(dependency) ||
+        dependency < 0 ||
+        dependency >= index ||
+        dependsOn.includes(dependency)
+      ) {
+        throw new OrchestratorError(
+          "INVALID_PLAN_DEPENDENCY",
+          "Plan dependencies must point to earlier, unique steps.",
+          502,
+        );
+      }
+      dependsOn.push(dependency);
+    }
+    return { agentKey, title, instruction, dependsOn };
+  });
+  return {
+    summary: clampText(data.summary, 300) || "Delegated execution plan",
+    steps,
+  };
+}
+
+export function parseVerification(raw) {
+  const parsed = planObject(raw);
+  if (!parsed || typeof parsed.pass !== "boolean") return null;
+  const issues = Array.isArray(parsed.issues)
+    ? parsed.issues
+        .slice(0, 5)
+        .map((issue) => clampText(issue, 200))
+        .filter(Boolean)
+    : [];
+  return {
+    pass: parsed.pass,
+    summary: clampText(parsed.summary, 600),
+    issues,
+  };
+}
+
+export function orchestratorRunView(
+  run,
+  steps = [],
+  messages = [],
+  { compact = false, messageCount = null } = {},
+) {
+  if (compact) {
+    return {
+      id: run.id,
+      goal: run.goal,
+      status: run.status,
+      summary: run.summary || null,
+      plan: { summary: parseJson(run.plan_json, {}).summary || null },
+      verification: parseJson(run.verification_json, null),
+      error: run.error || null,
+      createdBy: run.started_by || null,
+      createdAt: run.created_at,
+      updatedAt: run.updated_at,
+      completedAt: run.completed_at || null,
+      counts: { steps: steps.length, messages: messageCount ?? messages.length },
+      steps: steps.map((step) => ({
+        id: step.id,
+        index: step.step_index,
+        agentKey: step.agent_key,
+        title: step.title,
+        dependsOn: parseJson(step.depends_on_json, []),
+        status: step.status,
+        taskId: step.task_id || null,
+        error: step.error || null,
+        attempts: Number(step.attempts || 0),
+      })),
+    };
+  }
+  return {
+    id: run.id,
+    goal: run.goal,
+    status: run.status,
+    summary: run.summary || null,
+    plan: parseJson(run.plan_json, {}),
+    output: run.output_text || null,
+    verification: parseJson(run.verification_json, null),
+    error: run.error || null,
+    createdBy: run.started_by || null,
+    createdAt: run.created_at,
+    updatedAt: run.updated_at,
+    completedAt: run.completed_at || null,
+    steps: steps.map((step) => ({
+      id: step.id,
+      index: step.step_index,
+      agentKey: step.agent_key,
+      title: step.title,
+      instruction: step.instruction,
+      dependsOn: parseJson(step.depends_on_json, []),
+      status: step.status,
+      taskId: step.task_id || null,
+      output: step.output || null,
+      error: step.error || null,
+      attempts: Number(step.attempts || 0),
+      createdAt: step.created_at,
+      updatedAt: step.updated_at,
+    })),
+    messages: messages.map((message) => ({
+      id: message.id,
+      from: message.from_agent,
+      to: message.to_agent,
+      kind: message.kind,
+      content: message.content,
+      createdAt: message.created_at,
+    })),
+  };
+}
+
+async function detail(store, businessId, runId) {
+  const run = await store.getOrchestratorRun(businessId, runId);
+  if (!run) return null;
+  const [steps, messages] = await Promise.all([
+    store.listOrchestratorSteps(businessId, runId),
+    store.listOrchestratorMessages(businessId, runId),
+  ]);
+  return orchestratorRunView(run, steps, messages);
+}
+
+export async function listOrchestrations(store, businessId, limit = 20, { compact = false } = {}) {
+  const runs = await store.listOrchestratorRuns(businessId, limit);
+  if (!runs.length) return [];
+  const ids = runs.map((run) => run.id);
+  const [steps, messages] = await Promise.all([
+    store.listOrchestratorStepsForRuns(businessId, ids),
+    compact
+      ? store.countOrchestratorMessagesForRuns(businessId, ids)
+      : store.listOrchestratorMessagesForRuns(businessId, ids),
+  ]);
+  const stepsByRun = new Map();
+  const messagesByRun = new Map();
+  for (const step of steps) {
+    if (!stepsByRun.has(step.run_id)) stepsByRun.set(step.run_id, []);
+    stepsByRun.get(step.run_id).push(step);
+  }
+  for (const message of messages) {
+    if (!messagesByRun.has(message.run_id)) messagesByRun.set(message.run_id, []);
+    messagesByRun.get(message.run_id).push(message);
+  }
+  const messageCountByRun = compact
+    ? new Map(messages.map((row) => [row.run_id, Number(row.count || 0)]))
+    : new Map();
+  return runs.map((run) =>
+    orchestratorRunView(run, stepsByRun.get(run.id) || [], messagesByRun.get(run.id) || [], {
+      compact,
+      messageCount: compact ? messageCountByRun.get(run.id) || 0 : null,
+    }),
+  );
+}
+
+export async function getOrchestration(store, businessId, runId) {
+  return detail(store, businessId, runId);
+}
+
+function providerAgent(agentRow) {
+  return { id: agentRow.id, key: agentRow.agent_key, name: agentRow.name };
+}
+
+const AGENT_HINTS = Object.freeze({
+  research: "market, competitor and account research",
+  assistant: "intake, briefings, summaries and routing",
+  sales: "prospecting, qualification and outreach drafts",
+  operations: "workflow analysis, coordination and handovers",
+  developer: "technical implementation, debugging and delivery notes",
+  support: "customer issue analysis and reply drafts",
+  scheduling: "calendar coordination, availability and appointment planning",
+});
+
+function plannerContext(agents, memoryRows) {
+  const specialistList = agents
+    .map(
+      (agent) =>
+        `- ${agent.agent_key}: ${agent.name} - ${AGENT_HINTS[agent.agent_key] || "business specialist"}`,
+    )
+    .join("\n");
+  return [
+    "Available specialists (choose only these keys):",
+    specialistList,
+    memoryContext(memoryRows),
+  ]
+    .filter(Boolean)
+    .join("\n\n")
+    .slice(0, 1950);
+}
+
+const PLANNER_SYSTEM_PROMPT =
+  "You are the Avenoris orchestrator planner. Delegate work to enabled specialists and return only one JSON object with summary and steps. Never return prose, Markdown fences or an explanation. Each step needs a concrete, self-contained instruction and may depend only on earlier steps. Do not claim any external action was taken.";
+
+function plannerPrompt(goal) {
+  return [
+    "Create a delegated execution plan for one business goal.",
+    "Return ONLY valid JSON with this shape:",
+    '{"summary":"one sentence","steps":[{"agentKey":"research","title":"short title","instruction":"self-contained assignment","dependsOn":[]}]}',
+    "Rules: 1 to 6 steps. Use only the specialist keys listed in the context. dependsOn contains earlier zero-based step indexes only. Each assignment must be a concrete deliverable an agent can complete without tools. Later steps should consume earlier outputs when useful. Never claim an external action was taken. Do not invent sources or results.",
+    `Goal: ${clampText(goal, 1200)}`,
+  ].join("\n");
+}
+
+async function recordUsage(store, { businessId, userId, agentId, result, status, runId, now }) {
+  if (!result?.provider || !result?.model || !result?.requestId) return;
+  await store.recordAiUsage({
+    businessId,
+    userId,
+    agentId,
+    provider: result.provider,
+    model: result.model,
+    inputTokens: result.usage?.inputTokens ?? null,
+    outputTokens: result.usage?.outputTokens ?? null,
+    totalTokens: result.usage?.totalTokens ?? null,
+    latencyMs: result.latencyMs ?? null,
+    status,
+    requestId: result.requestId,
+    orchestratorRunId: runId || null,
+    now,
+  });
+}
+
+async function failRun({ store, context, membership, run, error, verification, now }) {
+  const current = await store.getOrchestratorRun(membership.business_id, run.id);
+  const latest = current || run;
+  let output = latest.output_text || null;
+  if (!output) {
+    const steps = await store.listOrchestratorSteps(membership.business_id, run.id);
+    output =
+      steps
+        .filter((step) => step.status === "completed" && step.output)
+        .map((step) => `### ${step.title} (${step.agent_key})\n${step.output}`)
+        .join("\n\n")
+        .slice(0, 12000) || null;
+  }
+  await store.skipQueuedOrchestratorSteps({
+    runId: run.id,
+    businessId: membership.business_id,
+    error: clampText(error, 300),
+    now,
+  });
+  await store.finishOrchestratorRun({
+    id: run.id,
+    businessId: membership.business_id,
+    status: "failed",
+    output,
+    verification: verification || parseJson(latest.verification_json, null),
+    error,
+    now,
+  });
+  await store.audit({
+    actorUserId: context.user.id,
+    businessId: membership.business_id,
+    action: "orchestrator.run_failed",
+    targetType: "orchestrator_run",
+    targetId: run.id,
+    metadata: { error: clampText(error, 300) },
+    now,
+  });
+  await store.addActivity({
+    businessId: membership.business_id,
+    actorUserId: context.user.id,
+    kind: "error",
+    detail: `Orchestration failed: ${clampText(error, 180)}`,
+    now,
+  });
+  return detail(store, membership.business_id, run.id);
+}
+
+const VERIFIER_SYSTEM_PROMPT =
+  "You are the Avenoris verifier. Compare the goal against all delivered step outputs. Return only one JSON object with exactly: pass (boolean), summary (string), issues (array of strings). Fail if a deliverable is missing, a claim is unsupported, a step contradicts another, or the work does not satisfy the goal. Do not add new work and do not claim an external action was executed.";
+
+async function verifyRun({ store, context, membership, run, agents, now, options }) {
+  const steps = await store.listOrchestratorSteps(membership.business_id, run.id);
+  const outputs = steps
+    .filter((step) => step.status === "completed" && step.output)
+    .map((step) => `### ${step.title} (${step.agent_key})\n${step.output}`);
+  const verifier = agents.find((agent) => agent.agent_key === "assistant") || agents[0];
+  if (!verifier) {
+    return failRun({
+      store,
+      context,
+      membership,
+      run,
+      error: "No enabled agent was available to verify the result.",
+      now,
+    });
+  }
+  // Every completed step is visible to the verifier, with both the opening and
+  // closing text of each deliverable. The total context stays bounded.
+  const verificationContext = outputs
+    .map((entry) =>
+      entry.length > 300 ? `${entry.slice(0, 160)}\n...\n${entry.slice(-130)}` : entry,
+    )
+    .join("\n\n")
+    .slice(0, 1900);
+  let result = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      result = await options.executeBusinessAi({
+        business: {
+          id: membership.business_id,
+          name: membership.name,
+          industry: membership.industry,
+        },
+        user: { id: context.user.id, name: context.user.name },
+        membership: {
+          role: membership.role,
+          permissions: parseJson(membership.permissions_json, []),
+        },
+        agent: providerAgent(verifier),
+        systemPrompt: VERIFIER_SYSTEM_PROMPT,
+        prompt: [
+          "Verify whether the delivered work satisfies the goal.",
+          `Goal: ${clampText(run.goal, 800)}`,
+          "Return only the required JSON verdict.",
+        ].join("\n"),
+        context: verificationContext,
+        clientKey: `orchestrator-verify:${membership.business_id}`,
+        skipApproval: true,
+      });
+    } catch {
+      result = { ok: false, code: "AI_ENGINE_ERROR", message: "Verification call failed." };
+    }
+    await recordUsage(store, {
+      businessId: membership.business_id,
+      userId: context.user.id,
+      agentId: verifier.id,
+      result,
+      status: result?.ok ? "completed" : "failed",
+      runId: run.id,
+      now,
+    });
+    if (result?.ok || !result?.retryable) break;
+  }
+
+  let verification = result?.ok ? parseVerification(result.output) : null;
+  if (result?.ok && !verification) {
+    // A malformed verdict is a model-format failure, not a failed deliverable.
+    // Ask once more for the exact JSON object before closing as unverified.
+    let repaired = null;
+    try {
+      repaired = await options.executeBusinessAi({
+        business: {
+          id: membership.business_id,
+          name: membership.name,
+          industry: membership.industry,
+        },
+        user: { id: context.user.id, name: context.user.name },
+        membership: {
+          role: membership.role,
+          permissions: parseJson(membership.permissions_json, []),
+        },
+        agent: providerAgent(verifier),
+        systemPrompt: VERIFIER_SYSTEM_PROMPT,
+        prompt: [
+          "Verify whether the delivered work satisfies the goal.",
+          `Goal: ${clampText(run.goal, 800)}`,
+          "Your previous response was not valid JSON. Return only the required JSON object.",
+        ].join("\n"),
+        context: verificationContext,
+        clientKey: `orchestrator-verify:${membership.business_id}`,
+        skipApproval: true,
+      });
+    } catch {
+      repaired = { ok: false, code: "AI_ENGINE_ERROR", message: "Verification retry failed." };
+    }
+    await recordUsage(store, {
+      businessId: membership.business_id,
+      userId: context.user.id,
+      agentId: verifier.id,
+      result: repaired,
+      status: repaired?.ok ? "completed" : "failed",
+      runId: run.id,
+      now,
+    });
+    if (repaired?.ok) {
+      result = repaired;
+      verification = parseVerification(repaired.output);
+    }
+  }
+
+  if (!result?.ok) {
+    const verification = {
+      pass: null,
+      summary: "Verification could not run.",
+      issues: [],
+      error: clampText(result?.message || "The verifier did not respond.", 300),
+    };
+    await store.addOrchestratorMessage({
+      id: crypto.randomUUID(),
+      runId: run.id,
+      businessId: membership.business_id,
+      fromAgent: verifier.agent_key,
+      toAgent: "orchestrator",
+      kind: "verification",
+      content: verification.error,
+      now,
+    });
+    await store.finishOrchestratorRun({
+      id: run.id,
+      businessId: membership.business_id,
+      status: "needs_review",
+      output: outputs.join("\n\n").slice(0, 12000) || null,
+      verification,
+      error: "Verification was unavailable. Review the delivered work before relying on it.",
+      now,
+    });
+    await store.audit({
+      actorUserId: context.user.id,
+      businessId: membership.business_id,
+      action: "orchestrator.run_needs_review",
+      targetType: "orchestrator_run",
+      targetId: run.id,
+      metadata: { reason: "verification_unavailable" },
+      now,
+    });
+    await store.addActivity({
+      businessId: membership.business_id,
+      actorUserId: context.user.id,
+      kind: "approval",
+      detail: "Orchestration needs review; verification was unavailable.",
+      now,
+    });
+    return detail(store, membership.business_id, run.id);
+  }
+
+  if (!verification) {
+    return failRun({
+      store,
+      context,
+      membership,
+      run,
+      error: "The verifier returned an invalid verdict. The delivered work is stored but unverified.",
+      verification: { pass: null, summary: "Invalid verifier response.", issues: [] },
+      now,
+    });
+  }
+  await store.addOrchestratorMessage({
+    id: crypto.randomUUID(),
+    runId: run.id,
+    businessId: membership.business_id,
+    fromAgent: verifier.agent_key,
+    toAgent: "orchestrator",
+    kind: "verification",
+    content: [
+      verification.pass ? "PASS" : "FAIL",
+      verification.summary,
+      ...verification.issues.map((issue) => `- ${issue}`),
+    ]
+      .filter(Boolean)
+      .join("\n")
+      .slice(0, 1200),
+    now,
+  });
+  if (!verification.pass) {
+    return failRun({
+      store,
+      context,
+      membership,
+      run,
+      error: `Verification failed: ${verification.summary || "the result did not meet the goal"}`,
+      verification,
+      now,
+    });
+  }
+  const delivered = outputs.join("\n\n").slice(0, 12000);
+  const output = [`Verification passed.`, verification.summary, delivered]
+    .filter(Boolean)
+    .join("\n\n")
+    .slice(0, 14000);
+  await store.finishOrchestratorRun({
+    id: run.id,
+    businessId: membership.business_id,
+    status: "completed",
+    output,
+    verification,
+    error: null,
+    now,
+  });
+  await store.audit({
+    actorUserId: context.user.id,
+    businessId: membership.business_id,
+    action: "orchestrator.run_completed",
+    targetType: "orchestrator_run",
+    targetId: run.id,
+    metadata: { steps: steps.length, verified: true },
+    now,
+  });
+  await store.addActivity({
+    businessId: membership.business_id,
+    actorUserId: context.user.id,
+    kind: "completed",
+    detail: `Orchestration completed and verified: ${clampText(run.goal, 100)}`,
+    now,
+  });
+  return detail(store, membership.business_id, run.id);
+}
+
+async function executePlan({
+  store,
+  context,
+  membership,
+  run,
+  startIndex = 0,
+  options,
+}) {
+  let steps = await store.listOrchestratorSteps(membership.business_id, run.id);
+  let agents = await store.listBusinessAgents(membership.business_id);
+  agents = agents.filter((agent) => agent.enabled);
+  const byKey = new Map(agents.map((agent) => [agent.agent_key, agent]));
+  let memoryRows = [];
+  try {
+    memoryRows = await store.listBusinessMemory(membership.business_id, { limit: 8 });
+  } catch {
+    memoryRows = [];
+  }
+  const memory = memoryContext(memoryRows);
+
+  for (let index = startIndex; index < steps.length; index += 1) {
+    const step = steps[index];
+    if (step.status === "completed") continue;
+    const agent = byKey.get(step.agent_key);
+    if (!agent) {
+      await store.updateOrchestratorStep({
+        id: step.id,
+        businessId: membership.business_id,
+        status: "failed",
+        output: step.output || null,
+        error: "The assigned agent is disabled.",
+        now: new Date().toISOString(),
+      });
+      return failRun({
+        store,
+        context,
+        membership,
+        run,
+        error: `The assigned agent (${step.agent_key}) is unavailable.`,
+        now: new Date().toISOString(),
+      });
+    }
+
+    const dependsOn = parseJson(step.depends_on_json, []);
+    const dependencyOutputs = dependsOn
+      .map((dependencyIndex) => steps[dependencyIndex])
+      .filter((dependency) => dependency?.status === "completed" && dependency.output)
+      .map((dependency) => `### ${dependency.title}\n${dependency.output}`);
+    const aiContext = stepContext({
+      inputText: run.goal,
+      memory,
+      outputs: dependencyOutputs,
+    });
+
+    const taskId = step.task_id || crypto.randomUUID();
+    if (!step.task_id) {
+      await store.createTask({
+        id: taskId,
+        businessId: membership.business_id,
+        userId: context.user.id,
+        agentId: agent.id,
+        title: step.title,
+        prompt: step.instruction,
+        now: new Date().toISOString(),
+      });
+    }
+
+    let result = null;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const now = new Date().toISOString();
+      await store.markOrchestratorStepRunning({
+        id: step.id,
+        businessId: membership.business_id,
+        taskId,
+        now,
+      });
+      await store.updateTaskStatus(taskId, membership.business_id, "running", now);
+      try {
+        result = await options.executeBusinessAi({
+          business: {
+            id: membership.business_id,
+            name: membership.name,
+            industry: membership.industry,
+          },
+          user: { id: context.user.id, name: context.user.name },
+          membership: {
+            role: membership.role,
+            permissions: parseJson(membership.permissions_json, []),
+          },
+          agent: providerAgent(agent),
+          prompt: step.instruction,
+          context: aiContext,
+          clientKey: `orchestrator:${membership.business_id}`,
+        });
+      } catch {
+        result = {
+          ok: false,
+          code: "AI_ENGINE_ERROR",
+          message: "The AI engine could not complete this step.",
+          retryable: true,
+        };
+      }
+      await recordUsage(store, {
+        businessId: membership.business_id,
+        userId: context.user.id,
+        agentId: agent.id,
+        result,
+        status: result?.ok ? "completed" : "failed",
+        runId: run.id,
+        now,
+      });
+      if (result?.ok || !result?.retryable) break;
+    }
+
+    if (!result?.ok) {
+      const error = clampText(result?.message || "The AI engine failed.", 300);
+      const now = new Date().toISOString();
+      await store.updateOrchestratorStep({
+        id: step.id,
+        businessId: membership.business_id,
+        status: "failed",
+        output: null,
+        error,
+        now,
+      });
+      await store.finishTask({
+        id: taskId,
+        businessId: membership.business_id,
+        status: "failed",
+        output: null,
+        approval: null,
+        now,
+      });
+      await store.addOrchestratorMessage({
+        id: crypto.randomUUID(),
+        runId: run.id,
+        businessId: membership.business_id,
+        fromAgent: agent.agent_key,
+        toAgent: "orchestrator",
+        kind: "result",
+        content: `Step failed: ${error}`,
+        now,
+      });
+      return failRun({
+        store,
+        context,
+        membership,
+        run,
+        error: `${step.title}: ${error}`,
+        now,
+      });
+    }
+
+    if (result.status === "needs_approval") {
+      const now = new Date().toISOString();
+      await store.updateOrchestratorStep({
+        id: step.id,
+        businessId: membership.business_id,
+        status: "needs_approval",
+        output: result.output,
+        error: null,
+        now,
+      });
+      await store.finishTask({
+        id: taskId,
+        businessId: membership.business_id,
+        status: "needs_approval",
+        output: result.output,
+        approval: result.approval,
+        now,
+      });
+      await store.finishOrchestratorRun({
+        id: run.id,
+        businessId: membership.business_id,
+        status: "needs_approval",
+        output: null,
+        verification: null,
+        error: null,
+        now,
+      });
+      await store.addOrchestratorMessage({
+        id: crypto.randomUUID(),
+        runId: run.id,
+        businessId: membership.business_id,
+        fromAgent: agent.agent_key,
+        toAgent: "operator",
+        kind: "handoff",
+        content: `Approval required: ${result.approval?.reason || "sensitive action"}`,
+        now,
+      });
+      await store.audit({
+        actorUserId: context.user.id,
+        businessId: membership.business_id,
+        action: "orchestrator.step_needs_approval",
+        targetType: "orchestrator_step",
+        targetId: step.id,
+        metadata: { taskId, agent: agent.agent_key },
+        now,
+      });
+      await store.addActivity({
+        businessId: membership.business_id,
+        actorUserId: context.user.id,
+        kind: "approval",
+        detail: `${step.title} is waiting for approval.`,
+        now,
+      });
+      return detail(store, membership.business_id, run.id);
+    }
+
+    const now = new Date().toISOString();
+    await store.updateOrchestratorStep({
+      id: step.id,
+      businessId: membership.business_id,
+      status: "completed",
+      output: result.output,
+      error: null,
+      now,
+    });
+    await store.finishTask({
+      id: taskId,
+      businessId: membership.business_id,
+      status: "completed",
+      output: result.output,
+      approval: null,
+      now,
+    });
+    await store.addOrchestratorMessage({
+      id: crypto.randomUUID(),
+      runId: run.id,
+      businessId: membership.business_id,
+      fromAgent: agent.agent_key,
+      toAgent: "orchestrator",
+      kind: "result",
+      content: clampText(result.output, 1200),
+      now,
+    });
+    await store.audit({
+      actorUserId: context.user.id,
+      businessId: membership.business_id,
+      action: "orchestrator.step_completed",
+      targetType: "orchestrator_step",
+      targetId: step.id,
+      metadata: { taskId, agent: agent.agent_key, attempt: step.attempts + 1 },
+      now,
+    });
+    steps = await store.listOrchestratorSteps(membership.business_id, run.id);
+  }
+
+  return verifyRun({
+    store,
+    context,
+    membership,
+    run,
+    agents,
+    now: new Date().toISOString(),
+    options,
+  });
+}
+
+export async function startOrchestration({ store, context, membership, goal, options }) {
+  if (typeof options?.executeBusinessAi !== "function") {
+    throw new OrchestratorError("AI_NOT_CONFIGURED", "AI execution is not configured.", 503);
+  }
+  const normalizedGoal = validateOrchestratorGoal(goal);
+  const now = new Date().toISOString();
+  const runId = crypto.randomUUID();
+  const run = await store.createOrchestratorRun({
+    id: runId,
+    businessId: membership.business_id,
+    goal: normalizedGoal,
+    userId: context.user.id,
+    now,
+  });
+  await store.audit({
+    actorUserId: context.user.id,
+    businessId: membership.business_id,
+    action: "orchestrator.run_created",
+    targetType: "orchestrator_run",
+    targetId: runId,
+    now,
+  });
+
+  const allAgents = await store.listBusinessAgents(membership.business_id);
+  const agents = allAgents.filter((agent) => agent.enabled);
+  if (!agents.length) {
+    return failRun({
+      store,
+      context,
+      membership,
+      run,
+      error: "No enabled agents are available for this business.",
+      now,
+    });
+  }
+  const planner = agents.find((agent) => agent.agent_key === "assistant") || agents[0];
+  let memoryRows = [];
+  try {
+    memoryRows = await store.listBusinessMemory(membership.business_id, { limit: 8 });
+  } catch {
+    memoryRows = [];
+  }
+
+  let plannerResult = null;
+  let plan = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      plannerResult = await options.executeBusinessAi({
+        business: {
+          id: membership.business_id,
+          name: membership.name,
+          industry: membership.industry,
+        },
+        user: { id: context.user.id, name: context.user.name },
+        membership: {
+          role: membership.role,
+          permissions: parseJson(membership.permissions_json, []),
+        },
+        agent: providerAgent(planner),
+        systemPrompt: PLANNER_SYSTEM_PROMPT,
+        prompt: plannerPrompt(normalizedGoal),
+        context: plannerContext(agents, memoryRows),
+        clientKey: `orchestrator-plan:${membership.business_id}`,
+        skipApproval: true,
+      });
+    } catch {
+      plannerResult = {
+        ok: false,
+        code: "AI_ENGINE_ERROR",
+        message: "The planning call failed.",
+        retryable: true,
+      };
+    }
+    await recordUsage(store, {
+      businessId: membership.business_id,
+      userId: context.user.id,
+      agentId: planner.id,
+      result: plannerResult,
+      status: plannerResult?.ok ? "completed" : "failed",
+      runId: run.id,
+      now: new Date().toISOString(),
+    });
+    if (plannerResult?.ok) {
+      try {
+        plan = parseOrchestratorPlan(
+          plannerResult.output,
+          new Set(agents.map((agent) => agent.agent_key)),
+        );
+        break;
+      } catch (error) {
+        plannerResult = {
+          ok: false,
+          code: "INVALID_PLAN",
+          message: error.message || "The planner returned an invalid plan.",
+          retryable: attempt < 2,
+        };
+      }
+    }
+    if (!plannerResult?.retryable) break;
+  }
+  if (!plan) {
+    return failRun({
+      store,
+      context,
+      membership,
+      run,
+      error: `${plannerResult?.code || "AI_ENGINE_ERROR"}: ${
+        plannerResult?.message || "The planner failed."
+      }`,
+      now,
+    });
+  }
+
+  await store.saveOrchestratorPlan({
+    id: run.id,
+    businessId: membership.business_id,
+    plan,
+    summary: plan.summary,
+    now: new Date().toISOString(),
+  });
+  const created = [];
+  for (let index = 0; index < plan.steps.length; index += 1) {
+    const step = plan.steps[index];
+    created.push(
+      await store.createOrchestratorStep({
+        id: crypto.randomUUID(),
+        runId: run.id,
+        businessId: membership.business_id,
+        stepIndex: index,
+        agentKey: step.agentKey,
+        title: step.title,
+        instruction: step.instruction,
+        dependsOn: step.dependsOn,
+        now: new Date().toISOString(),
+      }),
+    );
+  }
+  await store.addOrchestratorMessage({
+    id: crypto.randomUUID(),
+    runId: run.id,
+    businessId: membership.business_id,
+    fromAgent: "orchestrator",
+    toAgent: "operator",
+    kind: "plan",
+    content: plan.summary,
+    now: new Date().toISOString(),
+  });
+  for (let index = 0; index < plan.steps.length; index += 1) {
+    const step = plan.steps[index];
+    await store.addOrchestratorMessage({
+      id: crypto.randomUUID(),
+      runId: run.id,
+      businessId: membership.business_id,
+      fromAgent: "orchestrator",
+      toAgent: step.agentKey,
+      kind: "delegation",
+      content: `${step.title}: ${step.instruction}`,
+      now: new Date().toISOString(),
+    });
+  }
+  await store.audit({
+    actorUserId: context.user.id,
+    businessId: membership.business_id,
+    action: "orchestrator.planned",
+    targetType: "orchestrator_run",
+    targetId: run.id,
+    metadata: { steps: created.length, agents: [...new Set(plan.steps.map((step) => step.agentKey))] },
+    now: new Date().toISOString(),
+  });
+  await store.addActivity({
+    businessId: membership.business_id,
+    actorUserId: context.user.id,
+    kind: "automation",
+    detail: `Delegated plan created: ${plan.summary}`,
+    now: new Date().toISOString(),
+  });
+
+  try {
+    return await executePlan({
+      store,
+      context,
+      membership,
+      run: await store.getOrchestratorRun(membership.business_id, run.id),
+      startIndex: 0,
+      options,
+    });
+  } catch (error) {
+    return failRun({
+      store,
+      context,
+      membership,
+      run,
+      error: clampText(error?.message || "Orchestration execution failed.", 300),
+      now: new Date().toISOString(),
+    });
+  }
+}
+
+export async function retryOrchestrationVerification({
+  store,
+  context,
+  membership,
+  runId,
+  options,
+}) {
+  const run = await store.getOrchestratorRun(membership.business_id, runId);
+  if (!run) throw new OrchestratorError("ORCHESTRATION_NOT_FOUND", "Orchestration not found.", 404);
+  const claimed = await store.claimOrchestratorVerification({
+    id: run.id,
+    businessId: membership.business_id,
+    now: new Date().toISOString(),
+  });
+  if (!claimed) {
+    throw new OrchestratorError(
+      "ORCHESTRATION_NOT_REVIEWABLE",
+      "This orchestration is not waiting for verification review.",
+      409,
+    );
+  }
+  const agents = (await store.listBusinessAgents(membership.business_id)).filter(
+    (agent) => agent.enabled,
+  );
+  return verifyRun({
+    store,
+    context,
+    membership,
+    run: await store.getOrchestratorRun(membership.business_id, run.id),
+    agents,
+    now: new Date().toISOString(),
+    options,
+  });
+}
+
+export async function resumeOrchestrationAfterDecision({
+  store,
+  context,
+  membership,
+  step,
+  decision,
+  options,
+}) {
+  const run = await store.getOrchestratorRun(membership.business_id, step.run_id);
+  if (!run) throw new OrchestratorError("ORCHESTRATION_NOT_FOUND", "Orchestration not found.", 404);
+  const now = new Date().toISOString();
+  const currentStep = (await store.listOrchestratorSteps(membership.business_id, run.id)).find(
+    (row) => row.id === step.id,
+  );
+  if (!currentStep) throw new OrchestratorError("STEP_NOT_FOUND", "Step not found.", 404);
+  if (decision !== "approve") {
+    await store.updateOrchestratorStep({
+      id: currentStep.id,
+      businessId: membership.business_id,
+      status: "failed",
+      output: currentStep.output || null,
+      error: "Rejected by an operator.",
+      now,
+    });
+    return failRun({
+      store,
+      context,
+      membership,
+      run,
+      error: `${currentStep.title} was rejected by an operator.`,
+      now,
+    });
+  }
+  let output = currentStep.output;
+  if (!output && currentStep.task_id) {
+    const task = await store.getTask(membership.business_id, currentStep.task_id);
+    output = task?.output || null;
+  }
+  if (!output) {
+    throw new OrchestratorError(
+      "ORCHESTRATION_OUTPUT_MISSING",
+      "The approved step has no stored output to resume from.",
+      409,
+    );
+  }
+  const claimed = await store.claimOrchestratorResume({
+    id: run.id,
+    businessId: membership.business_id,
+    now,
+  });
+  if (!claimed) {
+    throw new OrchestratorError(
+      "ORCHESTRATION_NOT_WAITING",
+      "This orchestration is not waiting for approval.",
+      409,
+    );
+  }
+  await store.updateOrchestratorStep({
+    id: currentStep.id,
+    businessId: membership.business_id,
+    status: "completed",
+    output,
+    error: null,
+    now,
+  });
+  await store.audit({
+    actorUserId: context.user.id,
+    businessId: membership.business_id,
+    action: "orchestrator.approval_resumed",
+    targetType: "orchestrator_run",
+    targetId: run.id,
+    metadata: { stepId: currentStep.id, taskId: currentStep.task_id },
+    now,
+  });
+  try {
+    return await executePlan({
+      store,
+      context,
+      membership,
+      run: await store.getOrchestratorRun(membership.business_id, run.id),
+      startIndex: currentStep.step_index + 1,
+      options,
+    });
+  } catch (error) {
+    return failRun({
+      store,
+      context,
+      membership,
+      run,
+      error: clampText(error?.message || "Orchestration resume failed.", 300),
+      now: new Date().toISOString(),
+    });
+  }
+}

@@ -23,7 +23,10 @@ const required = [
   "deploy/db/migrations/0003_business_memory.sql",
   "deploy/db/migrations/0004_workflow_runs.sql",
   "deploy/db/migrations/0005_legacy_knowledge_permissions.sql",
+  "deploy/db/migrations/0006_orchestrator.sql",
   "deploy/tenant/workflow-runner.js",
+  "deploy/tenant/orchestrator.js",
+  "deploy/check-orchestrator.mjs",
   "deploy/public/index.html",
   "deploy/check-ai.mjs",
   "deploy/check-tenant.mjs",
@@ -87,6 +90,16 @@ const legacyKnowledgeMigration = readFileSync(
   join(root, "deploy/db/migrations/0005_legacy_knowledge_permissions.sql"),
   "utf8",
 );
+const orchestratorMigration = readFileSync(
+  join(root, "deploy/db/migrations/0006_orchestrator.sql"),
+  "utf8",
+);
+for (const table of ["orchestrator_runs", "orchestrator_steps", "orchestrator_messages"]) {
+  ok(
+    orchestratorMigration.includes(`CREATE TABLE IF NOT EXISTS ${table}`),
+    `orchestrator schema defines ${table}`,
+  );
+}
 ok(
   legacyKnowledgeMigration.includes("'memory.write'") &&
     legacyKnowledgeMigration.includes("'memory.read'"),
@@ -113,6 +126,10 @@ ok(
   routes.includes("/api/business/workflows"),
   "routes expose tenant-scoped workflows",
 );
+ok(
+  routes.includes("/api/business/orchestrations"),
+  "routes expose tenant-scoped multi-agent orchestrations",
+);
 for (const path of [
   "/api/auth/register",
   "/api/auth/login",
@@ -134,6 +151,7 @@ for (const path of [
   "/api/business/ai/status",
   "/api/business/ai/execute",
   "/api/business/ai-usage",
+  "/api/business/orchestrations",
   "/api/owner/overview",
   "/api/owner/audit",
   "ownerBusinessMatch",

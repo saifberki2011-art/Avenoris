@@ -77,6 +77,15 @@ const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
   providerCalls.push({ url: String(url), init });
   if (providerDelayMs) await new Promise((resolve) => setTimeout(resolve, providerDelayMs));
+  if (String(url).includes("generativelanguage.googleapis.com")) {
+    return new Response(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: "Gemini cloud response." }] } }],
+        usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, totalTokenCount: 10 },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }
   return new Response(
     JSON.stringify({
       choices: [{ message: { content: "Fake provider draft for test." } }],
@@ -311,6 +320,108 @@ try {
     after.telemetry.successes === providerCalls.length,
     "telemetry counts successful executions",
   );
+
+  // Free cloud providers are selected server-side. These adapters never start
+  // a local model and never expose a provider key to the browser.
+  const groqEnv = {
+    ...baseEnv,
+    AI_PROVIDER: "groq",
+    AI_MODEL: "openai/gpt-oss-20b",
+    GROQ_API_KEY: "fake-groq-key",
+  };
+  const groqStatus = await (await request("/api/ai/status", {}, groqEnv)).json();
+  assert(
+    groqStatus.runtime.providerLabel === "Groq Cloud (free tier)" &&
+      groqStatus.runtime.credentialSource === "api-key" &&
+      !JSON.stringify(groqStatus).includes("fake-groq-key"),
+    "Groq status reports a server-side free-tier credential without leaking it",
+  );
+  const groqBefore = providerCalls.length;
+  const groqRun = await execute(
+    { agentId: "research", prompt: "Summarise this account." },
+    {},
+    groqEnv,
+  );
+  assert(groqRun.status === 200, "the Groq adapter executes");
+  const groqCall = providerCalls[groqBefore];
+  assert(
+    groqCall.url === "https://api.groq.com/openai/v1/chat/completions" &&
+      groqCall.init.headers.authorization === "Bearer fake-groq-key" &&
+      JSON.parse(groqCall.init.body).model === "openai/gpt-oss-20b",
+    "the Groq request uses the fixed endpoint, server key and allowlisted model",
+  );
+
+  const geminiEnv = {
+    ...baseEnv,
+    AI_PROVIDER: "gemini",
+    AI_MODEL: "gemini-2.5-flash-lite",
+    GEMINI_API_KEY: "fake-gemini-key",
+  };
+  const geminiStatus = await (await request("/api/ai/status", {}, geminiEnv)).json();
+  assert(
+    geminiStatus.runtime.provider === "gemini" &&
+      geminiStatus.runtime.credentialSource === "api-key" &&
+      !JSON.stringify(geminiStatus).includes("fake-gemini-key"),
+    "Gemini status reports a server-side free-tier credential without leaking it",
+  );
+  const geminiBefore = providerCalls.length;
+  const geminiRun = await execute(
+    { agentId: "research", prompt: "Summarise this account." },
+    {},
+    geminiEnv,
+  );
+  const geminiJson = await geminiRun.json();
+  assert(
+    geminiRun.status === 200 && geminiJson.output === "Gemini cloud response.",
+    "the Gemini adapter executes against the cloud API",
+  );
+  assert(
+    providerCalls[geminiBefore].url.includes("generativelanguage.googleapis.com") &&
+      providerCalls[geminiBefore].url.includes("gemini-2.5-flash-lite") &&
+      !providerCalls[geminiBefore].url.includes("fake-gemini-key") &&
+      providerCalls[geminiBefore].init.headers["x-goog-api-key"] === "fake-gemini-key" &&
+      !JSON.stringify(geminiJson).includes("fake-gemini-key"),
+    "Gemini uses the allowlisted cloud model, keeps the key out of the URL and never returns it",
+  );
+
+  const missingGroq = await execute(
+    { agentId: "research", prompt: "Summarise this." },
+    {},
+    { ...baseEnv, AI_PROVIDER: "groq", GROQ_API_KEY: "" },
+  );
+  assert(missingGroq.status === 503, "a missing free-provider key disables execution");
+
+  let bindingCalls = 0;
+  const bindingEnv = {
+    ...baseEnv,
+    CLOUDFLARE_ACCOUNT_ID: undefined,
+    CLOUDFLARE_AI_TOKEN: undefined,
+    AI: {
+      async run(model, payload) {
+        bindingCalls += 1;
+        assert(model === "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "binding uses the allowlisted model");
+        assert(payload.stream === false, "binding requests a non-streaming response");
+        return {
+          response: "Binding cloud response.",
+          usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+        };
+      },
+    },
+  };
+  const bindingBefore = providerCalls.length;
+  const bindingRun = await execute(
+    { agentId: "research", prompt: "Summarise this." },
+    {},
+    bindingEnv,
+  );
+  const bindingJson = await bindingRun.json();
+  assert(
+    bindingRun.status === 200 &&
+      bindingJson.output === "Binding cloud response." &&
+      bindingJson.usage.totalTokens === 6,
+    "the Cloudflare AI binding executes without REST credentials",
+  );
+  assert(bindingCalls === 1 && providerCalls.length === bindingBefore, "binding calls do not touch fetch");
 } finally {
   globalThis.fetch = realFetch;
 }

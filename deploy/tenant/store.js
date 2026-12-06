@@ -797,6 +797,343 @@ export class TenantStore {
     );
   }
 
+  /* ---- Multi-agent orchestration --------------------------------------- */
+
+  async createOrchestratorRun({ id, businessId, goal, userId, now }) {
+    await this.run(
+      `INSERT INTO orchestrator_runs
+        (id, business_id, goal, status, started_by, created_at, updated_at)
+       VALUES (?, ?, ?, 'planning', ?, ?, ?)`,
+      id,
+      businessId,
+      goal,
+      userId,
+      now,
+      now,
+    );
+    return this.getOrchestratorRun(businessId, id);
+  }
+
+  async getOrchestratorRun(businessId, runId) {
+    return this.first(
+      "SELECT * FROM orchestrator_runs WHERE business_id = ? AND id = ? LIMIT 1",
+      businessId,
+      runId,
+    );
+  }
+
+  async listOrchestratorRuns(businessId, limit = 20) {
+    const bounded = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    return this.all(
+      `SELECT * FROM orchestrator_runs WHERE business_id = ?
+        ORDER BY created_at DESC LIMIT ?`,
+      businessId,
+      bounded,
+    );
+  }
+
+  async saveOrchestratorPlan({ id, businessId, plan, summary, now }) {
+    await this.run(
+      `UPDATE orchestrator_runs
+          SET plan_json = ?, summary = ?, status = 'running', error = NULL, updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      JSON.stringify(plan),
+      summary,
+      now,
+      id,
+      businessId,
+    );
+  }
+
+  async finishOrchestratorRun({ id, businessId, status, output, verification, error, now }) {
+    await this.run(
+      `UPDATE orchestrator_runs
+          SET status = ?, output_text = ?, verification_json = ?, error = ?, updated_at = ?,
+              completed_at = CASE WHEN ? IN ('completed', 'failed', 'cancelled') THEN ? ELSE NULL END
+        WHERE id = ? AND business_id = ?`,
+      status,
+      output ?? null,
+      verification ? JSON.stringify(verification) : null,
+      error ?? null,
+      now,
+      status,
+      now,
+      id,
+      businessId,
+    );
+  }
+
+  async setOrchestratorRunStatus({ id, businessId, status, now }) {
+    await this.run(
+      `UPDATE orchestrator_runs
+          SET status = ?, updated_at = ?,
+              completed_at = CASE WHEN ? IN ('completed', 'failed', 'cancelled') THEN ? ELSE NULL END
+        WHERE id = ? AND business_id = ?`,
+      status,
+      now,
+      status,
+      now,
+      id,
+      businessId,
+    );
+  }
+
+  // Atomically wins the right to resume exactly one waiting run. Two approval
+  // requests can never both execute the same remaining steps.
+  async claimOrchestratorResume({ id, businessId, now }) {
+    const result = await this.run(
+      `UPDATE orchestrator_runs
+          SET status = 'running', error = NULL, updated_at = ?
+        WHERE id = ? AND business_id = ? AND status = 'needs_approval'`,
+      now,
+      id,
+      businessId,
+    );
+    return Number(result?.meta?.changes ?? 0) === 1;
+  }
+
+  async claimOrchestratorVerification({ id, businessId, now }) {
+    const result = await this.run(
+      `UPDATE orchestrator_runs
+          SET status = 'running', error = NULL, updated_at = ?
+        WHERE id = ? AND business_id = ? AND status = 'needs_review'`,
+      now,
+      id,
+      businessId,
+    );
+    return Number(result?.meta?.changes ?? 0) === 1;
+  }
+
+  async createOrchestratorStep({
+    id,
+    runId,
+    businessId,
+    stepIndex,
+    agentKey,
+    title,
+    instruction,
+    dependsOn,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO orchestrator_steps
+        (id, run_id, business_id, step_index, agent_key, title, instruction,
+         depends_on_json, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+      id,
+      runId,
+      businessId,
+      stepIndex,
+      agentKey,
+      title,
+      instruction,
+      JSON.stringify(dependsOn),
+      now,
+      now,
+    );
+    return this.first(
+      "SELECT * FROM orchestrator_steps WHERE id = ? AND business_id = ? LIMIT 1",
+      id,
+      businessId,
+    );
+  }
+
+  async listOrchestratorSteps(businessId, runId) {
+    return this.all(
+      `SELECT * FROM orchestrator_steps WHERE business_id = ? AND run_id = ?
+        ORDER BY step_index ASC`,
+      businessId,
+      runId,
+    );
+  }
+
+  async listOrchestratorStepsForRuns(businessId, runIds) {
+    if (!Array.isArray(runIds) || !runIds.length) return [];
+    const placeholders = runIds.map(() => "?").join(", ");
+    const rows = await this.db
+      .prepare(
+        `SELECT * FROM orchestrator_steps
+         WHERE business_id = ? AND run_id IN (${placeholders})
+         ORDER BY run_id, step_index`,
+      )
+      .bind(businessId, ...runIds)
+      .all();
+    return rows.results || [];
+  }
+
+  async getOrchestratorStepByTask(businessId, taskId) {
+    return this.first(
+      `SELECT * FROM orchestrator_steps WHERE business_id = ? AND task_id = ? LIMIT 1`,
+      businessId,
+      taskId,
+    );
+  }
+
+  async markOrchestratorStepRunning({ id, businessId, taskId, now }) {
+    await this.run(
+      `UPDATE orchestrator_steps
+          SET status = 'running', task_id = ?, attempts = attempts + 1,
+              error = NULL, updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      taskId,
+      now,
+      id,
+      businessId,
+    );
+  }
+
+  async updateOrchestratorStep({ id, businessId, status, output, error, now }) {
+    await this.run(
+      `UPDATE orchestrator_steps
+          SET status = ?, output = ?, error = ?, updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      status,
+      output ?? null,
+      error ?? null,
+      now,
+      id,
+      businessId,
+    );
+  }
+
+  async skipQueuedOrchestratorSteps({ runId, businessId, error, now }) {
+    await this.run(
+      `UPDATE orchestrator_steps
+          SET status = 'skipped', error = ?, updated_at = ?
+        WHERE business_id = ? AND run_id = ? AND status = 'queued'`,
+      error ?? null,
+      now,
+      businessId,
+      runId,
+    );
+  }
+
+  async addOrchestratorMessage({
+    id,
+    runId,
+    businessId,
+    fromAgent,
+    toAgent,
+    kind,
+    content,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO orchestrator_messages
+        (id, run_id, business_id, from_agent, to_agent, kind, content, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      runId,
+      businessId,
+      fromAgent,
+      toAgent,
+      kind,
+      content,
+      now,
+    );
+  }
+
+  async listOrchestratorMessages(businessId, runId) {
+    return this.all(
+      `SELECT * FROM orchestrator_messages WHERE business_id = ? AND run_id = ?
+        ORDER BY created_at ASC`,
+      businessId,
+      runId,
+    );
+  }
+
+  async listOrchestratorMessagesForRuns(businessId, runIds) {
+    if (!Array.isArray(runIds) || !runIds.length) return [];
+    const placeholders = runIds.map(() => "?").join(", ");
+    const rows = await this.db
+      .prepare(
+        `SELECT * FROM orchestrator_messages
+         WHERE business_id = ? AND run_id IN (${placeholders})
+         ORDER BY run_id, created_at ASC`,
+      )
+      .bind(businessId, ...runIds)
+      .all();
+    return rows.results || [];
+  }
+
+  async countOrchestratorMessagesForRuns(businessId, runIds) {
+    if (!Array.isArray(runIds) || !runIds.length) return [];
+    const placeholders = runIds.map(() => "?").join(", ");
+    return this.all(
+      `SELECT run_id, COUNT(*) AS count FROM orchestrator_messages
+        WHERE business_id = ? AND run_id IN (${placeholders})
+        GROUP BY run_id`,
+      businessId,
+      ...runIds,
+    );
+  }
+
+  async failStaleOrchestratorRuns({ businessId, cutoff, now }) {
+    const rows = await this.db
+      .prepare(
+        `SELECT id FROM orchestrator_runs
+         WHERE business_id = ? AND status IN ('planning', 'running') AND updated_at < ?`,
+      )
+      .bind(businessId, cutoff)
+      .all();
+    const ids = (rows.results || []).map((row) => row.id);
+    if (!ids.length) return 0;
+    const error = "The orchestration was interrupted before it finished. Start it again.";
+    const statements = [];
+    for (const id of ids) {
+      statements.push(
+        this.stmt(
+          `UPDATE orchestrator_steps
+           SET status = 'failed', error = ?, updated_at = ?
+           WHERE business_id = ? AND run_id = ? AND status IN ('queued', 'running')`,
+          error,
+          now,
+          businessId,
+          id,
+        ),
+        this.stmt(
+          `UPDATE tasks SET status = 'failed', updated_at = ?
+           WHERE business_id = ? AND status IN ('queued', 'running')
+             AND id IN (SELECT task_id FROM orchestrator_steps WHERE business_id = ? AND run_id = ?)`,
+          now,
+          businessId,
+          businessId,
+          id,
+        ),
+        this.stmt(
+          `UPDATE orchestrator_runs
+           SET status = 'failed', error = ?, updated_at = ?, completed_at = ?
+           WHERE business_id = ? AND id = ? AND status IN ('planning', 'running')`,
+          error,
+          now,
+          now,
+          businessId,
+          id,
+        ),
+      );
+    }
+    await this.db.batch(statements);
+    for (const id of ids) {
+      await this.audit({
+        actorUserId: null,
+        businessId,
+        action: "orchestrator.run_stale_closed",
+        targetType: "orchestrator_run",
+        targetId: id,
+        metadata: { error },
+        now,
+      });
+      await this.addActivity({
+        businessId,
+        actorUserId: null,
+        kind: "error",
+        detail: `An interrupted orchestration was closed: ${error}`,
+        now,
+      });
+    }
+    return ids.length;
+  }
+
   async listBusinessTasks(businessId, limit = 30) {
     return this.all(
       `SELECT id, agent_id, title, status, output, approval_json, created_at, updated_at
@@ -818,6 +1155,7 @@ export class TenantStore {
   async listBusinessUsage(businessId) {
     return this.all(
       `SELECT id, agent_id, provider, model, input_tokens, output_tokens,
+              orchestrator_run_id,
               total_tokens, latency_ms, status, created_at
          FROM ai_usage WHERE business_id = ? ORDER BY created_at DESC LIMIT 50`,
       businessId,
@@ -943,13 +1281,14 @@ export class TenantStore {
     latencyMs,
     status,
     requestId,
+    orchestratorRunId,
     now,
   }) {
     await this.run(
       `INSERT INTO ai_usage
         (id, business_id, user_id, agent_id, provider, model, input_tokens, output_tokens,
-         total_tokens, latency_ms, status, request_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         total_tokens, latency_ms, status, request_id, orchestrator_run_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       crypto.randomUUID(),
       businessId,
       userId,
@@ -962,6 +1301,7 @@ export class TenantStore {
       latencyMs ?? null,
       status,
       requestId,
+      orchestratorRunId ?? null,
       now,
     );
   }

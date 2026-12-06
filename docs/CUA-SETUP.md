@@ -21,30 +21,37 @@ create a persistent logon task. It runs on demand through its named-pipe daemon.
 
 ## Agent connection
 
-`cua-driver connect` detected the installed agents:
+No agent client is persistently connected right now. The driver itself is
+installed and healthy; Claude Code is installed on the machine but deliberately
+has no CUA MCP server, no CUA skill link and no login. The browser proof below
+was executed earlier through the Freebuff agent's CUA session, not through
+Claude Code.
 
 ```text
-Claude Code: connected
+Freebuff agent: no persistent MCP registration; used for the earlier proof
+Claude Code: installed, not authenticated, no cua-driver MCP server or skill link
 Codex: not installed
 Cursor: not installed
 Factory Droid: not installed
 ```
 
-Claude Code 2.1.318 is installed via WinGet. Its MCP health check reports:
+The previous Claude Code MCP registration was removed with the official CLI,
+and the CUA skill link was removed with `cua-driver skills uninstall`.
+`claude mcp list` now reports no MCP servers, `cua-driver skills status` reports
+Claude as not linked, and `claude auth status` reports `loggedIn:false`.
+Do not run `cua-driver connect` on this machine unless you deliberately want to
+re-register a desktop-capable agent; that command adds the CUA server to every
+supported client it finds, including Claude Code.
 
-```text
-cua-driver: C:/Users/Acer/AppData/Local/Programs/Cua/cua-driver/bin/cua-driver.exe mcp - ✔ Connected
-```
-
-The MCP transport is connected to Claude Code. The agent itself was **not
-authenticated** in this environment: `claude -p` answers “Not logged in · Please
-run /login”. Logging in requires the user's Anthropic account and was not
-performed, so no autonomous CUA-driven agent session was executed. Other agents
-can be added with:
+Other agent clients can be configured explicitly with:
 
 ```shell
-cua-driver mcp-config --client <claude|codex|cursor|...>
+cua-driver mcp-config --client codex   # example; inspect --help first
 ```
+
+When a client is explicitly configured, its model may run remotely while every
+CUA action is executed by the local `cua-driver` on this computer. The model
+itself does not run locally.
 
 ## Verification evidence
 
@@ -73,25 +80,34 @@ document is only self-tested by CUA on macOS.
 
 ## What was and was not exercised
 
-- **Exercised:** install, signature/checksum verification, daemon health, Windows
-  session detection, UI Automation, screen read, pointer, MCP transport health.
-- **Not exercised:** an authenticated agent session (Claude Code is not logged in),
-  and a full click/type automation of a native app. A background
-  Notepad launch was refused by the driver with `background_unavailable`; the
-  only alternative was a foreground window swap, which would steal the user's
-  focus. That was not done. The driver was left with the desktop untouched.
-- Browser automation through CUA was not exercised because this machine already
-  has the Freebuff preview browser, and CUA would attach to the user's browser.
+- **Exercised end-to-end:** install, signature/checksum verification, daemon
+  health, Windows session detection, UI Automation, screen read, pointer, and
+  browser observation + typing + clicking through the Freebuff agent.
+- **Browser proof:** the agent launched CUA's isolated Chromium against a local
+  fixture at `http://127.0.0.1:8793/`, bound the target, typed
+  `Avenoris Operator`, clicked **Greet**, and re-read the page snapshot to
+  confirm `Hello, Avenoris Operator.` The driver reported
+  `foregrounded_window: false`, so the user's desktop focus was not stolen. The
+  session was closed with `end_session`; the user's own browser profile was
+  never attached or modified.
+- **Not exercised:** a native-app click/type flow. A background Notepad launch
+  was refused by the driver with `background_unavailable`; the only alternative
+  was a foreground window swap, which would steal the user's focus. That was not
+  done. The CUA browser proof is the operational evidence for screen reading,
+  mouse movement, clicking and agent observation.
 
-To run a real app test deliberately (this will briefly interact with the
+To run a native app test deliberately (this will briefly interact with the
 desktop):
 
 ```shell
 cua-driver test
-# or ask Claude Code: "Use Cua Driver to open Calculator and work out 17 times 23."
 ```
 
 ## Operations
+
+To drive a native app rather than just the built-in test, first connect a
+specific agent client with `cua-driver mcp-config`; no client is connected by
+default. Do not ask an unconfigured agent to use CUA.
 
 ```shell
 BIN="$LOCALAPPDATA/Programs/Cua/cua-driver/bin/cua-driver.exe"
@@ -108,9 +124,13 @@ Disable it with `cua-driver telemetry disable`.
 
 ## Security notes
 
-- CUA can control native apps and browsers on this computer. Its MCP server is
-  connected to Claude Code, so an agent session can act with the user's desktop
-  permissions.
+- CUA can control native apps and browsers on this computer. No MCP client is
+  registered after the Claude registration and skill link were removed. A client
+  must be deliberately configured before it can use the driver; the backend
+  does not depend on CUA and no CUA action runs in the background.
+- The verified browser run used a driver-owned isolated Chromium profile. Do not
+  attach CUA to a signed-in personal browser profile without the user's explicit
+  instruction.
 - The official installer is sudo-free, verifies Authenticode, and does not
   register a service. Do not enable autostart unless unattended access is
   explicitly wanted.

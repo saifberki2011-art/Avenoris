@@ -16,6 +16,7 @@ for (const file of [
   "0003_business_memory.sql",
   "0004_workflow_runs.sql",
   "0005_legacy_knowledge_permissions.sql",
+  "0006_orchestrator.sql",
 ]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }

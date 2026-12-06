@@ -24,9 +24,10 @@ remains available only in the backup described below.
 
 ## What is preserved
 
-- Central AI Engine with provider registry, Cloudflare Workers AI adapter,
-  model allowlist, validation, output limits, timeout, rate limiting and safe
-  error handling.
+- Central AI Engine with a provider registry, Cloudflare Workers AI binding/REST
+  adapter, free-tier Groq and Gemini adapters, model allowlists, validation,
+  output limits, timeout, rate limiting and safe error handling. No local model
+  and no provider key in the browser.
 - Seven agents: Research, Assistant, Sales, Operations, Developer, Support and
   Scheduling, with server-side roles, capabilities, permissions, system prompts
   and approval policies.
@@ -92,6 +93,50 @@ no animation dependency.
 - No progress, output or approval state is fabricated. Provider failures close
   the step and run as `failed` with a stored error.
 
+## Multi-agent orchestrator
+
+- `POST /api/business/orchestrations` takes one goal and asks the configured
+  cloud provider for a JSON delegation plan. The plan is validated against the
+  business's enabled agents and a strict dependency rule before any task is
+  created.
+- Each delegated step is a real persisted task with its own provider call,
+  bounded shared context, retry count, output and handoff messages. A later
+  step receives its dependencies' outputs.
+- A sensitive step pauses the run for owner approval; approving resumes at the
+  next step, rejecting closes the run. If the decision was persisted but the
+  resume was interrupted, `POST /api/business/orchestrations/:id/resume`
+  continues from the stored task output instead of starting again.
+- A final verifier can pass, veto or be recorded as unavailable. A verifier
+  outage closes the run as `needs_review`, never as a silent pass. Late steps
+  after a terminal failure are marked `skipped`.
+- Runs, steps, messages, usage and audit rows are tenant-scoped. Another tenant
+  gets `404` even with a valid run id. The internal Orchestrator surface is at
+  `/os/#orchestrator`; it is not part of the public website. Every planner,
+  specialist and verifier call is attributed to its `orchestrator_run_id` in
+  `ai_usage`.
+
+## Free cloud AI configuration
+
+One provider is selected server-side. No model runs on this computer.
+
+| `AI_PROVIDER` | Credentials | Default model |
+| --- | --- | --- |
+| `cloudflare-workers-ai` | `env.AI` binding or `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_AI_TOKEN` | `@cf/meta/llama-3.3-70b-instruct-fp8-fast` |
+| `groq` | `GROQ_API_KEY` | `openai/gpt-oss-20b` |
+| `gemini` | `GEMINI_API_KEY` | `gemini-2.5-flash-lite` |
+
+Only allowlisted models are accepted. Missing credentials disable execution
+with a safe status; no request is sent. Free-tier limits are provider-owned and
+can change. The server-side token paths are the only place a key is read.
+
+For local development, copy `.env.example` to `.env` and fill **one** provider.
+Bun loads `.env` from the repository root on `bun run dev`. The file is ignored
+by git; never commit a key or paste it into the chat. After setting it, restart
+the server and check `GET /api/ai/status`; it reports only `configured`, the
+provider label and `credentialSource`, never the key. A completed orchestrator
+then makes real cloud calls; until a key or Cloudflare binding exists, the
+honest result is `AI_NOT_CONFIGURED` with no fabricated plan.
+
 ## Foundation notes
 
 - `docs/AETHON-AUDIT.md` — evidence-based audit of Aethon Agency OS, its real
@@ -128,7 +173,8 @@ locally, register an account, promote it in the in-memory database with
 `UPDATE users SET platform_role = 'platform_owner'`, and sign in. `/dashboard`
 is a local inspection tool, not a deployment surface.
 
-No external AI provider is called and no AI key is required.
+With no key configured, the local harness makes no external AI call and needs no
+AI key. After you add one to `.env`, real calls go to that cloud provider.
 
 ## Verification
 
@@ -136,7 +182,8 @@ No external AI provider is called and no AI key is required.
 bun run check:onboarding # public request, approval, invitation, surface and isolation checks
 bun run check:tenant    # 128 tenant, auth, knowledge, approval and isolation checks
 bun run check:workflows # 53 workflow execution, chaining, concurrency, stale-run and approval checks
-bun run check:ai        # 69 AI engine, allowlist, limits, approval and telemetry checks
+bun run check:orchestrator # 58 planner, delegation, retry, verification, recovery, approval and isolation checks
+bun run check:ai        # 80 AI engine, provider adapter, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
 bun run build           # bundles the backend Worker graph to build/worker.js
 bun run check:dashboard # local dashboard HTTP/secondary smoke check
@@ -168,12 +215,14 @@ deploy/
   tenant/bot-city.js        read-only Bot City projection (real stored data)
   tenant/store.js           tenant-scoped D1 access layer
   tenant/workflow-runner.js durable multi-step executor and templates
+  tenant/orchestrator.js    validated planner, delegation executor, approvals and verifier
   tenant/local-d1.mjs       shared local SQLite D1 adapter (dev/tests only)
   empty-assets/             legacy sentinel, no longer used by the manifest
-  db/migrations/            0001 schema, 0002 onboarding, 0003 knowledge, 0004 runs, 0005 legacy grants
+  db/migrations/            0001 schema, 0002 onboarding, 0003 knowledge, 0004 runs, 0005 legacy grants, 0006 orchestrator
   check-onboarding.mjs      end-to-end onboarding and access-boundary checks
   check-tenant.mjs          tenant/auth/API integration checks
   check-ai.mjs              AI Engine checks
+  check-orchestrator.mjs    multi-agent plan, execution, verification and isolation checks
   check-backend.mjs         backend integrity/typecheck
   check-dashboard.mjs       local dashboard HTTP smoke check
   check-unslop.mjs          UI/design checks
@@ -199,6 +248,9 @@ sites.manifest.json         points at build/deploy after `bun run build:deploy`
 - Session cookies are HttpOnly/Secure/SameSite=Lax; only hashes are stored.
 - Mutations require CSRF and an exact `APP_ORIGIN`.
 - AI provider credentials, D1 access and system prompts remain server-side.
+- Orchestrator plans are validated before execution; a step can only target an
+  enabled agent and can only depend on earlier steps. Approval and tenant
+  scoping are enforced by the Worker, not by the internal UI.
 - Approval gates and tenant isolation are enforced by the Worker and covered by
   the checks above.
 - The Agency center is rendered only for `platform_owner`; the Worker enforces

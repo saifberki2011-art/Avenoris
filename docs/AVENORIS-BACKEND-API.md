@@ -4,7 +4,7 @@
 **Audience:** Avenoris client and backend maintainers  
 **Base URL:** `APP_ORIGIN` (for example `https://app.avenoris.example`)  
 **API style:** JSON over HTTPS, same-origin session authentication  
-**Last updated:** 5 December 2026
+**Last updated:** 6 December 2026
 
 This document is the contract for the Avenoris OS client in `deploy/os`. The
 client is deployed as same-origin static assets beside the Worker. It must
@@ -29,7 +29,7 @@ Avenoris Worker (deploy/worker.js)
         +-- tenant/auth.js     sessions, PBKDF2, CSRF, origin checks
         +-- tenant/routes.js   API contract and authorization
         +-- tenant/store.js    tenant-scoped D1 queries
-        +-- AI engine          Cloudflare Workers AI adapter + allowlist
+        +-- AI engine          Cloudflare binding/REST, Groq and Gemini adapters + allowlist
         |
         v
 Cloudflare D1 (binding: DB)
@@ -44,6 +44,8 @@ graph; it has no `env.ASSETS` dependency.
 
 - `CLOUDFLARE_AI_TOKEN`
 - `CLOUDFLARE_ACCOUNT_ID` in client code (it is server configuration)
+- `GROQ_API_KEY`
+- `GEMINI_API_KEY`
 - `AVENORIS_AI_TOKEN`
 - D1 credentials, bindings or raw SQL access
 - Session cookies to JavaScript (`HttpOnly`)
@@ -228,6 +230,10 @@ membership. All tenant queries include the server-derived `business_id`.
 | GET | `/api/business/workflows` | session | `workflows.read` |
 | POST | `/api/business/workflows` | session + CSRF | business owner |
 | POST | `/api/business/workflows/:id/run` | session + CSRF | business owner |
+| GET | `/api/business/orchestrations` | session | `workflows.read` |
+| POST | `/api/business/orchestrations` | session + CSRF | owner + `ai.execute` |
+| GET | `/api/business/orchestrations/:id` | session | `workflows.read` |
+| POST | `/api/business/orchestrations/:id/resume` | session + CSRF | owner + `ai.execute` |
 | GET | `/api/owner/overview` | session | `platform_owner` |
 | GET | `/api/owner/audit` | session | `platform_owner` |
 | GET | `/api/owner/requests` | session | `platform_owner` |
@@ -241,6 +247,21 @@ membership. All tenant queries include the server-derived `business_id`.
 
 `/api/ai/*` is the legacy server-to-server surface. A new browser frontend must
 not use it.
+
+### Free cloud AI providers
+
+The Worker never runs a local model. It selects exactly one server-side provider
+from `AI_PROVIDER` and rejects any model outside that provider's allowlist.
+
+| `AI_PROVIDER` | Credentials | Default model | Free tier |
+| --- | --- | --- | --- |
+| `cloudflare-workers-ai` | `env.AI` binding, or `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_AI_TOKEN` | `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | Workers AI daily free allocation |
+| `groq` | `GROQ_API_KEY` | `openai/gpt-oss-20b` | Groq free developer tier |
+| `gemini` | `GEMINI_API_KEY` | `gemini-2.5-flash-lite` | Gemini API free tier |
+
+Only the listed models are accepted. If a provider key is missing, the status
+endpoint reports the gap and execution fails closed with `AI_NOT_CONFIGURED`;
+no provider call is attempted. Provider keys stay on the Worker.
 
 ---
 
@@ -1349,6 +1370,81 @@ No progress or output is fabricated when the provider is unavailable.
 
 ---
 
+## 13c. Multi-agent orchestrator
+
+The orchestrator turns one business goal into a validated delegation plan and
+executes it through provisioned specialists. It is not a separate AI runtime:
+every planner, specialist and verifier call goes through the same server-side
+provider, allowlist, tenant rate limit and approval policy as a direct task.
+
+### `GET /api/business/orchestrations`
+
+Permission: `workflows.read`. Returns the 20 newest tenant-scoped runs in a
+compact shape (step statuses and counts, no outputs or messages). Add `?full=1`
+for complete runs. `GET /api/business/orchestrations/:id` returns one full run,
+or `404` for another tenant.
+
+```json
+{
+  "ok": true,
+  "runs": [
+    {
+      "id": "orchestration-uuid",
+      "goal": "Research the market and prepare a launch brief.",
+      "status": "completed",
+      "summary": "Research, positioning and final brief.",
+      "plan": { "summary": "…", "steps": [] },
+      "verification": { "pass": true, "summary": "…", "issues": [] },
+      "output": "Verification passed. …",
+      "steps": [
+        {
+          "index": 0,
+          "agentKey": "research",
+          "title": "Market research",
+          "dependsOn": [],
+          "status": "completed",
+          "taskId": "task-uuid",
+          "attempts": 1,
+          "output": "…"
+        }
+      ],
+      "messages": [
+        { "from": "orchestrator", "to": "research", "kind": "delegation", "content": "…" }
+      ]
+    }
+  ]
+}
+```
+
+### `POST /api/business/orchestrations`
+
+Business owner + `ai.execute` + CSRF. Body: `{ "goal": "…" }`, 10–2,000
+characters. Returns `201` with `{ ok, run }` after synchronous execution.
+
+The planner must return JSON with 1–6 steps. Every `agentKey` must be enabled
+for this business, every `dependsOn` index must point to an earlier unique
+step, titles must be unique, and instructions are bounded. A plan that fails
+validation closes the run as `failed` with no fabricated steps.
+
+Execution is dependency-ordered. Each step receives the goal, bounded tenant
+knowledge and the outputs of its dependencies; it is persisted as a task and an
+`orchestrator_steps` row. A retryable provider failure is attempted once more;
+a terminal failure closes the run. A sensitive step pauses the whole run as
+`needs_approval`; approving its task resumes at the next step, rejecting closes
+the run. If the decision was recorded but the process stopped before resuming,
+`POST /api/business/orchestrations/:id/resume` continues from the stored task
+output. The final verifier must return `{ pass, summary, issues }`; a veto
+closes the run as `failed`, and an unavailable verifier closes the run as
+`needs_review` with `pass: null` - it is never presented as verified.
+
+Run statuses: `planning`, `running`, `needs_approval`, `needs_review`,
+`completed`, `failed`, `cancelled`. A terminal step failure marks later queued
+steps `skipped`. Every planner, specialist and verifier call is recorded in
+`ai_usage` with its `orchestrator_run_id` and the run's tenant. The decision
+response includes `orchestration: { id, status }`.
+
+---
+
 ## 14. Data structures and D1 ownership
 
 The D1 migration is `deploy/db/migrations/0001_multitenant.sql`. Every
@@ -1362,18 +1458,21 @@ tenant-owned table carries `business_id`:
 | `sessions` | hashed session tokens, CSRF, active business | user |
 | `agents` | seven business-owned agent rows | yes |
 | `tasks` | execution records and approvals | yes |
+| `orchestrator_runs` | goal, validated plan, verdict and final output; `needs_review` when verification is unavailable | yes |
+| `orchestrator_steps` | delegated step, dependency list, task link and attempt count | yes |
+| `orchestrator_messages` | plan, delegation, result, handoff and verification messages | yes |
 | `activities` | business activity feed | yes |
 | `workflows` | saved step definitions | yes |
 | `workflow_runs` | durable run status, input, output, error | yes |
 | `workflow_run_steps` | per-step agent, task, status, output, error | yes |
 | `business_memory` | tenant knowledge entries | yes |
 | `integrations` | schema only (no integration API) | yes |
-| `ai_usage` | provider request metadata/tokens/latency | yes |
+| `ai_usage` | provider request metadata/tokens/latency, optionally linked to `orchestrator_run_id` | yes |
 | `audit_log` | security and admin events | optional business |
 
 The migrations are `0001_multitenant.sql`, `0002_onboarding.sql`,
-`0003_business_memory.sql`, `0004_workflow_runs.sql` and
-`0005_legacy_knowledge_permissions.sql`. The frontend never
+`0003_business_memory.sql`, `0004_workflow_runs.sql`,
+`0005_legacy_knowledge_permissions.sql` and `0006_orchestrator.sql`. The frontend never
 receives SQL credentials or direct database access. The Worker binds D1 as `DB`.
 
 ---
@@ -1388,6 +1487,8 @@ Server-only variables:
 | `APP_ORIGIN` | recommended | exact public origin for mutations |
 | `CLOUDFLARE_ACCOUNT_ID` | for AI | Workers AI account |
 | `CLOUDFLARE_AI_TOKEN` | for AI | least-privilege provider token |
+| `GROQ_API_KEY` | for Groq | server-side free-tier key |
+| `GEMINI_API_KEY` | for Gemini | server-side free-tier key |
 | `AI_PROVIDER` | optional | defaults to `cloudflare-workers-ai` |
 | `AI_MODEL` | optional | must remain allowlisted |
 | `AI_DISABLED_AGENTS` | optional | comma-separated agent keys |
@@ -1433,6 +1534,10 @@ workspace's Sites list, so publication from here is not possible. See
   one request. Runs that stay `running` for more than 15 minutes are closed as
   failed (with their step and task) when the overview, task list or workflow
   list is next loaded, and the closure is audited; there is no background queue.
+- Orchestration is also synchronous: one run can make up to eight provider
+  calls (planner, six specialists, verifier). Stale `planning` or `running` runs
+  are closed with their queued steps and tasks by the same sweep. There is no
+  background queue or resumable worker yet.
 - There is no agent enable/disable or configuration endpoint yet; `agents.manage`
   is reserved and Bot City is read-only.
 - There is no generic manual task-creation endpoint and no task-detail endpoint.

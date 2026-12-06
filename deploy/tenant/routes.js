@@ -40,6 +40,14 @@ import {
   templateById,
   validateWorkflowSteps,
 } from "./workflow-runner.js";
+import {
+  OrchestratorError,
+  getOrchestration,
+  listOrchestrations,
+  retryOrchestrationVerification,
+  resumeOrchestrationAfterDecision,
+  startOrchestration,
+} from "./orchestrator.js";
 
 const authRateBuckets = new Map();
 const RATE_WINDOW_MS = 15 * 60 * 1000;
@@ -68,11 +76,15 @@ function nowIso() {
 }
 
 async function sweepStaleWorkflowRuns(store, businessId) {
-  return store.failStaleWorkflowRuns({
+  const cutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const now = nowIso();
+  const workflows = await store.failStaleWorkflowRuns({
     businessId,
-    cutoff: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
-    now: nowIso(),
+    cutoff,
+    now,
   });
+  const orchestrations = await store.failStaleOrchestratorRuns({ businessId, cutoff, now });
+  return workflows + orchestrations;
 }
 
 function sessionExpiry() {
@@ -796,6 +808,122 @@ function rethrowWorkflow(error) {
   throw error;
 }
 
+function rethrowOrchestrator(error) {
+  if (error instanceof OrchestratorError) {
+    throw new TenantError(error.code, error.message, error.status);
+  }
+  throw error;
+}
+
+async function handleBusinessOrchestrations(request, store, context, options) {
+  const membership = await activeMembership(context, store);
+  if (request.method === "GET") {
+    requirePermission(membership, "workflows.read");
+    await sweepStaleWorkflowRuns(store, membership.business_id);
+    const full = new URL(request.url).searchParams.get("full") === "1";
+    return json({
+      ok: true,
+      runs: await listOrchestrations(store, membership.business_id, 20, { compact: !full }),
+    });
+  }
+  if (request.method === "POST") {
+    assertOwner(membership);
+    requirePermission(membership, "ai.execute");
+    requireCsrf(request, context.session);
+    const body = await readJson(request, 4 * 1024);
+    try {
+      const run = await startOrchestration({
+        store,
+        context,
+        membership,
+        goal: body.goal,
+        options,
+      });
+      return json({ ok: true, run }, 201);
+    } catch (error) {
+      rethrowOrchestrator(error);
+    }
+  }
+  return null;
+}
+
+async function handleBusinessOrchestrationDetail(request, store, context, runId) {
+  if (request.method !== "GET") return null;
+  const membership = await activeMembership(context, store);
+  requirePermission(membership, "workflows.read");
+  const run = await getOrchestration(store, membership.business_id, runId);
+  if (!run) throw new TenantError("ORCHESTRATION_NOT_FOUND", "Orchestration not found.", 404);
+  return json({ ok: true, run });
+}
+
+async function handleBusinessOrchestrationResume(request, store, context, options, runId) {
+  if (request.method !== "POST") return null;
+  const membership = await activeMembership(context, store);
+  assertOwner(membership);
+  requirePermission(membership, "ai.execute");
+  requireCsrf(request, context.session);
+  const run = await getOrchestration(store, membership.business_id, runId);
+  if (!run) throw new TenantError("ORCHESTRATION_NOT_FOUND", "Orchestration not found.", 404);
+  if (run.status !== "needs_approval") {
+    throw new TenantError(
+      "ORCHESTRATION_NOT_WAITING",
+      "This orchestration is not waiting for approval.",
+      409,
+    );
+  }
+  const step = await store.getOrchestratorStepByTask(
+    membership.business_id,
+    run.steps.find((item) => item.status === "needs_approval")?.taskId || "",
+  );
+  if (!step) {
+    throw new TenantError("ORCHESTRATION_STEP_NOT_FOUND", "The paused step was not found.", 409);
+  }
+  const task = await store.getTask(membership.business_id, step.task_id);
+  if (!task) {
+    throw new TenantError("ORCHESTRATION_TASK_NOT_FOUND", "The approval task was not found.", 409);
+  }
+  if (task.status === "needs_approval") {
+    throw new TenantError(
+      "ORCHESTRATION_TASK_PENDING",
+      "Approve or reject the waiting task before resuming.",
+      409,
+    );
+  }
+  try {
+    const resumed = await resumeOrchestrationAfterDecision({
+      store,
+      context,
+      membership,
+      step,
+      decision: task.status === "completed" ? "approve" : "reject",
+      options,
+    });
+    return json({ ok: true, run: resumed });
+  } catch (error) {
+    rethrowOrchestrator(error);
+  }
+}
+
+async function handleBusinessOrchestrationVerify(request, store, context, options, runId) {
+  if (request.method !== "POST") return null;
+  const membership = await activeMembership(context, store);
+  assertOwner(membership);
+  requirePermission(membership, "ai.execute");
+  requireCsrf(request, context.session);
+  try {
+    const run = await retryOrchestrationVerification({
+      store,
+      context,
+      membership,
+      runId,
+      options,
+    });
+    return json({ ok: true, run });
+  } catch (error) {
+    rethrowOrchestrator(error);
+  }
+}
+
 async function handleBusinessWorkflows(request, store, context, options) {
   if (request.method !== "GET" && request.method !== "POST") return null;
   const membership = await activeMembership(context, store);
@@ -1139,12 +1267,76 @@ async function decideTask({ request, store, context, membership, task, options, 
       }
       workflowRun = {
         id: current?.id || workflowStep.run_id,
-        status: current?.status === "completed" ? "completed" : "failed",
+        status:
+          current?.status === "completed"
+            ? "completed"
+            : current?.status === "running"
+              ? "running"
+              : "failed",
         error: message,
       };
     }
   }
-  return { status, workflowRun };
+  // An orchestrator step uses the same approval gate. The durable plan resumes
+  // at the next delegated step, or closes honestly if the operator rejects it.
+  let orchestration = null;
+  if (!workflowStep) {
+    const orchestratorStep = await store.getOrchestratorStepByTask(
+      membership.business_id,
+      task.id,
+    );
+    if (orchestratorStep) {
+      try {
+        orchestration = await resumeOrchestrationAfterDecision({
+          store,
+          context,
+          membership,
+          step: orchestratorStep,
+          decision,
+          options,
+        });
+      } catch (error) {
+        const message =
+          error instanceof OrchestratorError
+            ? error.message
+            : "The decision was recorded, but the orchestration could not resume.";
+        const current = await store.getOrchestratorRun(
+          membership.business_id,
+          orchestratorStep.run_id,
+        );
+        if (current && current.status === "needs_approval") {
+          await store.finishOrchestratorRun({
+            id: current.id,
+            businessId: membership.business_id,
+            status: "failed",
+            output: current.output_text,
+            error: message,
+            now: nowIso(),
+          });
+          await store.audit({
+            actorUserId: context.user.id,
+            businessId: membership.business_id,
+            action: "orchestrator.run_resume_failed",
+            targetType: "orchestrator_run",
+            targetId: current.id,
+            metadata: { taskId: task.id, error: String(error?.message || "resume failed") },
+            now: nowIso(),
+          });
+        }
+        orchestration = {
+          id: current?.id || orchestratorStep.run_id,
+          status:
+            current?.status === "completed"
+              ? "completed"
+              : current?.status === "running"
+                ? "running"
+                : "failed",
+          error: message,
+        };
+      }
+    }
+  }
+  return { status, workflowRun, orchestration };
 }
 
 async function handleBusinessTaskDecision(request, store, context, taskId, options) {
@@ -1156,7 +1348,7 @@ async function handleBusinessTaskDecision(request, store, context, taskId, optio
   if (task.status !== "needs_approval") {
     throw new TenantError("TASK_NOT_AWAITING_APPROVAL", "This task is not awaiting approval.", 409);
   }
-  const { status, workflowRun } = await decideTask({
+  const { status, workflowRun, orchestration } = await decideTask({
     request,
     store,
     context,
@@ -1170,6 +1362,13 @@ async function handleBusinessTaskDecision(request, store, context, taskId, optio
     task: { id: task.id, status },
     workflow: workflowRun
       ? { id: workflowRun.id, status: workflowRun.status, error: workflowRun.error || null }
+      : null,
+    orchestration: orchestration
+      ? {
+          id: orchestration.id,
+          status: orchestration.status,
+          error: orchestration.error || null,
+        }
       : null,
   });
 }
@@ -1318,7 +1517,7 @@ async function handleOwnerTaskDecision(request, store, context, businessId, task
     status: "active",
     permissions_json: JSON.stringify(permissionsForRole("owner")),
   };
-  const { status, workflowRun } = await decideTask({
+  const { status, workflowRun, orchestration } = await decideTask({
     request,
     store,
     context,
@@ -1332,6 +1531,13 @@ async function handleOwnerTaskDecision(request, store, context, businessId, task
     task: { id: task.id, status },
     workflow: workflowRun
       ? { id: workflowRun.id, status: workflowRun.status, error: workflowRun.error || null }
+      : null,
+    orchestration: orchestration
+      ? {
+          id: orchestration.id,
+          status: orchestration.status,
+          error: orchestration.error || null,
+        }
       : null,
   });
 }
@@ -1458,6 +1664,7 @@ export async function handleTenantRequest(request, env, options = {}) {
     ["/api/business/ai-usage", ["GET"]],
     ["/api/business/memory", ["GET", "POST"]],
     ["/api/business/workflows", ["GET", "POST"]],
+    ["/api/business/orchestrations", ["GET", "POST"]],
     ["/api/owner/overview", ["GET"]],
     ["/api/owner/audit", ["GET"]],
     ["/api/owner/requests", ["GET"]],
@@ -1470,6 +1677,11 @@ export async function handleTenantRequest(request, env, options = {}) {
   const ownerBusinessMatch = /^\/api\/owner\/businesses\/([A-Za-z0-9-]{1,64})$/.exec(path);
   const memoryItemMatch = /^\/api\/business\/memory\/([A-Za-z0-9-]{1,64})$/.exec(path);
   const workflowRunMatch = /^\/api\/business\/workflows\/([A-Za-z0-9-]{1,64})\/run$/.exec(path);
+  const orchestrationMatch = /^\/api\/business\/orchestrations\/([A-Za-z0-9-]{1,64})$/.exec(path);
+  const orchestrationResumeMatch =
+    /^\/api\/business\/orchestrations\/([A-Za-z0-9-]{1,64})\/resume$/.exec(path);
+  const orchestrationVerifyMatch =
+    /^\/api\/business\/orchestrations\/([A-Za-z0-9-]{1,64})\/verify$/.exec(path);
   const allowed = reviewMatch
     ? ["POST"]
     : ownerTaskMatch
@@ -1482,6 +1694,10 @@ export async function handleTenantRequest(request, env, options = {}) {
           ? ["PATCH", "DELETE"]
         : workflowRunMatch
           ? ["POST"]
+        : orchestrationResumeMatch || orchestrationVerifyMatch
+          ? ["POST"]
+        : orchestrationMatch
+          ? ["GET"]
         : /^\/api\/business\/tasks\/[A-Za-z0-9-]{1,64}\/decision$/.test(path)
           ? ["POST"]
           : methods.get(path);
@@ -1553,6 +1769,35 @@ export async function handleTenantRequest(request, env, options = {}) {
     }
     if (path === "/api/business/workflows") {
       return await handleBusinessWorkflows(request, store, context, options);
+    }
+    if (path === "/api/business/orchestrations") {
+      return await handleBusinessOrchestrations(request, store, context, options);
+    }
+    if (orchestrationResumeMatch) {
+      return await handleBusinessOrchestrationResume(
+        request,
+        store,
+        context,
+        options,
+        orchestrationResumeMatch[1],
+      );
+    }
+    if (orchestrationVerifyMatch) {
+      return await handleBusinessOrchestrationVerify(
+        request,
+        store,
+        context,
+        options,
+        orchestrationVerifyMatch[1],
+      );
+    }
+    if (orchestrationMatch) {
+      return await handleBusinessOrchestrationDetail(
+        request,
+        store,
+        context,
+        orchestrationMatch[1],
+      );
     }
     if (workflowRunMatch) {
       return await handleBusinessWorkflowRun(

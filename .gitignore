@@ -7,5 +7,12 @@ dist-ssr
 .DS_Store
 *.tsbuildinfo
 
+# Server-side provider credentials never enter version control
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+
 # External upstream checkouts used for inspection only
 /vendor/

@@ -21,6 +21,7 @@ const ICONS = {
   tasks: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
   approvals: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="m7.5 12 3 3 6-6"/>',
   workflows: '<circle cx="6" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="M6 8v4a4 4 0 0 0 4 4h6M18 16v-4a4 4 0 0 0-4-4H8"/>',
+  orchestra: '<circle cx="12" cy="4" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="19" r="2"/><path d="M12 6v5M11 12H6v5M13 12h5v5"/>',
   integrations: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8ZM12 17v4"/>',
   memory: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.66 3.58 3 8 3s8-1.34 8-3V5M4 12v7c0 1.66 3.58 3 8 3s8-1.34 8-3v-7"/>',
   analytics: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
@@ -104,7 +105,8 @@ const NAV_GROUPS = [
     items: [
       { id: 'tasks', label: 'Tasks', icon: 'tasks', count: 'tasks' },
       { id: 'approvals', label: 'Approvals', icon: 'approvals', count: 'approvals' },
-      { id: 'workflows', label: 'Workflows', icon: 'workflows' }
+      { id: 'workflows', label: 'Workflows', icon: 'workflows' },
+      { id: 'orchestrator', label: 'Orchestrator', icon: 'orchestra' }
     ]
   },
   {
@@ -201,6 +203,7 @@ async function optional(path) {
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
 const numberFormat = new Intl.NumberFormat();
 const number = (value) => numberFormat.format(Number(value || 0));
+const plural = (count, word) => `${count} ${word}${Number(count) === 1 ? '' : 's'}`;
 const initials = (value) => String(value || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0].toUpperCase()).join('') || '?';
 const short = (value, length = 78) => {
   const text = String(value || '');
@@ -241,6 +244,7 @@ const STATUS = {
   attention: { label: 'Needs approval', tone: 'attention', pulse: true },
   completed: { label: 'Completed', tone: 'live', pulse: false },
   failed: { label: 'Failed', tone: 'failed', pulse: false },
+  needs_review: { label: 'Needs review', tone: 'attention', pulse: false },
   idle: { label: 'Idle', tone: 'idle', pulse: false },
   paused: { label: 'Paused', tone: 'paused', pulse: false },
   active: { label: 'Active', tone: 'live', pulse: false },
@@ -300,14 +304,11 @@ function providerLabel(provider) {
   const value = String(provider || '');
   const known = {
     'cloudflare-workers-ai': 'Cloudflare Workers AI',
-    anthropic: 'Anthropic',
-    openai: 'OpenAI'
+    groq: 'Groq Cloud',
+    gemini: 'Google Gemini',
+    openai: 'OpenAI-compatible'
   };
   return known[value] || value || 'Not configured';
-}
-function claudeConfigured() {
-  const ai = state.data?.ai?.ai || {};
-  return String(ai.provider || '').toLowerCase().includes('anthropic') && Boolean(ai.configured);
 }
 function healthStatus() {
   const health = state.data?.health;
@@ -380,7 +381,7 @@ function agentFloorRow(agent) {
     ${agentIdentity(agent)}
     <span class="status-line">${statusDot(agent.status)}${esc(meta.label)}</span>
     <span class="floor-task${agent.currentTask ? '' : ' empty'}">${esc(agent.currentTask?.title || 'No active task')}</span>
-    <span class="floor-count">${number(agent.taskCountInWindow)} tasks</span>
+    <span class="floor-count">${plural(number(agent.taskCountInWindow), 'task')}</span>
     <span class="list-chevron">${icon('chevron')}</span>
   </button>`;
 }
@@ -538,17 +539,18 @@ async function loadWorkspace() {
       api('/api/business/ai/status'),
       optional('/api/health')
     ]);
-    const [usage, team, memory, workflows, owner, ownerAudit, ownerRequests] = await Promise.all([
+    const [usage, team, memory, workflows, orchestrations, owner, ownerAudit, ownerRequests] = await Promise.all([
       optional('/api/business/ai-usage'),
       optional('/api/business/team'),
       optional('/api/business/memory'),
       optional('/api/business/workflows'),
+      optional('/api/business/orchestrations'),
       isPlatformOwner() ? optional('/api/owner/overview') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/audit') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/requests') : Promise.resolve(null)
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, memory, workflows, owner, ownerRequests };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, memory, workflows, orchestrations, owner, ownerRequests };
     state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
@@ -701,6 +703,7 @@ function renderPage() {
     tasks: renderTasksPage,
     approvals: renderApprovalsPage,
     workflows: renderWorkflowsPage,
+    orchestrator: renderOrchestratorPage,
     integrations: renderIntegrationsPage,
     'ai-engine': renderAiEnginePage,
     activity: renderActivityPage,
@@ -843,7 +846,7 @@ function renderCommand() {
 
         <div class="grid-even">
           ${panel('Approvals', `${approvalTasks.length} waiting`, `<div class="panel-body tight">${approvalTasks.length ? approvalTasks.slice(0, 4).map(taskListRow).join('') : empty('No approvals waiting', 'No human decision is queued.')}</div>`)}
-          ${panel('Recent activity', `${(activity?.activity || []).length} events`, `<div class="panel-body tight">${activityList(activity?.activity || [], 5)}</div>`)}
+          ${panel('Recent activity', plural((activity?.activity || []).length, 'event'), `<div class="panel-body tight">${activityList(activity?.activity || [], 5)}</div>`)}
         </div>
       </div>
 
@@ -852,7 +855,7 @@ function renderCommand() {
           <div class="fact-list">
             <div class="fact-row"><span>Provider</span><strong>${esc(providerLabel(ai.provider))}</strong></div>
             <div class="fact-row"><span>Model</span><strong title="${esc(ai.model || '')}">${esc(short(ai.model || '—', 27))}</strong></div>
-            <div class="fact-row"><span>Claude</span><strong>${claudeConfigured() ? 'configured' : 'not connected'}</strong></div>
+            <div class="fact-row"><span>Free cloud tier</span><strong>${esc(ai.freeTier ? 'declared' : 'not reported')}</strong></div>
             <div class="fact-row"><span>Execution</span><strong>${esc(ai.executionMode || 'disabled')}</strong></div>
           </div>
           <div style="margin-top:12px">${notice(ai.reason || (ai.configured ? 'Provider and model are configured server-side.' : 'No provider credentials are present.'), ai.configured ? '' : 'warning')}</div>
@@ -1078,7 +1081,7 @@ function renderCityPage() {
     </section>
 
     <div class="grid-even" style="margin-top:16px">
-      ${panel('Recent activity', `${(activity?.activity || []).length} events`, `<div class="panel-body tight">${activityList(activity?.activity || [], 5)}</div>`)}
+      ${panel('Recent activity', plural((activity?.activity || []).length, 'event'), `<div class="panel-body tight">${activityList(activity?.activity || [], 5)}</div>`)}
       ${panel('Projection limits', 'read-only', `<div class="panel-body">
         <div class="fact-list">
           <div class="fact-row"><span>Task progress</span><strong>not measured</strong></div>
@@ -1200,7 +1203,7 @@ function renderApprovalsPage() {
 function workflowCard(workflow, canManage) {
   const steps = workflow.steps || [];
   return `<article class="workflow-card">
-    <div class="workflow-card-head"><div><h3>${esc(workflow.name)}</h3><span class="workflow-meta">${steps.length} steps · ${number(workflow.runs || 0)} runs</span></div>${statePill(workflow.status === 'active' ? 'configured' : 'paused', workflow.status)}</div>
+    <div class="workflow-card-head"><div><h3>${esc(workflow.name)}</h3><span class="workflow-meta">${plural(steps.length, 'step')} · ${plural(workflow.runs || 0, 'run')}</span></div>${statePill(workflow.status === 'active' ? 'configured' : 'paused', workflow.status)}</div>
     <ol class="workflow-step-list">${steps.map((step) => `<li><span>${esc(step.title)}</span><b>${esc(step.agentKey)}</b></li>`).join('')}</ol>
     ${canManage ? `<div class="workflow-actions"><input class="workflow-input" data-workflow-input="${esc(workflow.id)}" maxlength="1000" placeholder="Optional context for this run" aria-label="Context for ${esc(workflow.name)}"><button class="button small primary" type="button" data-workflow-run="${esc(workflow.id)}">Run workflow</button><span class="workflow-meta">executes the real AI engine</span></div>` : '<span class="workflow-meta">Owner approval is required to run.</span>'}
   </article>`;
@@ -1225,7 +1228,7 @@ function renderWorkflowsPage() {
   const templates = envelope && !unavailable ? envelope.templates || [] : [];
   const canManage = state.me?.activeBusiness?.role === 'owner';
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Automation', 'Workflows', 'Durable multi-agent runs. Each step calls the same server-side AI engine as a directive, persists its task and step record, and pauses at a real approval gate.', `<span class="head-meta">${workflows.length} workflows · ${runs.length} runs</span>`)}
+    ${pageHead('Workspace / Automation', 'Workflows', 'Durable multi-agent runs. Each step calls the same server-side AI engine as a directive, persists its task and step record, and pauses at a real approval gate.', `<span class="head-meta">${plural(workflows.length, 'workflow')} · ${plural(runs.length, 'run')}</span>`)}
     ${unavailable ? notice(envelope.message || 'The workflow service is unavailable.', 'warning') : ''}
     <div class="grid-main">
       <section class="panel">
@@ -1272,6 +1275,120 @@ async function runWorkflow(workflowId) {
   }
 }
 
+/* — Orchestrator — */
+function orchestrationStep(step) {
+  const meta = statusMeta(step.status);
+  return `<div class="orchestration-step ${esc(step.status)}">
+    <span class="orchestration-index">${Number(step.index) + 1}</span>
+    <div class="orchestration-step-main">
+      <div class="orchestration-step-head"><strong>${esc(step.title)}</strong><span class="state ${meta.tone}">${statusDot(step.status)}${esc(meta.label)}</span></div>
+      <span class="orchestration-meta">${esc(step.agentKey)}${step.dependsOn?.length ? ` · waits for ${step.dependsOn.map((index) => Number(index) + 1).join(', ')}` : ''}${step.attempts ? ` · ${step.attempts} attempt${step.attempts === 1 ? '' : 's'}` : ''}</span>
+      ${step.error ? `<p class="orchestration-error">${esc(step.error)}</p>` : step.output ? `<p class="orchestration-output">${esc(short(step.output, 360))}</p>` : ''}
+    </div>
+  </div>`;
+}
+
+function orchestrationRun(run, canManage) {
+  const meta = statusMeta(run.status);
+  const steps = run.steps || [];
+  const messages = run.messages || [];
+  const verification = run.verification;
+  const summary = run.summary || (run.status === 'failed' ? 'No plan was stored' : 'Plan pending');
+  const pausedStep = steps.find((step) => step.status === 'needs_approval');
+  const pausedTask = (state.data.tasks?.tasks || []).find((task) => task.id === pausedStep?.taskId);
+  const canRecover = Boolean(run.status === 'needs_approval' && pausedTask && pausedTask.status !== 'needs_approval');
+  return `<article class="orchestration-run">
+    <div class="orchestration-run-head">
+      <div>
+        <h3>${esc(run.goal)}</h3>
+        <span class="orchestration-meta">${esc(summary)} · ${esc(date(run.createdAt))}</span>
+      </div>
+      <span class="state ${meta.tone}">${statusDot(run.status)}${esc(meta.label)}</span>
+    </div>
+    ${steps.length ? `<div class="orchestration-steps">${steps.map(orchestrationStep).join('')}</div>` : ''}
+    <div class="orchestration-facts">
+      <span>${plural(steps.length, 'delegated step')}</span>
+      <span>${plural(messages.length, 'handoff')}</span>
+      ${verification ? `<span class="orchestration-verdict ${verification.pass === true ? 'pass' : verification.pass === false ? 'fail' : 'unknown'}">${verification.pass === true ? 'Verified' : verification.pass === false ? 'Verification failed' : 'Verification unavailable'}</span>` : ''}
+    </div>
+    ${run.error ? `<p class="orchestration-error">${esc(run.error)}</p>` : ''}
+    ${run.counts ? `<div class="orchestration-actions"><span>${run.counts.steps} steps · ${run.counts.messages} handoffs</span><button class="button small ghost" type="button" data-orchestration-open="${esc(run.id)}">Open details</button></div>` : ''}
+    ${verification?.summary ? `<p class="orchestration-summary">${esc(verification.summary)}</p>` : ''}
+    <details class="workflow-detail">
+      <summary>Plan, handoffs and delivered work</summary>
+      ${run.plan?.summary ? `<p class="orchestration-meta">Plan: ${esc(run.plan.summary)}</p>` : ''}
+      ${messages.length ? `<div class="orchestration-messages">${messages.slice(-10).map((message) => `<div class="orchestration-message"><div><b>${esc(message.from)}</b><span>→</span><b>${esc(message.to)}</b><span class="orchestration-kind">${esc(message.kind)}</span></div><p>${esc(short(message.content, 500))}</p></div>`).join('')}</div>` : '<p class="section-note">No handoff messages recorded.</p>'}
+      ${run.output ? `<div class="orchestration-deliverable"><strong>Delivered work</strong><p>${esc(run.output)}</p></div>` : ''}
+    </details>
+    ${run.status === 'needs_approval' ? `<div class="orchestration-actions"><span>${canRecover ? 'The decision was recorded, but the run did not resume.' : 'A delegated step is waiting for a human decision.'}</span>${canRecover ? `<button class="button small primary" type="button" data-orchestration-resume="${esc(run.id)}">Resume run</button>` : '<button class="button small primary" type="button" data-route="approvals">Open approvals</button>'}</div>` : ''}
+    ${run.status === 'needs_review' ? `<div class="orchestration-actions"><span>The work is preserved, but verification did not pass. Retry the verifier or review the delivered output.</span><button class="button small primary" type="button" data-orchestration-verify="${esc(run.id)}">Retry verification</button></div>` : ''}
+    ${run.status === 'failed' && canManage ? `<span class="orchestration-meta">A failed run is preserved with its step outputs. Start a new goal to retry.</span>` : ''}
+  </article>`;
+}
+
+function renderOrchestratorPage() {
+  const envelope = state.data.orchestrations;
+  const unavailable = envelope?.__unavailable;
+  const runs = envelope && !unavailable ? envelope.runs || [] : [];
+  const canManage = state.me?.activeBusiness?.role === 'owner' && can('ai.execute');
+  const ai = state.data.ai?.ai || {};
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Work', 'Orchestrator', 'Give one business goal to the planner. It selects enabled specialists, stores a dependency-aware plan, delegates real tasks, shares bounded context and verifies the delivered work before calling the run complete.', `<span class="head-meta">${runs.length} run${runs.length === 1 ? '' : 's'}</span>`)}
+    ${unavailable ? notice(envelope.message || 'The orchestrator is unavailable.', 'warning') : ''}
+    <div class="grid-main">
+      <div class="stack">
+        <section class="panel">
+          <div class="panel-head"><h2>Delegate a goal</h2><span class="panel-meta">planner + specialists + verifier</span></div>
+          <div class="panel-body">
+            ${canManage ? `<form id="orchestration-form" class="orchestration-form">
+              <div class="field"><label for="orchestration-goal">Business goal</label><textarea id="orchestration-goal" name="goal" maxlength="2000" placeholder="Example: Research the Dutch accounting market, prepare a positioning brief and summarise the open questions for the owner." required></textarea></div>
+              <div class="form-actions"><button class="button primary" type="submit">Create delegated plan</button><span class="orchestration-meta">The plan is validated against the enabled agents before anything runs.</span></div>
+            </form>` : notice('Only a business owner with ai.execute can start a delegated plan. You can still inspect the stored runs below.', 'warning')}
+            <p class="section-note" style="margin-top:10px">A provider must be configured server-side. No plan, step or success is fabricated when it is unavailable.</p>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Run history</h2><span class="panel-meta">durable, tenant scoped</span></div>
+          <div class="panel-body">
+            ${runs.length ? `<div class="orchestration-runs">${runs.map((run) => orchestrationRun(run, canManage)).join('')}</div>` : empty('No delegated runs yet', canManage ? 'Describe a goal above. The planner will create a real plan, and every step will be stored as a task with its own output.' : 'The owner has not started an orchestration yet.', 'orchestra')}
+          </div>
+        </section>
+      </div>
+      <div class="stack">
+        ${panel('Execution boundary', 'real provider calls', `<div class="panel-body"><p class="section-note" style="margin:0">The planner can choose only enabled specialist keys. Dependency indexes must point backward, so cycles and forward references are rejected before execution. Each step is a persisted task; retryable provider failures get one retry. A sensitive step pauses the run for approval, and the verifier can veto a completed plan.</p></div>`)}
+        ${panel('Free cloud runtime', ai.configured ? 'configured' : 'not configured', `<div class="panel-body">
+          <div class="fact-list">
+            <div class="fact-row"><span>Provider</span><strong>${esc(providerLabel(ai.provider))}</strong></div>
+            <div class="fact-row"><span>Model</span><strong title="${esc(ai.model || '')}">${esc(short(ai.model || '—', 32))}</strong></div>
+            <div class="fact-row"><span>Credential</span><strong>${esc(ai.credentialSource || 'absent')}</strong></div>
+            <div class="fact-row"><span>Free tier</span><strong>${esc(ai.freeTier ? 'declared by provider' : 'not reported')}</strong></div>
+          </div>
+          <p class="section-note" style="margin-top:12px">Cloudflare Workers AI, Groq and Gemini run in the cloud. There is no local model, no Ollama dependency and no provider key in the browser. Free-tier limits are controlled by the provider and may change.</p>
+        </div>`)}
+      </div>
+    </div>`;
+}
+
+async function startOrchestration(form) {
+  const goal = form?.querySelector('[name="goal"]')?.value.trim() || '';
+  if (goal.length < 10) { toast('Describe a goal of at least 10 characters.'); return; }
+  const button = form.querySelector('button[type="submit"]');
+  if (button) { button.disabled = true; button.textContent = 'Planning and executing…'; }
+  try {
+    const payload = await api('/api/business/orchestrations', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ goal })
+    });
+    const status = payload.run?.status;
+    toast(status === 'completed' ? 'Orchestration completed and verified.' : status === 'needs_approval' ? 'Orchestration paused for approval.' : payload.run?.error || 'Orchestration finished with an error.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+    if (button) { button.disabled = false; button.textContent = 'Create delegated plan'; }
+  }
+}
+
 /* — Integrations — */
 function integrationCard(item) {
   const meta = statusMeta(item.state);
@@ -1293,15 +1410,17 @@ function renderIntegrationsPage() {
   const counts = state.data.overview?.counts || {};
   const records = Number(counts.integrations || 0);
   const connectedRecords = Number(counts.integrationsConnected || 0);
-  const claude = claudeConfigured();
+  const ai = state.data.ai?.ai || {};
+  const provider = providerLabel(ai.provider);
+  const providerConfigured = Boolean(ai.configured);
   const catalogue = [
     {
-      name: 'Claude', kind: 'Anthropic · AI engine', logo: 'starburst', tone: 'claude', featured: true,
-      state: claude ? 'configured' : 'available',
-      stateLabel: claude ? 'Configured' : 'Not connected',
-      copy: claude
-        ? 'The Worker reports an Anthropic provider. No connection test is exposed, so this is a configuration state, not a verified handshake.'
-        : 'Avenoris runs on Cloudflare Workers AI. No Anthropic credentials are configured on this Worker; the browser cannot add a key.',
+      name: provider, kind: ai.freeTier ? 'Cloud AI · free tier' : 'Cloud AI engine', logo: 'cloud', tone: 'provider', featured: true,
+      state: providerConfigured ? 'configured' : 'available',
+      stateLabel: providerConfigured ? 'Configured' : 'Not connected',
+      copy: providerConfigured
+        ? `${provider} is configured server-side. The browser cannot read the key or change the model. ${ai.freeTier || ''}`.trim()
+        : 'No cloud provider credentials are configured on this Worker. Add a free Cloudflare Workers AI, Groq or Gemini credential server-side; the browser cannot add a key.',
       route: 'ai-engine', routeLabel: 'Engine details'
     },
     { name: 'Google Calendar', kind: 'Scheduling', logo: 'calendar', copy: 'Read availability and draft calendar changes for approval.' },
@@ -1324,7 +1443,7 @@ function renderIntegrationsPage() {
     ${notice('No integration API is exposed by the runtime. A connection is never marked connected from a logo, a stored row or an assumption.', 'warning', 'lock')}
     ${connectedRecords ? `<div style="margin-top:10px">${notice(`${number(connectedRecords)} integration row${connectedRecords === 1 ? '' : 's'} in storage report a connection. This build cannot inspect or verify them, so they are labelled unverified.`, '', 'alert')}</div>` : ''}
     <section class="section">
-      <div class="section-head"><div><h2 class="section-title">AI engine</h2><p class="section-note">The reasoning provider behind the seven specialists.</p></div><span class="head-meta">${claude ? 'Anthropic configured' : 'Cloudflare Workers AI'}</span></div>
+      <div class="section-head"><div><h2 class="section-title">AI engine</h2><p class="section-note">The reasoning provider behind the seven specialists.</p></div><span class="head-meta">${esc(provider)}</span></div>
       <div class="integration-grid">${integrationCard(catalogue[0])}<section class="panel engine-summary">
         <div class="panel-head"><h2>Provider today</h2><span class="panel-meta">server owned</span></div>
         <div class="panel-body"><div class="fact-list">
@@ -1332,7 +1451,7 @@ function renderIntegrationsPage() {
           <div class="fact-row"><span>Runtime model</span><strong>${esc(short(state.data.ai?.ai?.model || '—', 30))}</strong></div>
           <div class="fact-row"><span>Execution</span><strong>${esc(state.data.ai?.ai?.executionMode || 'disabled')}</strong></div>
           <div class="fact-row"><span>Provider switching</span><strong>not exposed</strong></div>
-        </div><p class="section-note" style="margin-top:12px">Provider keys and model allowlists stay on the Worker. The browser cannot add a Claude key or select a different engine.</p></div>
+        </div><p class="section-note" style="margin-top:12px">Provider keys and model allowlists stay on the Worker. The browser cannot add a provider key or select a different engine.</p></div>
       </section></div>
     </section>
     <section class="section">
@@ -1357,7 +1476,6 @@ function renderAiEnginePage() {
   const configured = Boolean(ai.configured);
   const usageRows = state.data.usage && !state.data.usage.__unavailable ? state.data.usage.usage || [] : [];
   const failures = usageRows.filter((row) => row.status === 'failed').length;
-  const claude = claudeConfigured();
   const dbLabel = health.available ? (health.database || 'not reported') : 'not reported';
   $('#view').innerHTML = `
     ${pageHead('Workspace / Connections', 'AI engine', 'Server-side provider and execution state. Credentials never enter the browser and the model cannot be changed from this surface.', statePill(configured ? 'configured' : 'available', configured ? 'Configured' : 'Not connected'))}
@@ -1412,17 +1530,16 @@ function renderAiEnginePage() {
       </div>
 
       <div class="stack">
-        <section class="claude-card">
-          <span class="claude-mark">${icon('starburst')}</span>
-          <h2>Claude</h2>
-          <p class="claude-sub">Anthropic · AI engine</p>
-          ${statePill(claude ? 'configured' : 'available', claude ? 'Configured' : 'Not connected')}
-          <p class="claude-copy">${claude
-            ? 'The Worker reports an Anthropic provider and model. This build exposes no handshake test, so the state is configuration, not a verified connection.'
-            : `Avenoris is currently powered by ${esc(providerLabel(ai.provider))}. No Anthropic credentials are configured on this Worker, and a provider key cannot be added from the browser.`}</p>
+        <section class="runtime-card">
+          <span class="runtime-mark">${icon('cloud')}</span>
+          <h2>${esc(providerLabel(ai.provider))}</h2>
+          <p class="runtime-sub">${ai.freeTier ? 'Free cloud tier' : 'Cloud AI engine'}</p>
+          ${statePill(configured ? 'configured' : 'available', configured ? 'Configured' : 'Not connected')}
+          <p class="runtime-copy">${esc(ai.freeTier || 'The provider runs in the cloud. No local model and no browser credential are used.')}</p>
           <div class="fact-list" style="margin-top:10px">
+            <div class="fact-row"><span>Credential source</span><strong>${esc(ai.credentialSource || 'absent')}</strong></div>
             <div class="fact-row"><span>Model selection</span><strong>not exposed</strong></div>
-            <div class="fact-row"><span>Credentials</span><strong>${claude ? 'present server-side' : 'absent'}</strong></div>
+            <div class="fact-row"><span>Local model</span><strong>disabled</strong></div>
           </div>
         </section>
         ${panel('Usage snapshot', 'current totals', `<div class="panel-body">
@@ -1442,11 +1559,11 @@ function renderActivityPage() {
   const events = state.data.activity?.activity || [];
   const kinds = ['approval', 'completed', 'error', 'system'];
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Insight', 'Activity', 'Business-wide events stored by the backend, newest first. The feed carries no per-agent attribution.', `<span class="head-meta">${events.length} events</span>`)}
+    ${pageHead('Workspace / Insight', 'Activity', 'Business-wide events stored by the backend, newest first. The feed carries no per-agent attribution.', `<span class="head-meta">${plural(events.length, 'event')}</span>`)}
     <div class="toolbar"><div class="field"><label for="activity-kind">Event kind</label><select id="activity-kind">
       <option value="all">All kinds</option>
       ${kinds.map((kind) => `<option value="${kind}"${state.activityKind === kind ? ' selected' : ''}>${esc(statusMeta(kind).label)}</option>`).join('')}
-    </select></div><span class="spacer"></span><span class="toolbar-count" id="activity-count">${events.length} events</span></div>
+    </select></div><span class="spacer"></span><span class="toolbar-count" id="activity-count">${plural(events.length, 'event')}</span></div>
     <section class="panel"><div class="panel-body">
       ${events.length ? `<div class="timeline">${events.map((event) => `<div class="timeline-item ${['approval', 'completed', 'error'].includes(event.kind) ? event.kind : ''}" data-kind="${esc(event.kind)}">
         <span class="timeline-title">${esc(event.detail)}</span>
@@ -1466,7 +1583,7 @@ function applyActivityFilter() {
     if (matches) visible += 1;
   });
   const count = $('#activity-count');
-  if (count) count.textContent = `${visible} events`;
+  if (count) count.textContent = plural(visible, 'event');
 }
 
 /* — Usage — */
@@ -1990,6 +2107,47 @@ async function decideTask(id, decision) {
   }
 }
 
+async function resumeOrchestrationRun(id) {
+  const button = $(`[data-orchestration-resume="${id}"]`);
+  if (button) button.disabled = true;
+  try {
+    await api(`/api/business/orchestrations/${encodeURIComponent(id)}/resume`, {
+      method: 'POST',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    toast('Orchestration resumed.');
+    await loadWorkspace();
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function retryOrchestrationVerification(id) {
+  const button = $(`[data-orchestration-verify="${id}"]`);
+  if (button) button.disabled = true;
+  try {
+    await api(`/api/business/orchestrations/${encodeURIComponent(id)}/verify`, {
+      method: 'POST',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    toast('Verification retried.');
+    await loadWorkspace();
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function openOrchestration(id) {
+  try {
+    const payload = await api(`/api/business/orchestrations/${encodeURIComponent(id)}`);
+    openInspector(orchestrationRun(payload.run, state.me?.activeBusiness?.role === 'owner' && can('ai.execute')));
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 async function submitCommand(form) {
   const ai = state.data.ai?.ai || {};
   if (!ai.configured) return toast('The AI runtime is not connected. No task was created.');
@@ -2276,6 +2434,12 @@ function init() {
     if (!(target instanceof Element)) return;
     const decision = target.closest('[data-decision]');
     if (decision) { event.preventDefault(); decideTask(decision.dataset.task, decision.dataset.decision); return; }
+    const resumeRun = target.closest('[data-orchestration-resume]');
+    if (resumeRun) { event.preventDefault(); resumeOrchestrationRun(resumeRun.dataset.orchestrationResume); return; }
+    const verifyRun = target.closest('[data-orchestration-verify]');
+    if (verifyRun) { event.preventDefault(); retryOrchestrationVerification(verifyRun.dataset.orchestrationVerify); return; }
+    const openRun = target.closest('[data-orchestration-open]');
+    if (openRun) { event.preventDefault(); openOrchestration(openRun.dataset.orchestrationOpen); return; }
     const route = target.closest('[data-route]');
     if (route) { event.preventDefault(); navigate(route.dataset.route); return; }
     const agent = target.closest('[data-agent]');
@@ -2314,6 +2478,7 @@ function init() {
     if (event.target.id === 'team-form') { event.preventDefault(); submitTeam(event.target); }
     if (event.target.id === 'settings-form') { event.preventDefault(); submitSettings(event.target); }
     if (event.target.id === 'memory-form') { event.preventDefault(); submitMemory(event.target); }
+    if (event.target.id === 'orchestration-form') { event.preventDefault(); startOrchestration(event.target); }
   });
 
   $('#view').addEventListener('input', (event) => {

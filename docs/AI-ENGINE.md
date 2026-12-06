@@ -9,8 +9,9 @@ prompts or direct D1 access. The full HTTP contract is in
 ## Implemented
 
 - Central `AvenorisAIEngine` in `deploy/worker.js`.
-- Provider registry with the official Cloudflare Workers AI REST adapter.
-- One fixed server-side model allowlist and output/input limits.
+- Provider registry with Cloudflare Workers AI binding/REST, Groq and Gemini
+  adapters. No local model is supported or started.
+- Per-provider server-side model allowlists and shared output/input limits.
 - Seven agent profiles with their own system prompts, capabilities,
   permissions, temperature/output configuration and approval triggers:
   Research, Assistant, Sales, Operations, Developer, Support and Scheduling.
@@ -20,6 +21,9 @@ prompts or direct D1 access. The full HTTP contract is in
   requires a session, active membership, `ai.execute`, CSRF and an enabled agent
   belonging to that business.
 - `GET /api/business/ai/status` reports safe configuration for a workspace.
+- `POST /api/business/orchestrations` uses the same engine for a planner, up to
+  six delegated specialists and one verifier. Plans are validated before any
+  call; each step is persisted as a task and can pause at the approval gate.
 - `GET /api/ai/status` remains a public operator diagnostic report.
 - 25 second provider timeout, 12 KiB body limit, 4,000 character prompt limit,
   2,000 character context limit, 512 output tokens and a 1,024-token cap.
@@ -51,7 +55,7 @@ create tenant task (Queued) + audit
 AvenorisAIEngine
   agent system prompt + permissions
   provider registry
-  Cloudflare Workers AI REST API
+  Cloudflare binding/REST, Groq or Gemini
         |
         v
 finish task: Completed / Needs approval / Failed
@@ -73,11 +77,18 @@ All values are server-side. Never put them in frontend code or public assets.
 | --- | --- |
 | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account that owns Workers AI |
 | `CLOUDFLARE_AI_TOKEN` | Least-privilege Workers AI token |
+| `GROQ_API_KEY` | Groq free-tier key, server-side only |
+| `GEMINI_API_KEY` | Gemini free-tier key, server-side only |
 | `AVENORIS_AI_TOKEN` | Legacy server-to-server operator bearer gate |
-| `AI_PROVIDER` | Optional; defaults to `cloudflare-workers-ai` |
-| `AI_MODEL` | Optional; must remain on the server allowlist |
+| `AI_PROVIDER` | Optional; `cloudflare-workers-ai`, `groq` or `gemini` |
+| `AI_MODEL` | Optional; must remain on the selected provider's allowlist |
 | `AI_DISABLED_AGENTS` | Optional comma-separated agent IDs disabled by policy |
 | `AVENORIS_LEGACY_AI_ENABLED` | Must be exactly `true` for the legacy route |
+
+When `AI_PROVIDER=cloudflare-workers-ai`, a Workers AI binding named `AI` is
+used when present; account ID and token are only the REST fallback. Free-tier
+limits are controlled by the provider and may change. Missing credentials fail
+closed before any provider request.
 
 The default allowlisted model is
 `@cf/meta/llama-3.3-70b-instruct-fp8-fast`.
@@ -86,7 +97,9 @@ For Freebuff Sites, store token values through Sites → Secrets or
 `sites_set_secret`; never commit, log or expose them. `CLOUDFLARE_ACCOUNT_ID` is
 not a secret by itself but remains server-side.
 
-No provider is called in the local development server or test suite.
+The test suite never calls a provider. The local development server makes no
+provider call until a key or binding is configured; once configured, a real run
+does call the selected free cloud provider.
 
 ## Status semantics
 
