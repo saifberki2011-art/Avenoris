@@ -1031,7 +1031,7 @@
       button.disabled = true;
       button.textContent = state.mode === "register" ? "Creating workspace…" : "Signing in…";
       try {
-        const result = await api(state.mode === "register" ? "/api/auth/register" : "/api/auth/login", {
+        const result = await api(state.mode === "register" ? "/__dev/workspace" : "/api/auth/login", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload)

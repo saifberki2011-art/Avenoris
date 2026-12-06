@@ -610,11 +610,339 @@ export class TenantStore {
     );
   }
 
+  /* ---- Gated onboarding ------------------------------------------------ */
+
+  async findPendingWorkspaceRequestByEmail(email) {
+    return this.first(
+      "SELECT id, email, status FROM workspace_requests WHERE email = ? COLLATE NOCASE AND status = 'pending' LIMIT 1",
+      email,
+    );
+  }
+
+  async createWorkspaceRequest({
+    id,
+    businessName,
+    contactName,
+    email,
+    businessType,
+    automationGoal,
+    notes,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO workspace_requests
+        (id, business_name, contact_name, email, business_type, automation_goal, notes,
+         status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      id,
+      businessName,
+      contactName,
+      email,
+      businessType,
+      automationGoal,
+      notes || null,
+      now,
+      now,
+    );
+  }
+
+  async listWorkspaceRequests(status = "") {
+    const allowed = new Set(["pending", "approved", "rejected", "activated"]);
+    if (allowed.has(status)) {
+      return this.all(
+        `SELECT * FROM workspace_requests WHERE status = ?
+          ORDER BY created_at DESC LIMIT 100`,
+        status,
+      );
+    }
+    return this.all(
+      "SELECT * FROM workspace_requests ORDER BY created_at DESC LIMIT 100",
+    );
+  }
+
+  async getWorkspaceRequest(id) {
+    return this.first("SELECT * FROM workspace_requests WHERE id = ? LIMIT 1", id);
+  }
+
+  async createOnboardingTenant({
+    request,
+    businessId,
+    businessSlug,
+    agentIds,
+    invitationId,
+    tokenHash,
+    reviewerId,
+    reviewNote,
+    now,
+    expiresAt,
+  }) {
+    await this.batch([
+      this.stmt(
+        `INSERT INTO businesses
+          (id, name, slug, industry, status, profile_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'onboarding', '{}', ?, ?)`,
+        businessId,
+        request.business_name,
+        businessSlug,
+        request.business_type,
+        now,
+        now,
+      ),
+      ...DEFAULT_BUSINESS_AGENTS.map(([key, name], index) =>
+        this.stmt(
+          `INSERT INTO agents (id, business_id, agent_key, name, enabled, config_json, created_at)
+           VALUES (?, ?, ?, ?, 1, '{}', ?)`,
+          agentIds[index],
+          businessId,
+          key,
+          name,
+          now,
+        ),
+      ),
+      this.stmt(
+        `INSERT INTO invitations
+          (id, token_hash, email, business_id, request_id, created_by, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        invitationId,
+        tokenHash,
+        request.email,
+        businessId,
+        request.id,
+        reviewerId,
+        now,
+        expiresAt,
+      ),
+    ]);
+
+    const reviewed = await this.run(
+      `UPDATE workspace_requests
+          SET status = 'approved', business_id = ?, review_note = ?, reviewed_by = ?,
+              reviewed_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'pending'`,
+      businessId,
+      reviewNote || null,
+      reviewerId,
+      now,
+      now,
+      request.id,
+    );
+    if (!reviewed?.meta?.changes) {
+      await this.run("DELETE FROM businesses WHERE id = ?", businessId);
+      throw new Error("REQUEST_ALREADY_REVIEWED");
+    }
+
+    await this.audit({
+      actorUserId: reviewerId,
+      businessId,
+      action: "platform.workspace_request_approved",
+      targetType: "workspace_request",
+      targetId: request.id,
+      metadata: { business: request.business_name, email: request.email },
+      now,
+    });
+  }
+
+  async rejectWorkspaceRequest({ requestId, reviewerId, reviewNote, now }) {
+    const reviewed = await this.run(
+      `UPDATE workspace_requests
+          SET status = 'rejected', review_note = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'pending'`,
+      reviewNote || null,
+      reviewerId,
+      now,
+      now,
+      requestId,
+    );
+    if (!reviewed?.meta?.changes) throw new Error("REQUEST_ALREADY_REVIEWED");
+    await this.audit({
+      actorUserId: reviewerId,
+      businessId: null,
+      action: "platform.workspace_request_rejected",
+      targetType: "workspace_request",
+      targetId: requestId,
+      metadata: { reason: reviewNote || null },
+      now,
+    });
+  }
+
+  async getInvitationByTokenHash(tokenHash, now) {
+    return this.first(
+      `SELECT i.id, i.email, i.business_id, i.request_id, i.expires_at, i.accepted_at,
+              b.name AS business_name, b.status AS business_status,
+              r.contact_name, r.automation_goal, r.status AS request_status
+         FROM invitations i
+         JOIN businesses b ON b.id = i.business_id
+         LEFT JOIN workspace_requests r ON r.id = i.request_id
+        WHERE i.token_hash = ? AND i.accepted_at IS NULL AND i.expires_at > ?
+        LIMIT 1`,
+      tokenHash,
+      now,
+    );
+  }
+
+  async acceptOnboardingInvitation({
+    invitation,
+    userId,
+    isNewUser,
+    email,
+    displayName,
+    passwordHash,
+    membershipId,
+    permissions,
+    tokenHash,
+    csrfToken,
+    now,
+    expiresAt,
+  }) {
+    const statements = [];
+    if (isNewUser) {
+      statements.push(
+        this.stmt(
+          `INSERT INTO users
+            (id, email, display_name, password_hash, platform_role, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'user', 'active', ?, ?)`,
+          userId,
+          email,
+          displayName,
+          passwordHash,
+          now,
+          now,
+        ),
+      );
+    }
+    statements.push(
+      this.stmt(
+        `INSERT INTO business_memberships
+          (id, business_id, user_id, role, permissions_json, status, created_at)
+         VALUES (?, ?, ?, 'owner', ?, 'active', ?)`,
+        membershipId,
+        invitation.business_id,
+        userId,
+        JSON.stringify(permissions),
+        now,
+      ),
+      this.stmt(
+        "UPDATE invitations SET accepted_at = ?, accepted_user_id = ? WHERE id = ? AND accepted_at IS NULL",
+        now,
+        userId,
+        invitation.id,
+      ),
+      this.stmt(
+        "UPDATE businesses SET status = 'active', updated_at = ? WHERE id = ?",
+        now,
+        invitation.business_id,
+      ),
+      this.stmt(
+        `UPDATE workspace_requests SET status = 'activated', updated_at = ?
+          WHERE id = ? AND status = 'approved'`,
+        now,
+        invitation.request_id,
+      ),
+      this.stmt(
+        `INSERT INTO sessions
+          (token_hash, user_id, active_business_id, csrf_token, created_at, expires_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        tokenHash,
+        userId,
+        invitation.business_id,
+        csrfToken,
+        now,
+        expiresAt,
+        now,
+      ),
+      this.stmt(
+        `INSERT INTO audit_log
+          (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+         VALUES (?, ?, ?, 'business.activated', 'business', ?, ?, ?)`,
+        crypto.randomUUID(),
+        userId,
+        invitation.business_id,
+        invitation.business_id,
+        JSON.stringify({ requestId: invitation.request_id, invitationId: invitation.id }),
+        now,
+      ),
+    );
+    return this.batch(statements);
+  }
+
+  async setAgentEnabled(businessId, agentId, enabled, now) {
+    const result = await this.run(
+      "UPDATE agents SET enabled = ? WHERE id = ? AND business_id = ?",
+      enabled ? 1 : 0,
+      agentId,
+      businessId,
+    );
+    return Number(result?.meta?.changes ?? 0) > 0;
+  }
+
+  async getOwnerBusinessDetail(businessId) {
+    const business = await this.getBusiness(businessId);
+    if (!business) return null;
+    const [members, agents, tasks, activity, usage] = await Promise.all([
+      this.listBusinessMembers(businessId),
+      this.listBusinessAgents(businessId),
+      this.listBusinessTasks(businessId, 50),
+      this.listBusinessActivity(businessId, 50),
+      this.listBusinessUsage(businessId),
+    ]);
+    return {
+      business: {
+        id: business.id,
+        name: business.name,
+        slug: business.slug,
+        industry: business.industry,
+        status: business.status,
+        createdAt: business.created_at,
+        profile: JSON.parse(business.profile_json || "{}"),
+      },
+      members: members.map((member) => ({
+        id: member.id,
+        name: member.display_name,
+        email: member.email,
+        role: member.role,
+        status: member.status,
+        createdAt: member.created_at,
+      })),
+      agents,
+      tasks: tasks.map((task) => ({
+        id: task.id,
+        agentId: task.agent_id,
+        title: task.title,
+        status: task.status,
+        output: task.output,
+        createdAt: task.created_at,
+        updatedAt: task.updated_at,
+      })),
+      activity: activity.map((event) => ({
+        id: event.id,
+        kind: event.kind,
+        detail: event.detail,
+        createdAt: event.created_at,
+      })),
+      usage: usage.map((row) => ({
+        id: row.id,
+        provider: row.provider,
+        model: row.model,
+        tokens: Number(row.total_tokens || 0),
+        status: row.status,
+        createdAt: row.created_at,
+      })),
+    };
+  }
+
   async getOwnerBusiness(businessId) {
     return this.first("SELECT id, name, status FROM businesses WHERE id = ? LIMIT 1", businessId);
   }
 
   async getOwnerOverview() {
+    const requestCounts = await this.first(
+      `SELECT
+        (SELECT COUNT(*) FROM workspace_requests) AS total,
+        (SELECT COUNT(*) FROM workspace_requests WHERE status = 'pending') AS pending,
+        (SELECT COUNT(*) FROM workspace_requests WHERE status = 'approved') AS approved,
+        (SELECT COUNT(*) FROM workspace_requests WHERE status = 'rejected') AS rejected,
+        (SELECT COUNT(*) FROM workspace_requests WHERE status = 'activated') AS activated`,
+    );
     const [businesses, totals, usage, audit] = await Promise.all([
       this.all(
         `SELECT b.id, b.name, b.slug, b.industry, b.status, b.created_at,
@@ -655,6 +983,13 @@ export class TenantStore {
     ]);
 
     return {
+      requests: {
+        total: Number(requestCounts?.total ?? 0),
+        pending: Number(requestCounts?.pending ?? 0),
+        approved: Number(requestCounts?.approved ?? 0),
+        rejected: Number(requestCounts?.rejected ?? 0),
+        activated: Number(requestCounts?.activated ?? 0),
+      },
       totals: {
         businesses: Number(totals?.businesses ?? 0),
         activeBusinesses: Number(totals?.active_businesses ?? 0),

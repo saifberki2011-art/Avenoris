@@ -1,14 +1,21 @@
 import { readFileSync } from "node:fs";
 import worker from "./worker.js";
 import { LocalD1 } from "./tenant/local-d1.mjs";
+import { TenantStore } from "./tenant/store.js";
+import {
+  hashPassword,
+  permissionsForRole,
+  randomToken,
+  SESSION_TTL_SECONDS,
+  sha256,
+} from "./tenant/auth.js";
 
 const d1 = new LocalD1();
-const schema = readFileSync(
-  new URL("./db/migrations/0001_multitenant.sql", import.meta.url),
-  "utf8",
-);
+for (const file of ["0001_multitenant.sql", "0002_onboarding.sql"]) {
+  d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
+}
 d1.exec("PRAGMA foreign_keys = ON");
-d1.exec(schema);
+const store = new TenantStore(d1);
 
 const appOrigin = "https://avenoris.test";
 const env = {
@@ -70,44 +77,64 @@ function cookieFor(setCookie) {
 
 const password = "Avenoris-Strong-Passphrase-2026!";
 
-const a = await request("/api/auth/register", {
-  method: "POST",
-  body: {
-    email: "owner@padra.test",
-    password,
-    name: "Padra Owner",
-    businessName: "Padra Barbershop",
-    industry: "Barbershops & Salons",
-  },
-});
-assert(a.response.status === 201, "business A registration succeeds");
-assert(a.payload.activeBusiness.name === "Padra Barbershop", "A receives its own business");
-assert(a.payload.memberships.length === 1, "A has one membership");
-assert(a.setCookie?.includes("HttpOnly"), "session cookie is HttpOnly");
-assert(a.setCookie?.includes("Secure"), "session cookie is Secure");
-assert(a.setCookie?.includes("SameSite=Lax"), "session cookie is SameSite=Lax");
-assert(a.setCookie?.includes("__Host-avenoris_session"), "session cookie uses __Host prefix");
-const cookieA = cookieFor(a.setCookie);
-const csrfA = a.payload.csrfToken;
-const businessA = a.payload.activeBusiness;
-const userA = a.payload.user;
+// Tenant isolation checks start from two fully provisioned tenants. Tenant
+// provisioning itself is covered end-to-end by check-onboarding.mjs through
+// the public request -> owner approval -> invitation flow.
+async function seedTenant({ email, name, businessName, industry }) {
+  const userId = crypto.randomUUID();
+  const businessId = crypto.randomUUID();
+  const token = randomToken(32);
+  const csrf = randomToken(32);
+  const tokenHash = await sha256(token);
+  const now = new Date().toISOString();
+  const slug = `${businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40)}-${businessId.slice(0, 8)}`;
+  await store.createAccount({
+    userId,
+    email,
+    displayName: name,
+    passwordHash: await hashPassword(password),
+    businessId,
+    businessName,
+    businessSlug: slug,
+    industry,
+    membershipId: crypto.randomUUID(),
+    now,
+    tokenHash,
+    csrfToken: csrf,
+    expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString(),
+    agentIds: Array.from({ length: 7 }, () => crypto.randomUUID()),
+  });
+  return {
+    user: { id: userId, email },
+    business: { id: businessId, name: businessName, industry, slug },
+    cookie: `__Host-avenoris_session=${token}`,
+    csrf,
+  };
+}
 
-const b = await request("/api/auth/register", {
-  method: "POST",
-  body: {
-    email: "owner@dental.test",
-    password,
-    name: "Dental Owner",
-    businessName: "Hillcrest Dental",
-    industry: "Healthcare",
-  },
+const a = await seedTenant({
+  email: "owner@padra.test",
+  name: "Padra Owner",
+  businessName: "Padra Barbershop",
+  industry: "Barbershops & Salons",
 });
-assert(b.response.status === 201, "business B registration succeeds");
-const cookieB = cookieFor(b.setCookie);
-const csrfB = b.payload.csrfToken;
-const businessB = b.payload.activeBusiness;
-assert(businessA.id !== businessB.id, "the two businesses have distinct ids");
-assert(a.payload.user.id !== b.payload.user.id, "the two users have distinct ids");
+const b = await seedTenant({
+  email: "owner@dental.test",
+  name: "Dental Owner",
+  businessName: "Hillcrest Dental",
+  industry: "Healthcare",
+});
+assert(Boolean(a.business.id && b.business.id), "two isolated tenants are provisioned");
+assert(a.business.id !== b.business.id, "the two businesses have distinct ids");
+assert(a.user.id !== b.user.id, "the two users have distinct ids");
+assert(a.cookie.startsWith("__Host-avenoris_session="), "session cookie uses __Host prefix");
+const cookieA = a.cookie;
+const csrfA = a.csrf;
+const businessA = a.business;
+const userA = a.user;
+const cookieB = b.cookie;
+const csrfB = b.csrf;
+const businessB = b.business;
 
 const meA = await request("/api/auth/me", { cookie: cookieA });
 assert(meA.payload.acceptCookies === undefined && meA.payload.user.id === userA.id, "A session resolves A");
@@ -175,13 +202,13 @@ d1.prepare(
 ).bind("task-a", businessA.id, userA.id, "A-only task", now, now).run();
 d1.prepare(
   "INSERT INTO tasks (id, business_id, user_id, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)",
-).bind("task-b", businessB.id, b.payload.user.id, "B-only task", now, now).run();
+).bind("task-b", businessB.id, b.user.id, "B-only task", now, now).run();
 d1.prepare(
   "INSERT INTO activities (id, business_id, actor_user_id, kind, detail, created_at) VALUES (?, ?, ?, 'system', ?, ?)",
 ).bind("activity-a", businessA.id, userA.id, "A-only event", now).run();
 d1.prepare(
   "INSERT INTO activities (id, business_id, actor_user_id, kind, detail, created_at) VALUES (?, ?, ?, 'system', ?, ?)",
-).bind("activity-b", businessB.id, b.payload.user.id, "B-only event", now).run();
+).bind("activity-b", businessB.id, b.user.id, "B-only event", now).run();
 
 const tasksA = await request("/api/business/tasks", { cookie: cookieA });
 assert(tasksA.payload.tasks.length === 1 && tasksA.payload.tasks[0].id === "task-a", "A task list is A-only");
@@ -323,59 +350,17 @@ const onboard = await request("/api/business/onboard", {
     profile: { website: "https://tandartspraktijk.test", city: "Utrecht" },
   },
 });
-assert(onboard.response.status === 201, "onboarding creates the tenant");
-assert(onboard.payload.activeBusiness.name === "Tandartspraktijk Centrum", "onboarding selects the new tenant");
-assert(onboard.payload.memberships[0].role === "owner", "onboarding makes the creator business owner");
-const secondOnboard = await request("/api/business/onboard", {
-  method: "POST",
-  cookie: cookieC,
-  csrf: csrfC,
-  body: { businessName: "Another Business", industry: "Other" },
-});
-assert(secondOnboard.response.status === 409, "an account cannot self-create extra tenants");
-
-const cSettingsOwner = await request("/api/business/settings", {
-  method: "PATCH",
-  cookie: cookieC,
-  csrf: csrfC,
-  body: { name: "Tandartspraktijk Centrum", industry: "Healthcare" },
-});
-assert(cSettingsOwner.response.status === 200, "tenant owner can save settings");
-const cOverview = await request("/api/business/overview", { cookie: cookieC });
+assert(onboard.response.status === 410, "direct customer onboarding is disabled");
+assert(onboard.payload.error.code === "ONBOARDING_DISABLED", "onboarding failure is explicit");
+const stillNoTenant = await request("/api/auth/me", { cookie: cookieC });
 assert(
-  cOverview.payload.business.profile.website === "https://tandartspraktijk.test",
-  "settings save preserves onboarding profile data",
+  stillNoTenant.payload.memberships.length === 0,
+  "a public account cannot self-create a tenant",
 );
-
-const raceAccount = await request("/api/auth/register", {
-  method: "POST",
-  body: { email: "race@avenoris.test", password, name: "Race Owner" },
-});
-const raceCookie = cookieFor(raceAccount.setCookie);
-const raceCsrf = raceAccount.payload.csrfToken;
-const raceResults = await Promise.all([
-  request("/api/business/onboard", {
-    method: "POST",
-    cookie: raceCookie,
-    csrf: raceCsrf,
-    body: { businessName: "Race Business", industry: "Other" },
-  }),
-  request("/api/business/onboard", {
-    method: "POST",
-    cookie: raceCookie,
-    csrf: raceCsrf,
-    body: { businessName: "Race Business", industry: "Other" },
-  }),
-]);
-assert(
-  raceResults.map((result) => result.response.status).sort().join(",") === "201,409",
-  "concurrent onboarding is idempotent",
-);
-const raceOwned = await d1
-  .prepare("SELECT COUNT(*) AS count FROM business_memberships WHERE user_id = ? AND role = 'owner'")
-  .bind(raceAccount.payload.user.id)
+const businessCount = await d1
+  .prepare("SELECT COUNT(*) AS count FROM businesses")
   .first();
-assert(raceOwned.count === 1, "concurrent onboarding creates only one owned business");
+assert(businessCount.count === 2, "no extra workspace was created by onboarding attempts");
 
 const aiA = await request("/api/business/ai/execute", {
   method: "POST",
@@ -472,7 +457,7 @@ const duplicateMember = await request("/api/business/team", {
 assert(duplicateMember.response.status === 409, "duplicate membership is rejected");
 
 const cMe = await request("/api/auth/me", { cookie: cookieC });
-assert(cMe.payload.memberships.length === 2, "member can belong to multiple businesses");
+assert(cMe.payload.memberships.length === 1, "member belongs to the invited business");
 const cSwitchA = await request("/api/auth/switch-business", {
   method: "POST",
   cookie: cookieC,
@@ -579,11 +564,24 @@ const duplicate = await request("/api/auth/register", {
     email: "owner@padra.test",
     password,
     name: "Duplicate",
-    businessName: "Duplicate Business",
-    industry: "Other",
   },
 });
 assert(duplicate.response.status === 409, "duplicate email registration is rejected");
+const selfProvision = await request("/api/auth/register", {
+  method: "POST",
+  body: {
+    email: "new-self-service@avenoris.test",
+    password,
+    name: "Self Service",
+    businessName: "Self Provisioned",
+    industry: "Other",
+  },
+});
+assert(
+  selfProvision.response.status === 400 &&
+    selfProvision.payload.error.code === "WORKSPACE_REQUEST_REQUIRED",
+  "registration refuses to create an active workspace",
+);
 
 const logout = await request("/api/auth/logout", {
   method: "POST",

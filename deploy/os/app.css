@@ -1336,3 +1336,22 @@ table.data th, .nav-label, .panel-meta, .head-meta, .sync-state, .runtime-copy s
   .view > * { opacity: 1; transform: none; }
   ::view-transition-old(workspace), ::view-transition-new(workspace) { animation: none; }
 }
+
+/* — Gated onboarding and Agency request intake — */
+.auth-switch { margin: 20px 0 0; color: var(--ink-2); font-size: 12.5px; line-height: 1.5; }
+.auth-switch a { color: var(--ink); text-underline-offset: 2px; }
+.auth-switch a:hover { color: var(--ember); }
+.onboarding-panel .form-actions { display: grid; gap: 10px; padding: 4px 0 0; }
+.onboarding-panel .button.quiet { margin-top: 18px; }
+.request-cell { min-width: 260px; max-width: 430px; }
+.request-type { font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+.request-goal { margin: 4px 0 0; color: var(--ink); font-size: 12.5px; line-height: 1.45; white-space: normal; }
+.request-notes { margin: 3px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; white-space: normal; }
+.row-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+.nowrap { white-space: nowrap; }
+.owner-agent-row small { color: var(--muted); font-family: var(--mono); font-size: 9.5px; }
+.detail-list-row .row-actions { justify-content: flex-end; }
+@media (max-width: 960px) {
+  .row-actions { justify-content: flex-start; }
+  .request-cell { min-width: 220px; }
+}

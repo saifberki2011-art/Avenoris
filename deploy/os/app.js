@@ -145,6 +145,8 @@ const state = {
   data: null,
   route: 'command',
   authMode: 'login',
+  inviteToken: null,
+  invitePreview: null,
   selectedDepartment: DEPARTMENTS[0].id,
   busy: false,
   agentQuery: '',
@@ -180,7 +182,7 @@ async function api(path, options = {}) {
     if (response.status === 401 && state.me) {
       state.me = null;
       state.data = null;
-      showAuth('login');
+      showAuth();
     }
     throw new ApiError(payload?.error?.message || `Request failed (${response.status})`, response.status, payload?.error?.code);
   }
@@ -245,7 +247,12 @@ const STATUS = {
   inactive: { label: 'Inactive', tone: 'paused', pulse: false },
   configured: { label: 'Configured', tone: 'live', pulse: false },
   available: { label: 'Not connected', tone: 'idle', pulse: false },
-  unverified: { label: 'Unverified', tone: 'paused', pulse: false }
+  unverified: { label: 'Unverified', tone: 'paused', pulse: false },
+  pending: { label: 'Pending review', tone: 'attention', pulse: false },
+  approved: { label: 'Approved', tone: 'live', pulse: false },
+  rejected: { label: 'Rejected', tone: 'failed', pulse: false },
+  activated: { label: 'Activated', tone: 'live', pulse: false },
+  onboarding: { label: 'Onboarding', tone: 'attention', pulse: false }
 };
 
 function statusMeta(value) {
@@ -416,16 +423,21 @@ function showBootError(message) {
   });
 }
 
-function showAuth(mode = 'login') {
+function showAuth() {
   clearTimeout(state.inspectorTimer);
   $('#inspector').hidden = true;
   $('#inspector-backdrop').hidden = true;
   closeNav({ restoreFocus: false });
   $('#boot').hidden = true;
   $('#app').hidden = true;
-  $('#onboarding-view').hidden = true;
+  $('#invite-view').hidden = true;
+  $('#no-workspace-view').hidden = true;
   $('#auth-view').hidden = false;
-  setAuthMode(mode);
+  state.authMode = 'login';
+  state.inviteToken = null;
+  state.invitePreview = null;
+  $('#auth-password').value = '';
+  $('#auth-error').hidden = true;
   document.title = 'Sign in · Avenoris';
   $('#app').inert = false;
   const shellBody = $('.shell-body');
@@ -434,48 +446,79 @@ function showAuth(mode = 'login') {
   setTimeout(() => $('#auth-email')?.focus(), 80);
 }
 
-function setAuthMode(mode) {
-  state.authMode = mode;
-  const register = mode === 'register';
-  $('#auth-password').value = '';
-  $$('.segment').forEach((tab) => {
-    const active = tab.dataset.authMode === mode;
-    tab.classList.toggle('active', active);
-    tab.setAttribute('aria-selected', String(active));
-  });
-  $('#auth-title').textContent = register ? 'Create your workspace' : 'Sign in to Avenoris';
-  $('#auth-sub').textContent = register
-    ? 'One account, one tenant and seven specialists provisioned together. Your workspace stays isolated from every other business.'
-    : 'One operating surface for the agents, the work and the decisions that need a human.';
-  $('#name-field').hidden = !register;
-  $('#business-field').hidden = !register;
-  $('#industry-field').hidden = !register;
-  $('#auth-name').required = register;
-  $('#auth-business').required = register;
-  $('#auth-password').autocomplete = register ? 'new-password' : 'current-password';
-  $('#auth-submit').textContent = register ? 'Create workspace' : 'Sign in';
+function setAuthMode() {
+  state.authMode = 'login';
   $('#auth-error').hidden = true;
 }
 
-function showOnboarding() {
+function showNoWorkspace() {
   $('#boot').hidden = true;
-  $('#app').hidden = true;
   $('#auth-view').hidden = true;
-  $('#onboarding-view').hidden = false;
-  setTimeout(() => $('#onboard-business')?.focus(), 60);
+  $('#invite-view').hidden = true;
+  $('#app').hidden = true;
+  $('#no-workspace-view').hidden = false;
+  document.title = 'No workspace · Avenoris';
+  setTimeout(() => $('#no-workspace-title')?.focus?.(), 60);
+}
+
+function showInvite(preview, token) {
+  $('#boot').hidden = true;
+  $('#auth-view').hidden = true;
+  $('#no-workspace-view').hidden = true;
+  $('#app').hidden = true;
+  $('#invite-view').hidden = false;
+  state.inviteToken = token;
+  state.invitePreview = preview;
+  $('#invite-form').hidden = false;
+  $('#invite-error').hidden = true;
+  $('#invite-copy').textContent = `${preview.businessName} · ${preview.email}. Choose the account password to activate your isolated workspace.`;
+  $('#invite-name').value = preview.contactName || '';
+  document.title = 'Activate workspace · Avenoris';
+  setTimeout(() => $('#invite-password')?.focus(), 80);
+}
+
+async function openInvitation(token) {
+  clearTimeout(state.inspectorTimer);
+  $('#inspector').hidden = true;
+  $('#inspector-backdrop').hidden = true;
+  closeNav({ restoreFocus: false });
+  state.inviteToken = token;
+  $('#boot').hidden = false;
+  $('#auth-view').hidden = true;
+  $('#no-workspace-view').hidden = true;
+  $('#app').hidden = true;
+  try {
+    const payload = await api('/api/public/invitation', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token })
+    });
+    showInvite(payload.invitation, token);
+  } catch (error) {
+    $('#boot').hidden = true;
+    $('#invite-view').hidden = false;
+    $('#invite-form').hidden = true;
+    $('#invite-copy').innerHTML = `${esc(error.message)} <a href="/#apply">Request a new workspace</a> or <a href="/app/">sign in</a>.`;
+    document.title = 'Invitation unavailable · Avenoris';
+  }
 }
 
 async function bootstrap() {
+  const inviteMatch = /(?:^|[#&?])invite=([A-Za-z0-9_-]{20,200})/.exec(location.hash);
+  if (inviteMatch) {
+    await openInvitation(inviteMatch[1]);
+    return;
+  }
   try {
     const me = await api('/api/auth/me');
     state.me = me;
     if (!me.activeBusiness) {
       if (me.user?.platformRole === 'platform_owner') return loadPlatformWorkspace();
-      return showOnboarding();
+      return showNoWorkspace();
     }
     await loadWorkspace();
   } catch (error) {
-    if (error.status === 401) showAuth('login');
+    if (error.status === 401) showAuth();
     else showBootError(error.message);
   }
 }
@@ -483,7 +526,7 @@ async function bootstrap() {
 async function loadWorkspace() {
   if (!state.me?.activeBusiness) {
     if (isPlatformOwner()) return loadPlatformWorkspace();
-    return showOnboarding();
+    return showNoWorkspace();
   }
   try {
     const [overview, botCity, agentsRaw, tasks, activity, ai, health] = await Promise.all([
@@ -495,14 +538,15 @@ async function loadWorkspace() {
       api('/api/business/ai/status'),
       optional('/api/health')
     ]);
-    const [usage, team, owner, ownerAudit] = await Promise.all([
+    const [usage, team, owner, ownerAudit, ownerRequests] = await Promise.all([
       optional('/api/business/ai-usage'),
       optional('/api/business/team'),
       isPlatformOwner() ? optional('/api/owner/overview') : Promise.resolve(null),
-      isPlatformOwner() ? optional('/api/owner/audit') : Promise.resolve(null)
+      isPlatformOwner() ? optional('/api/owner/audit') : Promise.resolve(null),
+      isPlatformOwner() ? optional('/api/owner/requests') : Promise.resolve(null)
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, owner };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, owner, ownerRequests };
     state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
@@ -511,7 +555,7 @@ async function loadWorkspace() {
     return true;
   } catch (error) {
     if (error.status === 401) {
-      showAuth('login');
+      showAuth();
       return false;
     }
     showApp();
@@ -531,7 +575,8 @@ async function loadWorkspace() {
 function showApp() {
   $('#boot').hidden = true;
   $('#auth-view').hidden = true;
-  $('#onboarding-view').hidden = true;
+  $('#invite-view').hidden = true;
+  $('#no-workspace-view').hidden = true;
   $('#app').hidden = false;
   const user = state.me.user;
   $('#account-name').textContent = user.name || 'Operator';
@@ -542,16 +587,18 @@ function showApp() {
 }
 
 async function loadPlatformWorkspace() {
-  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, usage: null, team: null, owner: null };
+  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, usage: null, team: null, owner: null, ownerRequests: null, agents: null };
   showApp();
   renderNav();
   try {
-    const [owner, audit, health] = await Promise.all([
+    const [owner, audit, requests, health] = await Promise.all([
       optional('/api/owner/overview'),
       optional('/api/owner/audit'),
+      optional('/api/owner/requests'),
       optional('/api/health')
     ]);
     state.data.owner = owner;
+    state.data.ownerRequests = requests;
     state.data.health = health;
     if (owner && !owner.__unavailable && audit && !audit.__unavailable) owner.audit = audit.audit || [];
     state.lastSync = new Date();
@@ -1613,7 +1660,7 @@ function renderPlatformPage() {
   if (!isPlatformOwner()) {
     $('#view').innerHTML = `${pageHead('Agency / Platform', 'Agency center', 'This area is reserved for authorized platform administrators.')}
       <div class="grid-main"><section class="panel"><div class="panel-body">${empty('Private platform surface', 'This area is available only to an account with the platform_owner role. No platform-wide data is requested, loaded or shown for this session.', 'lock')}</div></section>
-      <div class="stack">${panel('Access boundary', 'enforced server-side', `<div class="panel-body"><div class="fact-list"><div class="fact-row"><span>Required role</span><strong>platform_owner</strong></div><div class="fact-row"><span>Current role</span><strong>${esc(state.me?.user?.platformRole || 'user')}</strong></div><div class="fact-row"><span>Tenant scope</span><strong>no platform data</strong></div></div><p class="section-note" style="margin-top:12px">The Worker rejects platform endpoints for this account. Hiding a link is not the boundary.</p></div>`)}</div></div>`;
+      <div class="stack">${panel('Access boundary', 'enforced server-side', `<div class="panel-body"><div class="fact-list"><div class="fact-row"><span>Required role</span><strong>platform_owner</strong></div><div class="fact-row"><span>Current role</span><strong>${esc(state.me?.user?.platformRole || 'user')}</strong></div><div class="fact-row"><span>Tenant scope</span><strong>no platform data</strong></div></div><p class="section-note" style="margin-top:12px">The Worker rejects /agency/ and every platform endpoint for this account. Hiding a link is not the boundary.</p></div>`)}</div></div>`;
     return;
   }
   const owner = state.data.owner;
@@ -1623,26 +1670,46 @@ function renderPlatformPage() {
   }
   const totals = owner.totals || {};
   const businesses = owner.businesses || [];
+  const requestEnvelope = state.data.ownerRequests;
+  const requests = requestEnvelope && !requestEnvelope.__unavailable ? requestEnvelope.requests || [] : [];
+  const pending = requests.filter((request) => request.status === 'pending');
+  const counts = owner.requests || {};
   $('#view').innerHTML = `
-    ${pageHead('Agency / Private', 'Agency center', 'Platform-wide aggregates for authorized administrators. Tenant content, prompts and provider credentials are not exposed here.', `<span class="head-meta">platform owner</span>`)}
+    ${pageHead('Agency / Private', 'Agency center', 'Approve customer requests, activate workspaces and manage tenants. Platform-wide aggregates come from the authenticated owner API.', `<span class="head-meta">platform owner</span>`)}
     ${metrics([
+      { label: 'Pending requests', count: counts.pending || pending.length, note: pending.length ? 'A decision is required' : 'No request waiting', signal: pending.length > 0 },
       { label: 'Businesses', count: totals.businesses || 0, note: `${number(totals.activeBusinesses || 0)} active` },
       { label: 'Accounts', count: totals.users || 0, note: 'registered users' },
-      { label: 'Agents', count: totals.agents || 0, note: `${number(totals.tasks || 0)} tasks` },
-      { label: 'Tokens', count: totals.tokens || 0, note: `${number(totals.requests || 0)} requests` }
+      { label: 'Tokens', count: totals.tokens || 0, note: `${number(totals.requests || 0)} provider requests` }
     ])}
-    <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Registered businesses</h2><span class="panel-meta">${businesses.length} rows</span></div>
+
+    <section class="panel" style="margin-top:16px">
+      <div class="panel-head"><h2>Workspace requests</h2><span class="panel-meta">${requestEnvelope?.__unavailable ? 'unavailable' : `${requests.length} rows · ${pending.length} pending`}</span></div>
+      ${requestEnvelope?.__unavailable ? `<div class="panel-body">${notice(requestEnvelope.message || 'Workspace requests are unavailable.', 'warning')}</div>` : requests.length ? `
+      <div class="table-wrap"><table class="data requests">
+        <thead><tr><th>Business</th><th>Request</th><th>Status</th><th>Received</th><th class="actions">Decision</th></tr></thead>
+        <tbody>${requests.map((request) => `<tr>
+          <td class="primary">${esc(request.businessName)}<span class="task-sub">${esc(request.contactName)} · ${esc(request.email)}</span></td>
+          <td class="request-cell"><span class="request-type">${esc(request.businessType)}</span><p class="request-goal">${esc(request.automationGoal)}</p>${request.notes ? `<p class="request-notes">${esc(request.notes)}</p>` : ''}</td>
+          <td><span class="status-line">${statusDot(request.status)}${esc(statusMeta(request.status).label)}</span>${request.reviewNote ? `<span class="task-sub">${esc(request.reviewNote)}</span>` : ''}</td>
+          <td class="nowrap">${esc(relative(request.createdAt))}</td>
+          <td class="actions">${request.status === 'pending' ? `<div class="row-actions"><button class="button small primary" type="button" data-request-decision="approve" data-request="${esc(request.id)}">Approve</button><button class="button small ghost" type="button" data-request-decision="reject" data-request="${esc(request.id)}">Reject</button></div>` : `<span class="task-sub">${request.status === 'approved' ? 'Invitation issued' : request.status === 'activated' ? 'Customer active' : 'Closed'}</span>`}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : `<div class="panel-body">${empty('No workspace requests', 'Public applications appear here after the website form is submitted. Approving one creates an onboarding tenant and a single-use invitation.', 'inbox')}</div>`}
+    </section>
+
+    <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Registered businesses</h2><span class="panel-meta">${businesses.length} rows · cross-tenant admin view</span></div>
       <div class="table-wrap"><table class="data">
         <thead><tr><th>Business</th><th>Industry</th><th>Status</th><th class="num">Users</th><th class="num">Agents</th><th class="num">Tasks</th><th class="num">Tokens</th><th class="actions">Control</th></tr></thead>
         <tbody>${businesses.map((business) => `<tr>
           <td class="primary">${esc(business.name)}<span class="task-sub">${esc(business.slug)}</span></td>
           <td>${esc(business.industry)}</td>
-          <td><span class="status-line">${statusDot(business.status === 'active' ? 'active' : 'inactive')}${esc(business.status)}</span></td>
+          <td><span class="status-line">${statusDot(business.status === 'active' ? 'active' : business.status)}${esc(business.status)}</span></td>
           <td class="num">${number(business.users)}</td>
           <td class="num">${number(business.agents)}</td>
           <td class="num">${number(business.tasks)}</td>
           <td class="num">${number(business.tokens)}</td>
-          <td class="actions"><button class="button small ${business.status === 'active' ? 'danger' : 'secondary'}" type="button" data-business-status="${business.status === 'active' ? 'inactive' : 'active'}" data-business="${esc(business.id)}">${business.status === 'active' ? 'Deactivate' : 'Activate'}</button></td>
+          <td class="actions"><div class="row-actions"><button class="button small secondary" type="button" data-business-open="${esc(business.id)}">Open</button><button class="button small ${business.status === 'active' ? 'danger' : 'secondary'}" type="button" data-business-status="${business.status === 'active' ? 'inactive' : 'active'}" data-business="${esc(business.id)}">${business.status === 'active' ? 'Deactivate' : 'Activate'}</button></div></td>
         </tr>`).join('')}</tbody>
       </table></div>
     </section>
@@ -1652,7 +1719,7 @@ function renderPlatformPage() {
         <div class="fact-row"><span>Provider</span><strong>${esc(providerLabel(owner.ai?.provider))}</strong></div>
         <div class="fact-row"><span>Execution</span><strong>${esc(owner.ai?.executionMode || '—')}</strong></div>
         <div class="fact-row"><span>Configured</span><strong>${owner.ai?.configured ? 'yes' : 'no'}</strong></div>
-      </div><p class="section-note" style="margin-top:12px">This surface is hidden from customers and public visitors. Access is enforced by the platform_owner role on every request.</p></div>`)}
+      </div><p class="section-note" style="margin-top:12px">This surface is hidden from customers and public visitors. /agency/ and every platform endpoint enforce the platform_owner role server-side.</p></div>`)}
     </div>`;
 }
 
@@ -1864,65 +1931,170 @@ async function setBusinessStatus(id, status) {
 async function submitAuth(event) {
   event.preventDefault();
   if (state.busy) return;
-  const register = state.authMode === 'register';
   const email = $('#auth-email').value.trim();
   const password = $('#auth-password').value;
-  const name = $('#auth-name').value.trim();
-  const businessName = $('#auth-business').value.trim();
   const error = $('#auth-error');
   const fail = (message) => { error.textContent = message; error.hidden = false; };
   error.hidden = true;
   if (!email) return fail('Add your email address.');
   if (!password) return fail('Add your password.');
-  if (register && password.length < 12) return fail('Use at least 12 characters for the password.');
-  if (register && !name) return fail('Add your name.');
-  if (register && !businessName) return fail('Add the business name.');
-  const payload = register
-    ? { email, password, name, businessName, industry: $('#auth-industry').value }
-    : { email, password };
   state.busy = true;
   const button = $('#auth-submit');
   button.disabled = true;
-  button.textContent = register ? 'Creating workspace…' : 'Signing in…';
+  button.textContent = 'Signing in…';
   try {
-    const me = await api(register ? '/api/auth/register' : '/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+    const me = await api('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email, password })
+    });
     state.me = me;
-    if (!me.activeBusiness) showOnboarding();
-    else await loadWorkspace();
+    if (!me.activeBusiness) {
+      if (me.user?.platformRole === 'platform_owner') await loadPlatformWorkspace();
+      else showNoWorkspace();
+    } else {
+      await loadWorkspace();
+    }
   } catch (err) {
     fail(err.message);
   } finally {
     state.busy = false;
     button.disabled = false;
-    button.textContent = register ? 'Create workspace' : 'Sign in';
+    button.textContent = 'Sign in';
   }
 }
 
-async function submitOnboard(event) {
+async function submitInvite(event) {
   event.preventDefault();
-  const button = $('#onboard-submit');
-  const error = $('#onboard-error');
-  const businessName = $('#onboard-business').value.trim();
+  const button = $('#invite-submit');
+  const error = $('#invite-error');
+  const name = $('#invite-name').value.trim();
+  const password = $('#invite-password').value;
+  const confirm = $('#invite-password-confirm').value;
+  const fail = (message) => { error.textContent = message; error.hidden = false; };
   error.hidden = true;
-  if (!businessName) {
-    error.textContent = 'Add the business name.';
-    error.hidden = false;
-    return;
-  }
+  if (!name) return fail('Add your name.');
+  if (password.length < 12) return fail('Use at least 12 characters for the password.');
+  if (password !== confirm) return fail('The two passwords do not match.');
+  if (!state.inviteToken) return fail('This invitation link is not valid. Request a new invitation.');
   button.disabled = true;
+  button.textContent = 'Activating…';
   try {
-    await api('/api/business/onboard', {
+    const me = await api('/api/public/invitation/accept', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
-      body: JSON.stringify({ businessName, industry: $('#onboard-industry').value })
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: state.inviteToken, name, password })
     });
-    state.me = await api('/api/auth/me');
+    state.me = me;
+    history.replaceState(null, '', '#command');
     await loadWorkspace();
   } catch (err) {
-    error.textContent = err.message;
-    error.hidden = false;
+    fail(err.message);
   } finally {
     button.disabled = false;
+    button.textContent = 'Activate workspace';
+  }
+}
+
+async function reviewRequest(id, decision) {
+  let note = '';
+  if (decision === 'reject') {
+    const input = window.prompt('Reason for rejection (optional):');
+    if (input === null) return;
+    note = input;
+  }
+  const buttons = $$(`[data-request="${id}"][data-request-decision]`);
+  buttons.forEach((button) => { button.disabled = true; });
+  try {
+    const result = await api(`/api/owner/requests/${encodeURIComponent(id)}/review`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ decision, note })
+    });
+    if (decision === 'approve' && result.invitation) {
+      if (state.me?.activeBusiness) await loadWorkspace();
+      else await loadPlatformWorkspace();
+      openInspector(`
+        <p class="detail-kicker">Workspace approved</p>
+        <div class="detail-head"><span class="glyph">${icon('check')}</span><div><h2 id="inspector-title">${esc(result.invitation.businessName)}</h2><p>${esc(result.invitation.email)}</p></div></div>
+        <p class="detail-copy">The tenant is in onboarding. Send this single-use setup link to the contact email. It expires ${esc(date(result.invitation.expiresAt))} and cannot be shown again.</p>
+        <section class="detail-section"><h3>Invitation link</h3><pre class="code-block">${esc(result.invitation.url)}</pre>
+          <div class="detail-actions"><button class="button primary" type="button" data-copy-invite="${esc(result.invitation.url)}">Copy link</button><a class="button ghost" href="${esc(result.invitation.url)}" target="_blank" rel="noopener">Open setup</a></div>
+        </section>
+        <div>${notice('The workspace becomes active only after the invitation is accepted. No customer account exists yet.', '', 'lock')}</div>
+      `);
+      toast('Workspace approved. Send the setup link.');
+    } else {
+      if (state.me?.activeBusiness) await loadWorkspace();
+      else await loadPlatformWorkspace();
+      toast('Request rejected.');
+    }
+  } catch (error) {
+    buttons.forEach((button) => { button.disabled = false; });
+    toast(error.message);
+  }
+}
+
+async function copyInvitation(url) {
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('Invitation link copied.');
+  } catch {
+    toast('Copy the link from the inspector.');
+  }
+}
+
+async function openBusiness(id) {
+  try {
+    const detail = await api(`/api/owner/businesses/${encodeURIComponent(id)}`);
+    const business = detail.business;
+    const agents = detail.agents || [];
+    const tasks = detail.tasks || [];
+    const members = detail.members || [];
+    openInspector(`
+      <p class="detail-kicker">Cross-tenant admin view</p>
+      <div class="detail-head"><span class="glyph">${icon('businesses')}</span><div><h2 id="inspector-title">${esc(business.name)}</h2><p>${esc(business.industry)} · ${esc(business.status)} · ${esc(business.slug)}</p></div></div>
+      <section class="detail-section"><h3>Tenant</h3><div class="detail-grid">
+        <div class="detail-field"><span>Status</span><strong>${statusDot(business.status === 'active' ? 'active' : business.status)}${esc(business.status)}</strong></div>
+        <div class="detail-field"><span>Created</span><strong>${esc(date(business.createdAt))}</strong></div>
+        <div class="detail-field"><span>Members</span><strong>${number(members.length)}</strong></div>
+        <div class="detail-field"><span>Agents</span><strong>${number(agents.length)}</strong></div>
+      </div></section>
+      <section class="detail-section"><h3>Agents</h3><div class="detail-list">${agents.map((agent) => `<div class="detail-list-row owner-agent-row"><span>${esc(agent.name)} <small>${esc(agent.agent_key)}</small></span><span class="row-actions"><b>${agent.enabled ? 'enabled' : 'paused'}</b><button class="button small ghost" type="button" data-owner-agent="${esc(agent.id)}" data-owner-business="${esc(business.id)}" data-owner-enabled="${agent.enabled ? 'false' : 'true'}">${agent.enabled ? 'Pause' : 'Enable'}</button></span></div>`).join('') || '<div class="small-empty">No agent rows.</div>'}</div></section>
+      <section class="detail-section"><h3>Members</h3><div class="detail-list">${members.map((member) => `<div class="detail-list-row"><span>${esc(member.name)} <small>${esc(member.email)}</small></span><b>${esc(member.role)}</b></div>`).join('') || '<div class="small-empty">No members yet.</div>'}</div></section>
+      <section class="detail-section"><h3>Newest tasks</h3><div class="detail-list">${tasks.slice(0, 8).map((task) => `<div class="detail-list-row"><span>${esc(task.title)} <small>${esc(statusMeta(task.status).label)}</small></span><span class="row-actions">${task.status === 'needs_approval' ? `<button class="button small primary" type="button" data-owner-task-decision="approve" data-owner-task="${esc(task.id)}" data-owner-business="${esc(business.id)}">Approve</button><button class="button small ghost" type="button" data-owner-task-decision="reject" data-owner-task="${esc(task.id)}" data-owner-business="${esc(business.id)}">Reject</button>` : `<b>${esc(statusMeta(task.status).label)}</b>`}</span></div>`).join('') || '<div class="small-empty">No tasks stored.</div>'}</div></section>
+      <div>${notice('Platform administrators can inspect a tenant, pause or enable agents and decide approval-gated tasks. Customer work is changed only through these audited controls.', '', 'lock')}</div>
+    `);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function decideOwnerTask(businessId, taskId, decision) {
+  try {
+    await api(`/api/owner/businesses/${encodeURIComponent(businessId)}/tasks/${encodeURIComponent(taskId)}/decision`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ decision })
+    });
+    toast(decision === 'approve' ? 'Task approved.' : 'Task rejected.');
+    await openBusiness(businessId);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function setOwnerAgent(businessId, agentId, enabled) {
+  try {
+    await api(`/api/owner/businesses/${encodeURIComponent(businessId)}/agents/${encodeURIComponent(agentId)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ enabled })
+    });
+    toast(enabled ? 'Agent enabled.' : 'Agent paused.');
+    await openBusiness(businessId);
+  } catch (error) {
+    toast(error.message);
   }
 }
 
@@ -1934,7 +2106,7 @@ async function signOut() {
   state.counted = new Set();
   state.lastSync = null;
   closeInspector();
-  showAuth('login');
+  showAuth();
 }
 
 async function refresh() {
@@ -1966,12 +2138,11 @@ function init() {
   $('#close-inspector').innerHTML = icon('close');
   $('#signout').innerHTML = icon('logout');
   $('#refresh').innerHTML = `${icon('refresh')} Refresh`;
-  setAuthMode('login');
+  setAuthMode();
 
-  $$('.segment').forEach((tab) => tab.addEventListener('click', () => setAuthMode(tab.dataset.authMode)));
   $('#auth-form').addEventListener('submit', submitAuth);
-  $('#onboard-form').addEventListener('submit', submitOnboard);
-  $('#onboard-signout').addEventListener('click', signOut);
+  $('#invite-form').addEventListener('submit', submitInvite);
+  $('#no-workspace-signout').addEventListener('click', signOut);
   $('#open-nav').addEventListener('click', openNav);
   $('#close-nav').addEventListener('click', () => closeNav());
   $('#nav-scrim').addEventListener('click', () => closeNav());
@@ -2000,7 +2171,17 @@ function init() {
       return;
     }
     const businessStatus = target.closest('[data-business-status]');
-    if (businessStatus) { event.preventDefault(); setBusinessStatus(businessStatus.dataset.business, businessStatus.dataset.businessStatus); }
+    if (businessStatus) { event.preventDefault(); setBusinessStatus(businessStatus.dataset.business, businessStatus.dataset.businessStatus); return; }
+    const requestDecision = target.closest('[data-request-decision]');
+    if (requestDecision) { event.preventDefault(); reviewRequest(requestDecision.dataset.request, requestDecision.dataset.requestDecision); return; }
+    const copyInvite = target.closest('[data-copy-invite]');
+    if (copyInvite) { event.preventDefault(); copyInvitation(copyInvite.dataset.copyInvite); return; }
+    const businessOpen = target.closest('[data-business-open]');
+    if (businessOpen) { event.preventDefault(); openBusiness(businessOpen.dataset.businessOpen); return; }
+    const ownerAgent = target.closest('[data-owner-agent]');
+    if (ownerAgent) { event.preventDefault(); setOwnerAgent(ownerAgent.dataset.ownerBusiness, ownerAgent.dataset.ownerAgent, ownerAgent.dataset.ownerEnabled === 'true'); return; }
+    const ownerTask = target.closest('[data-owner-task-decision]');
+    if (ownerTask) { event.preventDefault(); decideOwnerTask(ownerTask.dataset.ownerBusiness, ownerTask.dataset.ownerTask, ownerTask.dataset.ownerTaskDecision); return; }
   });
 
   $('#view').addEventListener('submit', (event) => {
@@ -2021,6 +2202,12 @@ function init() {
   });
 
   window.addEventListener('hashchange', () => {
+    const inviteMatch = /(?:^|[#&?])invite=([A-Za-z0-9_-]{20,200})/.exec(location.hash);
+    if (inviteMatch) {
+      closeNav({ restoreFocus: false });
+      openInvitation(inviteMatch[1]);
+      return;
+    }
     renderPage();
     closeNav({ restoreFocus: false });
   });

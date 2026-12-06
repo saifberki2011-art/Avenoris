@@ -5,20 +5,25 @@
  * client and runs the real Worker with an in-memory SQLite D1 adapter so the
  * product can be exercised without credentials or external services.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import worker from "./worker.js";
 import { LocalD1 } from "./tenant/local-d1.mjs";
+import { TenantStore } from "./tenant/store.js";
+import { hashPassword, randomToken, SESSION_TTL_SECONDS, sha256 } from "./tenant/auth.js";
 
 const port = Number(process.env.PORT) || 8787;
 const origin = process.env.APP_ORIGIN || `http://127.0.0.1:${port}`;
 
 const db = new LocalD1();
-const migration = fileURLToPath(new URL("./db/migrations/0001_multitenant.sql", import.meta.url));
-db.exec(readFileSync(migration, "utf8"));
+const migrationsDir = fileURLToPath(new URL("./db/migrations/", import.meta.url));
+for (const file of readdirSync(migrationsDir).filter((name) => name.endsWith(".sql")).sort()) {
+  db.exec(readFileSync(`${migrationsDir}${file}`, "utf8"));
+}
 
 const docsPath = fileURLToPath(new URL("../docs/AVENORIS-BACKEND-API.md", import.meta.url));
 const dashboardPath = fileURLToPath(new URL("./dev-dashboard.html", import.meta.url));
+const publicPath = fileURLToPath(new URL("./public/index.html", import.meta.url));
 const osPath = fileURLToPath(new URL("./os/index.html", import.meta.url));
 const osDir = fileURLToPath(new URL("./os/", import.meta.url));
 const osAssets = new Map([
@@ -41,6 +46,89 @@ const server = Bun.serve({
   port,
   async fetch(request) {
     const url = new URL(request.url);
+
+    // Local-only tenant bootstrap for the inspection dashboard. This route is
+    // defined by the dev harness only and is never part of the Worker bundle.
+    if (request.method === "POST" && url.pathname === "/__dev/workspace") {
+      const originHeader = request.headers.get("origin");
+      if (originHeader && originHeader !== origin) {
+        return Response.json({ ok: false, error: { message: "Origin rejected." } }, { status: 403 });
+      }
+      const body = await request.json().catch(() => null);
+      const email = String(body?.email || "").trim().toLowerCase();
+      const name = String(body?.name || "").trim();
+      const password = String(body?.password || "");
+      const businessName = String(body?.businessName || "").trim();
+      const industry = String(body?.industry || "Other");
+      if (!email || !name || password.length < 12 || !businessName) {
+        return Response.json(
+          { ok: false, error: { message: "A name, email, 12+ character password and business name are required." } },
+          { status: 400 },
+        );
+      }
+      const store = new TenantStore(db);
+      if (await store.findUserByEmail(email)) {
+        return Response.json(
+          { ok: false, error: { message: "This local email already exists." } },
+          { status: 409 },
+        );
+      }
+      const userId = crypto.randomUUID();
+      const businessId = crypto.randomUUID();
+      const token = randomToken(32);
+      const csrf = randomToken(32);
+      const tokenHash = await sha256(token);
+      const now = new Date().toISOString();
+      const slug = `${businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40)}-${businessId.slice(0, 8)}`;
+      await store.createAccount({
+        userId,
+        email,
+        displayName: name,
+        passwordHash: await hashPassword(password),
+        businessId,
+        businessName,
+        businessSlug: slug,
+        industry,
+        membershipId: crypto.randomUUID(),
+        now,
+        tokenHash,
+        csrfToken: csrf,
+        expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString(),
+        agentIds: Array.from({ length: 7 }, () => crypto.randomUUID()),
+      });
+      const me = await worker.fetch(
+        new Request(`${origin}/api/auth/me`, {
+          headers: { cookie: `__Host-avenoris_session=${token}` },
+        }),
+        env,
+      );
+      const payload = await me.text();
+      return new Response(payload, {
+        status: 201,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "set-cookie": `__Host-avenoris_session=${token}; Max-Age=${SESSION_TTL_SECONDS}; Path=/; HttpOnly; Secure; SameSite=Lax`,
+        },
+      });
+    }
+
+    if (request.method === "POST" && url.pathname === "/__dev/promote") {
+      const body = await request.json().catch(() => null);
+      const email = String(body?.email || "").trim().toLowerCase();
+      const store = new TenantStore(db);
+      const user = await store.findUserByEmail(email);
+      if (!user) {
+        return Response.json(
+          { ok: false, error: { message: "No local account with that email." } },
+          { status: 404 },
+        );
+      }
+      db.prepare("UPDATE users SET platform_role = 'platform_owner' WHERE id = ?")
+        .bind(user.id)
+        .run();
+      return Response.json({ ok: true });
+    }
 
     if (request.method === "GET" && url.pathname === "/docs/AVENORIS-BACKEND-API.md") {
       return new Response(Bun.file(docsPath), {
@@ -85,8 +173,24 @@ const server = Bun.serve({
       });
     }
 
-    if (request.method === "GET" && url.pathname === "/") {
-      return Response.redirect(new URL("/dashboard", url).toString(), 302);
+    if (
+      url.pathname === "/app" ||
+      url.pathname === "/app/" ||
+      url.pathname === "/agency" ||
+      url.pathname === "/agency/" ||
+      url.pathname === "/login" ||
+      url.pathname === "/login/"
+    ) {
+      return worker.fetch(request, env);
+    }
+
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+      return new Response(Bun.file(publicPath), {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
     }
 
     if (url.pathname.startsWith("/api/")) {
@@ -107,7 +211,9 @@ const server = Bun.serve({
 });
 
 console.log(`Avenoris backend listening on ${server.url}`);
+console.log(`Website: ${origin}/`);
 console.log(`OS: ${origin}/os`);
+console.log(`Agency gate: ${origin}/agency`);
 console.log(`Dashboard: ${origin}/dashboard`);
 console.log(`Health: ${origin}/api/health`);
 console.log(`API contract: ${origin}/docs/AVENORIS-BACKEND-API.md`);

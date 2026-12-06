@@ -288,8 +288,11 @@ try {
   const unknown = await request("/api/ai/unknown");
   assert(unknown.status === 404, "unknown AI routes return 404");
 
-  const removedFrontend = await request("/app");
-  assert(removedFrontend.status === 404, "the removed frontend is not served by the backend");
+  const appGate = await request("/app");
+  assert(
+    appGate.status === 302 && appGate.headers.get("location") === "/login/",
+    "anonymous /app/ is redirected to the sign-in route",
+  );
   const health = await request("/api/health");
   const healthJson = await health.json();
   assert(

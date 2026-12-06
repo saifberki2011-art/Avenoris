@@ -4,6 +4,8 @@
    ============================================================ */
 
 import { handleTenantRequest } from "./tenant/routes.js";
+import { sessionTokenFromRequest, sha256 } from "./tenant/auth.js";
+import { TenantStore } from "./tenant/store.js";
 
 const DEFAULT_PROVIDER = "cloudflare-workers-ai";
 const DEFAULT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -1100,6 +1102,83 @@ async function handleAiRequest(request, env) {
   return null;
 }
 
+function surfaceRedirect(location) {
+  return new Response(null, {
+    status: 302,
+    headers: { location, "cache-control": "no-store" },
+  });
+}
+
+function surfaceMessage(status, title, message, link = "/login/") {
+  return new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} · Avenoris</title><style>body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#f4f2ee;color:#20201e;font:16px/1.5 system-ui,sans-serif}.card{max-width:440px;padding:32px;border:1px solid #dcd7cd;border-radius:14px;background:#fff}h1{margin:0 0 8px;font-size:24px}p{margin:0 0 20px;color:#625e56}a{color:#a8431e}</style></head><body><main class="card"><h1>${title}</h1><p>${message}</p><a href="${link}">Continue to sign in</a></main></body></html>`,
+    {
+      status,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+      },
+    },
+  );
+}
+
+async function surfaceSession(request, env) {
+  if (!env?.DB) return null;
+  const token = sessionTokenFromRequest(request);
+  if (!token) return null;
+  const store = new TenantStore(env.DB);
+  return store.getSession(await sha256(token));
+}
+
+// Server-side gates for the two private surfaces. The static app shell is not
+// an authorization boundary; these routes refuse direct entry before the
+// client can render anything.
+async function handleSurfaceRequest(request, env) {
+  if (request.method !== "GET" && request.method !== "HEAD") return null;
+  const url = new URL(request.url);
+  const path = url.pathname;
+
+  if (path === "/login" || path === "/login/") {
+    return surfaceRedirect("/os/#login");
+  }
+
+  if (path === "/app" || path === "/app/") {
+    const session = await surfaceSession(request, env);
+    if (!session) return surfaceRedirect("/login/");
+    const target = session.active_business_id
+      ? "/os/#command"
+      : session.platform_role === "platform_owner"
+        ? "/os/#platform"
+        : "/os/#no-workspace";
+    return surfaceRedirect(target);
+  }
+
+  if (path === "/agency" || path === "/agency/") {
+    const session = await surfaceSession(request, env);
+    if (!session) {
+      return surfaceMessage(
+        401,
+        "Sign in required",
+        "The Avenoris Agency Center is private. Sign in with an authorized platform administrator account to continue.",
+      );
+    }
+    if (session.platform_role !== "platform_owner") {
+      return surfaceMessage(
+        403,
+        "Agency access denied",
+        "This account is a customer workspace. The private Agency Center is available only to authorized Avenoris platform administrators.",
+        "/app/",
+      );
+    }
+    return surfaceRedirect("/os/#platform");
+  }
+
+  if (path === "/os") return surfaceRedirect("/os/");
+  return null;
+}
+
 function serviceDescriptor() {
   return {
     ok: true,
@@ -1138,6 +1217,9 @@ function handleServiceRequest(request, env) {
 
 export default {
   async fetch(request, env) {
+    const surfaceResponse = await handleSurfaceRequest(request, env);
+    if (surfaceResponse) return surfaceResponse;
+
     const serviceResponse = handleServiceRequest(request, env);
     if (serviceResponse) return serviceResponse;
 

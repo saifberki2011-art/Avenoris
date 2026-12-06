@@ -1,9 +1,15 @@
 # Avenoris
 
-Avenoris is an AI Operating System for a business workspace. This repository
-contains the complete product surface: the same-origin Avenoris OS client and the
-multi-tenant API Worker that owns authentication, tenancy, agents, tasks,
-approvals, AI execution, D1 persistence and the read-only Bot City projection.
+Avenoris is an AI agency platform with three separate surfaces:
+
+- a **public website** where businesses discover the services and submit a
+  workspace request,
+- an **isolated customer workspace** for each approved business, and
+- a **private Agency Center** for platform administrators only.
+
+This repository contains all three surfaces and the multi-tenant API Worker
+that owns authentication, gated onboarding, tenancy, agents, tasks, approvals,
+AI execution, D1 persistence and the read-only Bot City projection.
 
 The product client lives in [`deploy/os/`](deploy/os/). It is a dependency-free
 vanilla HTML/CSS/JavaScript application with self-hosted Geist and Geist Mono
@@ -25,20 +31,43 @@ remains available only in the backup described below.
   Scheduling, with server-side roles, capabilities, permissions, system prompts
   and approval policies.
 - Task creation, execution, status history, approval gates and failure closure.
+- Gated onboarding: a public request creates no account or workspace; a
+  platform owner approves it, and a single-use invitation activates the tenant
+  and creates the customer owner account.
 - Session authentication, PBKDF2 password hashing, `__Host-` cookies, CSRF,
   exact-origin checks, rate limits, platform/business roles and tenant isolation.
-- D1 schema and migration for users, businesses, memberships, sessions, agents,
-  tasks, activities, workflows, integrations, AI usage and audit logs.
+- D1 schema and migrations for users, businesses, memberships, sessions, agents,
+  tasks, activities, workflows, integrations, AI usage, audit logs, workspace
+  requests and invitations.
 - Worker routes, owner administration and the legacy operator-only AI surface.
 - A read-only `/api/business/bot-city` projection based on real stored agent and
   task data. It does not invent movement, conversations, progress or activity.
 
-## Product client
+## Surfaces
 
-Routes: Mission control, Agent center, Bot City, Departments, Task center,
-Approvals, Workflows, Integrations, AI engine, Usage and costs, Analytics,
-Activity, Team, Settings, Shared memory, and the platform-owner-only Agency
-center.
+- `/` — public website: Home, Services, How it works, Contact / Apply, customer
+  login. The application form posts to `POST /api/public/workspace-requests`.
+- `/app/` — customer entry. The Worker redirects anonymous visitors to
+  `/login/` and signed-in customers to `/os/#command`.
+- `/os/` — the authenticated product client: Mission control, Agent center, Bot
+  City, Departments, Task center, Approvals, Workflows, Integrations, AI engine,
+  Usage and costs, Analytics, Activity, Team, Settings, Shared memory, and the
+  platform-owner-only Agency center.
+- `/agency/` — Worker-gated Agency Center entry. Anonymous `401`, customer `403`,
+  platform owner `302` to `/os/#platform`.
+
+## Customer onboarding
+
+1. A business submits the public application form.
+2. The request is stored as `pending`; no account or tenant is created.
+3. A platform owner reviews it in the Agency Center.
+4. Approval creates an `onboarding` tenant, seven agents and a single-use
+   invitation (token hash only).
+5. The customer opens the invitation, sets a password and becomes the business
+   owner. The tenant becomes `active`.
+
+Direct `POST /api/business/onboard` is disabled with `410 ONBOARDING_DISABLED`.
+Registration creates an account only and refuses to provision a workspace.
 
 The client renders only backend data. It distinguishes configured from
 unconfigured AI, verified from unverified integration rows, and real task
@@ -55,26 +84,32 @@ PORT=8787 bun run dev
 ```
 
 The server listens on `http://127.0.0.1:8787` and uses an **in-memory** SQLite D1
-adapter with the real migration applied. Data disappears when it stops. It
-prints:
+adapter with every migration applied. Data disappears when it stops. It prints:
 
-- `http://127.0.0.1:8787/os/` — the product client (register a local workspace)
+- `http://127.0.0.1:8787/` — the public website and workspace request form
+- `http://127.0.0.1:8787/app/` — customer entry (login redirect)
+- `http://127.0.0.1:8787/agency/` — platform-owner-only Agency Center gate
+- `http://127.0.0.1:8787/os/` — the customer workspace and Agency Center client
 - `http://127.0.0.1:8787/dashboard` — local inspection dashboard (create a
-  fresh in-memory workspace; **Owner data** shows and downloads every record the
-  session can read as JSON, without passwords, sessions, CSRF tokens or provider
-  secrets)
+  fresh in-memory workspace through the internal store; **Owner data** shows and
+  downloads every record the session can read as JSON, without passwords,
+  sessions, CSRF tokens or provider secrets)
 - `http://127.0.0.1:8787/api/health` — runtime status
 - `http://127.0.0.1:8787/api/ai/status` — provider/model/agent diagnostics
 - `http://127.0.0.1:8787/docs/AVENORIS-BACKEND-API.md` — the API contract
 
-No external AI provider is called and no AI key is required. The local harness
-is a developer environment; `/os/` is the product client and `/dashboard` is a
-local inspection tool. Neither is a deployment target.
+The local harness does not seed a platform owner. To exercise the Agency Center
+locally, register an account, promote it in the in-memory database with
+`UPDATE users SET platform_role = 'platform_owner'`, and sign in. `/dashboard`
+is a local inspection tool, not a deployment surface.
+
+No external AI provider is called and no AI key is required.
 
 ## Verification
 
 ```bash
-bun run check:tenant    # 124 tenant, auth, approval, Bot City and isolation checks
+bun run check:onboarding # public request, approval, invitation, surface and isolation checks
+bun run check:tenant    # 115 tenant, auth, approval, Bot City and isolation checks
 bun run check:ai        # AI engine, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
 bun run build           # bundles the backend Worker graph to build/worker.js
@@ -99,6 +134,7 @@ bun deploy/check-live.mjs https://your-backend.example
 
 ```
 deploy/
+  public/                   public website and workspace request form
   os/                       Avenoris OS client (index.html, app.css, app.js, fonts)
   worker.js                 Worker entry, AI Engine, seven agent definitions
   tenant/auth.js            sessions, PBKDF2, CSRF, origin and validation
@@ -107,7 +143,8 @@ deploy/
   tenant/store.js           tenant-scoped D1 access layer
   tenant/local-d1.mjs       shared local SQLite D1 adapter (dev/tests only)
   empty-assets/             legacy sentinel, no longer used by the manifest
-  db/migrations/            preserved D1 schema
+  db/migrations/            0001 schema + 0002 gated onboarding
+  check-onboarding.mjs      end-to-end onboarding and access-boundary checks
   check-tenant.mjs          tenant/auth/API integration checks
   check-ai.mjs              AI Engine checks
   check-backend.mjs         backend integrity/typecheck
@@ -126,8 +163,12 @@ sites.manifest.json         points at build/deploy after `bun run build:deploy`
 
 ## Security boundaries
 
+- A public workspace request is inert. Approval creates an onboarding tenant
+  plus a single-use invitation; the customer account exists only after setup.
 - The active tenant comes from the server session's `active_business_id`, never
   from a frontend-supplied business ID.
+- `/app/` and `/agency/` are Worker-owned routes; the static `/os/` shell is not
+  an authorization boundary.
 - Session cookies are HttpOnly/Secure/SameSite=Lax; only hashes are stored.
 - Mutations require CSRF and an exact `APP_ORIGIN`.
 - AI provider credentials, D1 access and system prompts remain server-side.

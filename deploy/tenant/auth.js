@@ -163,6 +163,21 @@ export function validateBusinessName(value) {
   return name.length >= 2 && name.length <= 100 ? name : "";
 }
 
+export const INVITATION_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+export function validateAutomationGoal(value) {
+  if (typeof value !== "string") return "";
+  const goal = value.trim().replace(/\s+/g, " ");
+  return goal.length >= 10 && goal.length <= 1200 ? goal : "";
+}
+
+export function validateNotes(value) {
+  if (value === undefined || value === null || value === "") return "";
+  if (typeof value !== "string") return "";
+  const notes = value.trim();
+  return notes.length <= 1200 ? notes : "";
+}
+
 export const INDUSTRIES = Object.freeze([
   "Barbershops & Salons",
   "Healthcare",
@@ -212,6 +227,10 @@ export async function readJson(request, maxBytes = 16 * 1024) {
   } catch {
     throw new TenantError("INVALID_JSON", "The request body is not valid JSON.", 400);
   }
+}
+
+export function invitationExpiry() {
+  return new Date(Date.now() + INVITATION_TTL_SECONDS * 1000).toISOString();
 }
 
 export function requireSameOrigin(request, env) {

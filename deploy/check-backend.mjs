@@ -19,8 +19,11 @@ const required = [
   "deploy/tenant/store.js",
   "deploy/tenant/bot-city.js",
   "deploy/db/migrations/0001_multitenant.sql",
+  "deploy/db/migrations/0002_onboarding.sql",
+  "deploy/public/index.html",
   "deploy/check-ai.mjs",
   "deploy/check-tenant.mjs",
+  "deploy/check-onboarding.mjs",
   "deploy/check-dashboard.mjs",
   "deploy/dev-dashboard.html",
   "docs/AVENORIS-BACKEND-API.md",
@@ -54,6 +57,16 @@ for (const table of [
 ]) {
   ok(migration.includes(`CREATE TABLE IF NOT EXISTS ${table}`), `schema preserves ${table}`);
 }
+const onboardingMigration = readFileSync(
+  join(root, "deploy/db/migrations/0002_onboarding.sql"),
+  "utf8",
+);
+for (const table of ["workspace_requests", "invitations"]) {
+  ok(
+    onboardingMigration.includes(`CREATE TABLE IF NOT EXISTS ${table}`),
+    `onboarding schema defines ${table}`,
+  );
+}
 
 const store = readFileSync(join(root, "deploy/tenant/store.js"), "utf8");
 for (const key of ["research", "assistant", "sales", "operations", "developer", "support", "scheduling"]) {
@@ -67,6 +80,10 @@ for (const path of [
   "/api/auth/logout",
   "/api/auth/me",
   "/api/auth/switch-business",
+  "/api/public/workspace-requests",
+  "/api/public/invitation",
+  "/api/public/invitation/accept",
+  "/api/owner/requests",
   "/api/business/onboard",
   "/api/business/overview",
   "/api/business/team",
@@ -113,6 +130,8 @@ ok(
 );
 ok((worker.match(/systemPrompt:/g) ?? []).length === 7, "Worker defines all seven agent system prompts");
 const manifest = JSON.parse(readFileSync(join(root, "sites.manifest.json"), "utf8"));
+const publicDir = join(root, "deploy/public");
+ok(existsSync(join(publicDir, "index.html")), "public website entry exists");
 const frontendDir = join(root, "deploy/os");
 const requiredFrontendFiles = [
   "index.html",

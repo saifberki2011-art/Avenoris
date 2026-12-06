@@ -39,29 +39,17 @@
         <h1 id="auth-title">Sign in to Avenoris</h1>
         <p id="auth-sub" class="auth-sub">One operating surface for the agents, the work and the decisions that need a human.</p>
 
-        <div class="segmented" role="tablist" aria-label="Access mode">
-          <button class="segment active" data-auth-mode="login" type="button" role="tab" aria-selected="true">Sign in</button>
-          <button class="segment" data-auth-mode="register" type="button" role="tab" aria-selected="false">Create workspace</button>
-        </div>
-
         <form id="auth-form" class="form-stack" novalidate>
-          <div id="name-field" class="field" hidden><label for="auth-name">Your name</label><input id="auth-name" autocomplete="name" placeholder="Operator name"></div>
           <div class="field"><label for="auth-email">Email</label><input id="auth-email" type="email" autocomplete="email" placeholder="you@company.com" required></div>
           <div class="field">
             <label for="auth-password">Password</label>
-            <input id="auth-password" type="password" autocomplete="current-password" placeholder="12 characters or more" minlength="12" required>
-          </div>
-          <div id="business-field" class="field" hidden><label for="auth-business">Business name</label><input id="auth-business" placeholder="Your company"></div>
-          <div id="industry-field" class="field" hidden>
-            <label for="auth-industry">Industry</label>
-            <select id="auth-industry">
-              <option>Barbershops &amp; Salons</option><option>Healthcare</option><option>Construction</option><option>Real Estate</option><option>E-commerce</option><option>Logistics</option><option>Professional Services</option><option selected>Other</option>
-            </select>
+            <input id="auth-password" type="password" autocomplete="current-password" placeholder="Your password" required>
           </div>
           <button id="auth-submit" class="button primary wide" type="submit">Sign in</button>
           <p id="auth-error" class="form-error" role="alert" hidden></p>
         </form>
 
+        <p class="auth-switch">Need a workspace? <a href="/#apply">Request one from Avenoris</a>. Access is granted after review.</p>
         <p class="auth-foot"><span class="status-dot" aria-hidden="true"></span>HttpOnly session cookie · CSRF protected · tenant isolated</p>
       </div>
 
@@ -92,24 +80,40 @@
     </div>
   </section>
 
-  <section id="onboarding-view" class="onboarding" aria-labelledby="onboard-title" hidden>
+  <section id="invite-view" class="onboarding" aria-labelledby="invite-title" hidden>
     <div class="onboarding-panel">
       <span class="brand">
         <span class="brand-mark" aria-hidden="true">A</span>
         <span class="brand-text"><strong>Avenoris</strong><span>AI operating system</span></span>
       </span>
-      <p class="eyebrow">Workspace setup</p>
-      <h1 id="onboard-title">Create the workspace</h1>
-      <p class="auth-sub">Your account is active. Give the tenant its operating context. Seven specialists are provisioned with it.</p>
-      <form id="onboard-form" class="form-stack">
-        <div class="field"><label for="onboard-business">Business name</label><input id="onboard-business" placeholder="Your company" required></div>
-        <div class="field"><label for="onboard-industry">Industry</label>
-          <select id="onboard-industry"><option>Barbershops &amp; Salons</option><option>Healthcare</option><option>Construction</option><option>Real Estate</option><option>E-commerce</option><option>Logistics</option><option>Professional Services</option><option selected>Other</option></select>
-        </div>
-        <button id="onboard-submit" class="button primary wide" type="submit">Create workspace</button>
-        <p id="onboard-error" class="form-error" role="alert" hidden></p>
+      <p class="eyebrow">Private invitation</p>
+      <h1 id="invite-title">Set up your workspace</h1>
+      <p id="invite-copy" class="auth-sub">Loading the invitation…</p>
+      <form id="invite-form" class="form-stack" novalidate>
+        <div class="field"><label for="invite-name">Your name</label><input id="invite-name" autocomplete="name" placeholder="Operator name" maxlength="80" required></div>
+        <div class="field"><label for="invite-password">Choose a password</label><input id="invite-password" type="password" autocomplete="new-password" placeholder="12 characters or more" minlength="12" required></div>
+        <div class="field"><label for="invite-password-confirm">Confirm password</label><input id="invite-password-confirm" type="password" autocomplete="new-password" placeholder="Repeat the password" minlength="12" required></div>
+        <button id="invite-submit" class="button primary wide" type="submit">Activate workspace</button>
+        <p id="invite-error" class="form-error" role="alert" hidden></p>
       </form>
-      <button id="onboard-signout" class="button quiet" type="button">Sign out</button>
+      <p class="auth-foot">Already have an account with this email? Use its existing password above. This link can be used once.</p>
+    </div>
+  </section>
+
+  <section id="no-workspace-view" class="onboarding" aria-labelledby="no-workspace-title" hidden>
+    <div class="onboarding-panel">
+      <span class="brand">
+        <span class="brand-mark" aria-hidden="true">A</span>
+        <span class="brand-text"><strong>Avenoris</strong><span>AI operating system</span></span>
+      </span>
+      <p class="eyebrow">Account connected</p>
+      <h1 id="no-workspace-title">No workspace yet</h1>
+      <p class="auth-sub">This account is active, but it is not linked to a customer workspace. A workspace is created only after Avenoris approves a request and the invitation is accepted.</p>
+      <div class="form-actions">
+        <a class="button primary wide" href="/#apply">Request a workspace</a>
+        <a class="button ghost wide" href="/">Back to Avenoris</a>
+      </div>
+      <button id="no-workspace-signout" class="button quiet" type="button">Sign out</button>
     </div>
   </section>
 

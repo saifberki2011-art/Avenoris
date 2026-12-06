@@ -200,12 +200,15 @@ membership. All tenant queries include the server-derived `business_id`.
 | --- | --- | --- | --- |
 | GET | `/` | public | — |
 | GET | `/api/health` | public | — |
-| POST | `/api/auth/register` | public | — |
+| POST | `/api/auth/register` | public | account only; no workspace |
 | POST | `/api/auth/login` | public | — |
 | POST | `/api/auth/logout` | session | — |
 | GET | `/api/auth/me` | session | — |
 | POST | `/api/auth/switch-business` | session + CSRF | active membership |
-| POST | `/api/business/onboard` | session + CSRF | — |
+| POST | `/api/public/workspace-requests` | public | exact origin |
+| POST | `/api/public/invitation` | public | single-use token in body |
+| POST | `/api/public/invitation/accept` | public | single-use token |
+| POST | `/api/business/onboard` | session + CSRF | disabled (410) |
 | GET | `/api/business/overview` | session | `overview.read` |
 | GET | `/api/business/team` | session | business owner |
 | POST | `/api/business/team` | session + CSRF | `team.manage` / owner |
@@ -220,7 +223,12 @@ membership. All tenant queries include the server-derived `business_id`.
 | GET | `/api/business/ai-usage` | session | `usage.read` |
 | GET | `/api/owner/overview` | session | `platform_owner` |
 | GET | `/api/owner/audit` | session | `platform_owner` |
+| GET | `/api/owner/requests` | session | `platform_owner` |
+| POST | `/api/owner/requests/:id/review` | session + CSRF | `platform_owner` |
+| GET | `/api/owner/businesses/:id` | session | `platform_owner` |
 | PATCH | `/api/owner/businesses/:id` | session + CSRF | `platform_owner` |
+| PATCH | `/api/owner/businesses/:id/agents/:agentId` | session + CSRF | `platform_owner` |
+| POST | `/api/owner/businesses/:id/tasks/:taskId/decision` | session + CSRF | `platform_owner` |
 | GET | `/api/ai/status` | public | — |
 | POST | `/api/ai/execute` | operator bearer | legacy, opt-in only |
 
@@ -279,8 +287,10 @@ the platform serves the static client and the Worker serves the API.
 
 ### `POST /api/auth/register`
 
-Creates an account. If `businessName` or `industry` is supplied, it creates the
-first business and its seven specialist agents, and makes the account the owner.
+Creates an account only. It never creates a business, workspace, membership or
+platform role. Workspaces are provisioned through the gated onboarding flow in
+section 7. Supplying `businessName` or `industry` returns
+`WORKSPACE_REQUEST_REQUIRED` (400).
 
 **No CSRF token is required** because this creates the first session.
 
@@ -290,14 +300,13 @@ Request:
 {
   "email": "owner@example.com",
   "password": "a-long-passphrase-2026",
-  "name": "Ada Owner",
-  "businessName": "Padra Barbershop",
-  "industry": "Barbershops & Salons"
+  "name": "Ada Owner"
 }
 ```
 
-Business fields are optional. Account-only registration is documented here so
-the frontend can implement an onboarding flow:
+An account without a workspace receives `memberships: []` and
+`activeBusiness: null`. The example below shows the shape once an invitation
+has been accepted; registration itself never provisions a tenant.
 
 ```json
 {
@@ -348,8 +357,7 @@ Response `201`:
 characters. Email addresses are normalized to lowercase.
 
 Errors include `EMAIL_IN_USE` (409), `INVALID_EMAIL`, `INVALID_PASSWORD`,
-`INVALID_NAME`, `INVALID_BUSINESS_NAME`, `INVALID_INDUSTRY` and
-`RATE_LIMITED`.
+`INVALID_NAME`, `WORKSPACE_REQUEST_REQUIRED` (400) and `RATE_LIMITED`.
 
 ### `POST /api/auth/login`
 
@@ -411,84 +419,152 @@ cookie. Response:
 
 ---
 
-## 7. Onboarding
+## 7. Gated onboarding
 
-### `POST /api/business/onboard`
+A public request is inert. It creates no user, business, membership or session.
+Only a `platform_owner` can approve it, and only the resulting single-use
+invitation can activate the tenant and create the customer owner account.
 
-Requires a session, CSRF and an account with **zero memberships**.
+### `POST /api/public/workspace-requests`
+
+Public, exact-origin POST, rate limited. No CSRF token is required because no
+session exists; the exact `Origin` check and validation apply.
 
 ```json
 {
-  "businessName": "Tandartspraktijk Centrum",
-  "industry": "Healthcare",
-  "profile": {
-    "website": "https://example.test",
-    "city": "Utrecht",
-    "teamSize": "6"
-  }
+  "businessName": "Padra Barbershop",
+  "contactName": "Sam Padra",
+  "email": "sam@padra.example",
+  "businessType": "Barbershops & Salons",
+  "automationGoal": "Answer common booking questions and draft follow-ups.",
+  "notes": "Two chairs, one location."
 }
 ```
 
-Allowed `industry` values:
-
-- `Barbershops & Salons`
-- `Healthcare`
-- `Construction`
-- `Real Estate`
-- `E-commerce`
-- `Logistics`
-- `Professional Services`
-- `Other`
+`businessType` uses the same eight industry values as the rest of the API.
+`automationGoal` is 10–1200 characters; `notes` is optional and at most 1200.
 
 Response `201`:
 
 ```json
+{ "ok": true, "request": { "id": "request-uuid", "status": "pending" } }
+```
+
+One pending request per email is allowed (`REQUEST_PENDING`, 409). A rejected
+request can be followed by a new one. Validation errors:
+`INVALID_BUSINESS_NAME`, `INVALID_CONTACT`, `INVALID_EMAIL`,
+`INVALID_BUSINESS_TYPE`, `INVALID_GOAL`, `INVALID_NOTES`.
+
+### `GET /api/owner/requests`
+
+Platform owner only. Optional `?status=pending|approved|rejected|activated`.
+Returns the stored request rows with `businessName`, `contactName`, `email`,
+`businessType`, `automationGoal`, `notes`, `status`, `businessId`,
+`reviewNote`, `reviewedAt` and `createdAt`.
+
+### `POST /api/owner/requests/:id/review`
+
+Platform owner, session and CSRF.
+
+```json
+{ "decision": "approve", "note": "Fit for onboarding." }
+```
+
+`reject` closes the request and stores the optional note.
+
+`approve` atomically creates:
+
+- a `businesses` row with `status = 'onboarding'`,
+- its seven specialist agent rows,
+- one invitation row containing only a SHA-256 token hash,
+- the `approved` request state, `business_id`, reviewer and timestamp.
+
+It does **not** create a user, membership, session or active workspace.
+
+Response `201` returns the invitation URL once:
+
+```json
 {
   "ok": true,
-  "user": {
-    "id": "user-uuid",
-    "email": "owner@example.com",
-    "name": "Ada Owner",
-    "platformRole": "user"
-  },
-  "memberships": [
-    {
-      "id": "business-uuid",
-      "name": "Tandartspraktijk Centrum",
-      "slug": "tandartspraktijk-centrum-355492c7",
-      "industry": "Healthcare",
-      "status": "active",
-      "role": "owner",
-      "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
-    }
-  ],
-  "activeBusiness": {
-    "id": "business-uuid",
-    "name": "Tandartspraktijk Centrum",
-    "slug": "tandartspraktijk-centrum-355492c7",
-    "industry": "Healthcare",
-    "status": "active",
-    "role": "owner",
-    "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
-  },
-  "activeBusinessId": "business-uuid",
-  "csrfToken": "opaque-csrf-token",
-  "authMode": "session",
-  "onboardedBusiness": {
-    "id": "business-uuid",
-    "name": "Tandartspraktijk Centrum",
-    "slug": "tandartspraktijk-centrum-355492c7",
-    "industry": "Healthcare",
-    "status": "active",
-    "role": "owner",
-    "permissions": ["overview.read", "agents.read", "agents.manage", "tasks.read", "workflows.read", "activity.read", "team.manage", "settings.manage", "usage.read", "ai.execute"]
+  "request": { "id": "request-uuid", "status": "approved", "businessId": "business-uuid" },
+  "invitation": {
+    "email": "sam@padra.example",
+    "businessName": "Padra Barbershop",
+    "expiresAt": "2026-12-12T10:00:00.000Z",
+    "url": "https://app.example/os/#invite=<single-use-token>"
   }
 }
 ```
 
-Errors: `ALREADY_ONBOARDED` (409), `CSRF_REQUIRED`, validation errors. The
-business and seven agent rows are created in one D1 transaction. An account can
-own only one business (`idx_one_owned_business_per_user`).
+The URL fragment is never sent to the server. The token expires after 7 days and
+is accepted once. Approval is rejected with `REQUEST_ALREADY_REVIEWED` (409) if
+the request is no longer pending.
+
+### `POST /api/public/invitation`
+
+Public preview; the token is posted in the body, never in a query string.
+
+```json
+{ "token": "<single-use-token>" }
+```
+
+Returns only the invited business name, contact name, email and expiry. Invalid,
+used or expired tokens return `INVITATION_INVALID` (404).
+
+### `POST /api/public/invitation/accept`
+
+Public, exact-origin POST, rate limited.
+
+```json
+{
+  "token": "<single-use-token>",
+  "name": "Sam Padra",
+  "password": "a-long-passphrase-2026"
+}
+```
+
+For a new email this creates the user, the `owner` membership, the session and
+activates the tenant. If the email already has an Avenoris account, the existing
+password must be supplied; the route never changes an existing password.
+
+Response `201` is the normal `me` payload and sets `__Host-avenoris_session`.
+The request becomes `activated`, the business becomes `active`, and the
+invitation is marked accepted. Errors: `INVITATION_INVALID` (404),
+`INVALID_NAME`, `INVALID_PASSWORD`, `INVALID_CREDENTIALS` (401),
+`ALREADY_MEMBER` (409), `INVITATION_ACCEPT_FAILED` (409).
+
+### `POST /api/business/onboard` (disabled)
+
+Returns `410 ONBOARDING_DISABLED`. A customer can never create a tenant by
+calling the API; only an approved invitation can.
+
+### Admin tenant management
+
+`GET /api/owner/businesses/:id` returns a platform-owner cross-tenant view:
+business profile, members, agents, newest tasks, activity and usage.
+
+`PATCH /api/owner/businesses/:id` sets `active` or `inactive`.
+
+`PATCH /api/owner/businesses/:id/agents/:agentId` accepts `{ "enabled": true }`
+or `false`. Tenant content is never edited by this endpoint; only the agent's
+enabled state is changed.
+
+`POST /api/owner/businesses/:id/tasks/:taskId/decision` accepts
+`{ "decision": "approve" | "reject" }` for a task that is
+`needs_approval`. The decision is recorded as a platform-admin approval and is
+audited. Every admin action is written to `audit_log`.
+
+### Surface gates
+
+| Route | Anonymous | Customer | Platform owner |
+|---|---|---|---|
+| `/app/` | `302` to `/login/` | `302` to `/os/#command` | `302` to `/os/#platform` |
+| `/agency/` | `401` | `403` | `302` to `/os/#platform` |
+| `/api/owner/*` | `401` | `403` | allowed |
+
+`/app/` and `/agency/` are Worker-owned paths, not static files. `/os/` is the
+static app shell and holds no data; every read and mutation is authorized by the
+Worker against the session.
 
 ---
 

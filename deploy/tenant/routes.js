@@ -5,6 +5,7 @@ import {
   errorResponse,
   hashPassword,
   INDUSTRIES,
+  invitationExpiry,
   json,
   normalizeEmail,
   normalizeIndustry,
@@ -19,9 +20,11 @@ import {
   SESSION_TTL_SECONDS,
   slugify,
   TenantError,
+  validateAutomationGoal,
   validateBusinessName,
   validateDisplayName,
   validateEmail,
+  validateNotes,
   validatePassword,
   verifyPassword,
 } from "./auth.js";
@@ -161,9 +164,13 @@ async function handleRegister(request, env, store) {
   const email = normalizeEmail(body.email);
   const password = typeof body.password === "string" ? body.password : "";
   const displayName = validateDisplayName(body.name);
-  const wantsBusiness = body.businessName !== undefined || body.industry !== undefined;
-  const businessName = validateBusinessName(body.businessName);
-  const industry = normalizeIndustry(body.industry);
+  if (body.businessName !== undefined || body.industry !== undefined) {
+    throw new TenantError(
+      "WORKSPACE_REQUEST_REQUIRED",
+      "Workspaces are created only after an Avenoris administrator approves a request. Submit the request from the public website.",
+      400,
+    );
+  }
   if (!validateEmail(email)) {
     throw new TenantError("INVALID_EMAIL", "Enter a valid email address.", 400);
   }
@@ -173,56 +180,28 @@ async function handleRegister(request, env, store) {
   if (!displayName) {
     throw new TenantError("INVALID_NAME", "Enter your name (2 to 80 characters).", 400);
   }
-  if (wantsBusiness && !businessName) {
-    throw new TenantError("INVALID_BUSINESS_NAME", "Enter a business name (2 to 100 characters).", 400);
-  }
-  if (wantsBusiness && !industry) {
-    throw new TenantError("INVALID_INDUSTRY", "Choose a supported industry.", 400);
-  }
   if (await store.findUserByEmail(email)) {
     throw new TenantError("EMAIL_IN_USE", "An account with this email already exists.", 409);
   }
 
   const userId = crypto.randomUUID();
-  const businessId = crypto.randomUUID();
-  const membershipId = crypto.randomUUID();
   const token = randomToken(32);
   const csrfToken = randomToken(32);
   const tokenHash = await sha256(token);
   const now = nowIso();
   const passwordHash = await hashPassword(password);
-  const slug = `${slugify(businessName) || "business"}-${crypto.randomUUID().slice(0, 8)}`;
 
   try {
-    if (wantsBusiness) {
-      await store.createAccount({
-        userId,
-        email,
-        displayName,
-        passwordHash,
-        businessId,
-        businessName,
-        businessSlug: slug,
-        industry,
-        membershipId,
-        now,
-        tokenHash,
-        csrfToken,
-        expiresAt: sessionExpiry(),
-        agentIds: Array.from({ length: 7 }, () => crypto.randomUUID()),
-      });
-    } else {
-      await store.createUserSession({
-        userId,
-        email,
-        displayName,
-        passwordHash,
-        now,
-        tokenHash,
-        csrfToken,
-        expiresAt: sessionExpiry(),
-      });
-    }
+    await store.createUserSession({
+      userId,
+      email,
+      displayName,
+      passwordHash,
+      now,
+      tokenHash,
+      csrfToken,
+      expiresAt: sessionExpiry(),
+    });
   } catch {
     // A concurrent registration can win the unique email constraint. Do not
     // distinguish that race from a normal duplicate to avoid extra probing.
@@ -298,6 +277,176 @@ async function handleMe(request, store) {
   return json(await mePayload(context, store));
 }
 
+async function handlePublicWorkspaceRequest(request, env, store) {
+  if (request.method !== "POST") return null;
+  rateLimit(request, "workspace-request", 8);
+  const body = await readJson(request, 20 * 1024);
+  const businessName = validateBusinessName(body.businessName);
+  const contactName = validateDisplayName(body.contactName);
+  const email = normalizeEmail(body.email);
+  const businessType = normalizeIndustry(body.businessType);
+  const automationGoal = validateAutomationGoal(body.automationGoal);
+  const notes = validateNotes(body.notes);
+  if (!businessName) {
+    throw new TenantError("INVALID_BUSINESS_NAME", "Enter the business name (2 to 100 characters).", 400);
+  }
+  if (!contactName) {
+    throw new TenantError("INVALID_CONTACT", "Enter the contact person's name (2 to 80 characters).", 400);
+  }
+  if (!validateEmail(email)) {
+    throw new TenantError("INVALID_EMAIL", "Enter a valid business email address.", 400);
+  }
+  if (!businessType) {
+    throw new TenantError("INVALID_BUSINESS_TYPE", "Choose a supported business type.", 400);
+  }
+  if (!automationGoal) {
+    throw new TenantError("INVALID_GOAL", "Describe what to automate (10 to 1200 characters).", 400);
+  }
+  if (typeof body.notes === "string" && body.notes.trim() && !notes) {
+    throw new TenantError("INVALID_NOTES", "Additional information is limited to 1200 characters.", 400);
+  }
+  if (await store.findPendingWorkspaceRequestByEmail(email)) {
+    throw new TenantError(
+      "REQUEST_PENDING",
+      "A workspace request for this email is already awaiting review.",
+      409,
+    );
+  }
+  const id = crypto.randomUUID();
+  try {
+    await store.createWorkspaceRequest({
+      id,
+      businessName,
+      contactName,
+      email,
+      businessType,
+      automationGoal,
+      notes,
+      now: nowIso(),
+    });
+  } catch {
+    throw new TenantError(
+      "REQUEST_PENDING",
+      "A workspace request for this email is already awaiting review.",
+      409,
+    );
+  }
+  await store.audit({
+    actorUserId: null,
+    businessId: null,
+    action: "public.workspace_requested",
+    targetType: "workspace_request",
+    targetId: id,
+    metadata: { businessName, email, businessType },
+    now: nowIso(),
+  });
+  return json({ ok: true, request: { id, status: "pending" } }, 201);
+}
+
+async function handlePublicInvitation(request, store) {
+  if (request.method !== "POST") return null;
+  // The invitation token travels in the URL fragment and is posted in a body;
+  // it is never placed in a server access log as a query parameter.
+  const body = await readJson(request, 4 * 1024);
+  const token = typeof body.token === "string" ? body.token.trim() : "";
+  if (!/^[A-Za-z0-9_-]{20,200}$/.test(token)) {
+    throw new TenantError("INVITATION_INVALID", "This invitation link is not valid.", 404);
+  }
+  const invitation = await store.getInvitationByTokenHash(await sha256(token), nowIso());
+  if (!invitation) {
+    throw new TenantError("INVITATION_INVALID", "This invitation is invalid, used or expired.", 404);
+  }
+  return json({
+    ok: true,
+    invitation: {
+      businessName: invitation.business_name,
+      contactName: invitation.contact_name,
+      email: invitation.email,
+      expiresAt: invitation.expires_at,
+    },
+  });
+}
+
+async function handlePublicInvitationAccept(request, env, store) {
+  if (request.method !== "POST") return null;
+  rateLimit(request, "invitation-accept", 12);
+  const body = await readJson(request, 16 * 1024);
+  const token = typeof body.token === "string" ? body.token.trim() : "";
+  const displayName = validateDisplayName(body.name);
+  const password = typeof body.password === "string" ? body.password : "";
+  if (!/^[A-Za-z0-9_-]{20,200}$/.test(token)) {
+    throw new TenantError("INVITATION_INVALID", "This invitation link is not valid.", 404);
+  }
+  if (!displayName) {
+    throw new TenantError("INVALID_NAME", "Enter your name (2 to 80 characters).", 400);
+  }
+  if (!validatePassword(password)) {
+    throw new TenantError("INVALID_PASSWORD", "Use a password of 12 to 128 characters.", 400);
+  }
+  const invitation = await store.getInvitationByTokenHash(await sha256(token), nowIso());
+  if (!invitation) {
+    throw new TenantError("INVITATION_INVALID", "This invitation is invalid, used or expired.", 404);
+  }
+  if (!["onboarding", "active"].includes(invitation.business_status)) {
+    throw new TenantError("WORKSPACE_NOT_ACTIVE", "This workspace is not available for setup.", 409);
+  }
+
+  const existing = await store.findUserByEmail(invitation.email);
+  let userId = crypto.randomUUID();
+  let isNewUser = true;
+  let passwordHash = null;
+  if (existing) {
+    if (existing.status !== "active") {
+      throw new TenantError("ACCOUNT_DISABLED", "This account is disabled.", 403);
+    }
+    if (!(await verifyPassword(password, existing.password_hash))) {
+      throw new TenantError(
+        "INVALID_CREDENTIALS",
+        "This email already has an Avenoris account. Enter that account's existing password to continue.",
+        401,
+      );
+    }
+    userId = existing.id;
+    isNewUser = false;
+    if (await store.getMembership(userId, invitation.business_id)) {
+      throw new TenantError("ALREADY_MEMBER", "This account already belongs to the workspace.", 409);
+    }
+  } else {
+    passwordHash = await hashPassword(password);
+  }
+
+  const sessionToken = randomToken(32);
+  const csrfToken = randomToken(32);
+  const tokenHash = await sha256(sessionToken);
+  try {
+    await store.acceptOnboardingInvitation({
+      invitation,
+      userId,
+      isNewUser,
+      email: invitation.email,
+      displayName,
+      passwordHash,
+      membershipId: crypto.randomUUID(),
+      permissions: permissionsForRole("owner"),
+      tokenHash,
+      csrfToken,
+      now: nowIso(),
+      expiresAt: sessionExpiry(),
+    });
+  } catch {
+    throw new TenantError(
+      "INVITATION_ACCEPT_FAILED",
+      "The workspace could not be activated. The invitation may already be used, or this account already owns a workspace.",
+      409,
+    );
+  }
+  const session = await store.getSession(tokenHash);
+  const context = { token: sessionToken, tokenHash, session, user: publicUser(session) };
+  return json(await mePayload(context, store), 201, {
+    "set-cookie": sessionCookie(sessionToken),
+  });
+}
+
 async function handleSwitch(request, store) {
   if (request.method !== "POST") return null;
   const context = await requireSession(request, store);
@@ -327,46 +476,10 @@ async function handleSwitch(request, store) {
 async function handleOnboard(request, store, context) {
   if (request.method !== "POST") return null;
   requireCsrf(request, context.session);
-  const memberships = await store.getMembershipsForUser(context.user.id);
-  if (memberships.length > 0) {
-    throw new TenantError("ALREADY_ONBOARDED", "This account already has a business.", 409);
-  }
-  const body = await readJson(request);
-  const businessName = validateBusinessName(body.businessName);
-  const industry = normalizeIndustry(body.industry);
-  if (!businessName) {
-    throw new TenantError("INVALID_BUSINESS_NAME", "Enter a valid business name.", 400);
-  }
-  if (!industry) throw new TenantError("INVALID_INDUSTRY", "Choose a supported industry.", 400);
-  const profile = {};
-  for (const key of ["website", "city", "teamSize"]) {
-    const value = body.profile?.[key];
-    if (typeof value === "string" && value.trim()) profile[key] = value.trim().slice(0, 160);
-  }
-  const businessId = crypto.randomUUID();
-  const now = nowIso();
-  const slug = `${slugify(businessName) || "business"}-${crypto.randomUUID().slice(0, 8)}`;
-  try {
-    await store.createBusinessForUser({
-      userId: context.user.id,
-      businessId,
-      businessName,
-      businessSlug: slug,
-      industry,
-      membershipId: crypto.randomUUID(),
-      now,
-      agentIds: Array.from({ length: 7 }, () => crypto.randomUUID()),
-      profile,
-    });
-  } catch {
-    throw new TenantError("ALREADY_ONBOARDED", "This account already has a business.", 409);
-  }
-  await store.updateSessionBusiness(context.tokenHash, businessId, now);
-  const refreshed = await store.getSession(context.tokenHash);
-  const payload = await mePayload({ ...context, session: refreshed }, store);
-  return json(
-    { ...payload, onboardedBusiness: payload.activeBusiness },
-    201,
+  throw new TenantError(
+    "ONBOARDING_DISABLED",
+    "Workspaces are provisioned only after an Avenoris administrator approves a public request. This account cannot create a tenant directly.",
+    410,
   );
 }
 
@@ -749,6 +862,194 @@ async function handleBusinessUsage(request, store, context) {
   });
 }
 
+function workspaceRequestView(row) {
+  return {
+    id: row.id,
+    businessName: row.business_name,
+    contactName: row.contact_name,
+    email: row.email,
+    businessType: row.business_type,
+    automationGoal: row.automation_goal,
+    notes: row.notes || "",
+    status: row.status,
+    businessId: row.business_id,
+    reviewNote: row.review_note || "",
+    reviewedAt: row.reviewed_at,
+    createdAt: row.created_at,
+  };
+}
+
+async function handleOwnerRequests(request, store, context) {
+  if (request.method !== "GET") return null;
+  assertPlatformOwner(context.user);
+  const url = new URL(request.url);
+  const rows = await store.listWorkspaceRequests(url.searchParams.get("status") || "");
+  return json({ ok: true, requests: rows.map(workspaceRequestView) });
+}
+
+async function handleOwnerRequestReview(request, store, context, requestId, env) {
+  if (request.method !== "POST") return null;
+  assertPlatformOwner(context.user);
+  requireCsrf(request, context.session);
+  const body = await readJson(request);
+  const decision =
+    body.decision === "approve" || body.decision === "reject" ? body.decision : "";
+  const reviewNote = validateNotes(body.note);
+  if (!decision) {
+    throw new TenantError("INVALID_DECISION", "Choose approve or reject.", 400);
+  }
+  if (typeof body.note === "string" && body.note.trim() && !reviewNote) {
+    throw new TenantError("INVALID_NOTE", "The review note is limited to 1200 characters.", 400);
+  }
+  const workspaceRequest = await store.getWorkspaceRequest(requestId);
+  if (!workspaceRequest) {
+    throw new TenantError("REQUEST_NOT_FOUND", "Workspace request not found.", 404);
+  }
+  if (workspaceRequest.status !== "pending") {
+    throw new TenantError("REQUEST_ALREADY_REVIEWED", "This request has already been reviewed.", 409);
+  }
+  const now = nowIso();
+  if (decision === "reject") {
+    await store.rejectWorkspaceRequest({
+      requestId: workspaceRequest.id,
+      reviewerId: context.user.id,
+      reviewNote,
+      now,
+    });
+    return json({ ok: true, request: { id: workspaceRequest.id, status: "rejected" } });
+  }
+
+  const businessId = crypto.randomUUID();
+  const invitationId = crypto.randomUUID();
+  const invitationToken = randomToken(32);
+  const expiresAt = invitationExpiry();
+  const slug = `${slugify(workspaceRequest.business_name) || "business"}-${businessId.slice(0, 8)}`;
+  try {
+    await store.createOnboardingTenant({
+      request: workspaceRequest,
+      businessId,
+      businessSlug: slug,
+      agentIds: Array.from({ length: 7 }, () => crypto.randomUUID()),
+      invitationId,
+      tokenHash: await sha256(invitationToken),
+      reviewerId: context.user.id,
+      reviewNote,
+      now,
+      expiresAt,
+    });
+  } catch (error) {
+    if (String(error?.message || "") === "REQUEST_ALREADY_REVIEWED") {
+      throw new TenantError(
+        "REQUEST_ALREADY_REVIEWED",
+        "Another administrator already reviewed this request.",
+        409,
+      );
+    }
+    throw new TenantError("APPROVAL_FAILED", "The workspace could not be provisioned.", 500);
+  }
+
+  const origin = env.APP_ORIGIN || new URL(request.url).origin;
+  return json(
+    {
+      ok: true,
+      request: {
+        id: workspaceRequest.id,
+        status: "approved",
+        businessId,
+      },
+      invitation: {
+        email: workspaceRequest.email,
+        businessName: workspaceRequest.business_name,
+        expiresAt,
+        url: `${origin}/os/#invite=${invitationToken}`,
+      },
+    },
+    201,
+  );
+}
+
+async function handleOwnerTaskDecision(request, store, context, businessId, taskId) {
+  if (request.method !== "POST") return null;
+  assertPlatformOwner(context.user);
+  requireCsrf(request, context.session);
+  const task = await store.getTask(businessId, taskId);
+  if (!task) throw new TenantError("TASK_NOT_FOUND", "Task not found in this business.", 404);
+  if (task.status !== "needs_approval") {
+    throw new TenantError("TASK_NOT_AWAITING_APPROVAL", "This task is not awaiting approval.", 409);
+  }
+  const body = await readJson(request);
+  const decision =
+    body.decision === "approve" || body.decision === "reject" ? body.decision : "";
+  if (!decision) throw new TenantError("INVALID_DECISION", "Choose approve or reject.", 400);
+  const now = nowIso();
+  const status = decision === "approve" ? "completed" : "failed";
+  await store.finishTask({
+    id: task.id,
+    businessId,
+    status,
+    output: task.output,
+    approval: {
+      required: true,
+      decision,
+      decidedBy: context.user.id,
+      decidedAt: now,
+      scope: "platform_admin",
+    },
+    now,
+  });
+  await store.audit({
+    actorUserId: context.user.id,
+    businessId,
+    action:
+      decision === "approve"
+        ? "platform.task_approval_approved"
+        : "platform.task_approval_rejected",
+    targetType: "task",
+    targetId: task.id,
+    now,
+  });
+  await store.addActivity({
+    businessId,
+    actorUserId: context.user.id,
+    kind: decision === "approve" ? "completed" : "error",
+    detail: `${task.title} · ${decision} by Avenoris platform admin`,
+    now,
+  });
+  return json({ ok: true, task: { id: task.id, status } });
+}
+
+async function handleOwnerBusinessDetail(request, store, context, businessId) {
+  if (request.method !== "GET") return null;
+  assertPlatformOwner(context.user);
+  const detail = await store.getOwnerBusinessDetail(businessId);
+  if (!detail) throw new TenantError("BUSINESS_NOT_FOUND", "Business not found.", 404);
+  return json({ ok: true, ...detail });
+}
+
+async function handleOwnerAgentToggle(request, store, context, businessId, agentId) {
+  if (request.method !== "PATCH") return null;
+  assertPlatformOwner(context.user);
+  requireCsrf(request, context.session);
+  const body = await readJson(request);
+  if (typeof body.enabled !== "boolean") {
+    throw new TenantError("INVALID_ENABLED", "Choose whether the agent is enabled.", 400);
+  }
+  const business = await store.getOwnerBusiness(businessId);
+  if (!business) throw new TenantError("BUSINESS_NOT_FOUND", "Business not found.", 404);
+  const updated = await store.setAgentEnabled(businessId, agentId, body.enabled, nowIso());
+  if (!updated) throw new TenantError("AGENT_NOT_FOUND", "Agent not found in this business.", 404);
+  await store.audit({
+    actorUserId: context.user.id,
+    businessId,
+    action: "platform.agent_status_changed",
+    targetType: "agent",
+    targetId: agentId,
+    metadata: { enabled: body.enabled },
+    now: nowIso(),
+  });
+  return json({ ok: true, agent: { id: agentId, enabled: body.enabled } });
+}
+
 async function handleOwnerOverview(request, store, context, options) {
   if (request.method !== "GET") return null;
   assertPlatformOwner(context.user);
@@ -797,7 +1098,8 @@ export async function handleTenantRequest(request, env, options = {}) {
   if (
     !path.startsWith("/api/auth/") &&
     !path.startsWith("/api/business/") &&
-    !path.startsWith("/api/owner/")
+    !path.startsWith("/api/owner/") &&
+    !path.startsWith("/api/public/")
   ) {
     return null;
   }
@@ -822,6 +1124,9 @@ export async function handleTenantRequest(request, env, options = {}) {
     ["/api/auth/logout", ["POST"]],
     ["/api/auth/me", ["GET"]],
     ["/api/auth/switch-business", ["POST"]],
+    ["/api/public/workspace-requests", ["POST"]],
+    ["/api/public/invitation", ["POST"]],
+    ["/api/public/invitation/accept", ["POST"]],
     ["/api/business/onboard", ["POST"]],
     ["/api/business/ai/execute", ["POST"]],
     ["/api/business/ai/status", ["GET"]],
@@ -835,12 +1140,25 @@ export async function handleTenantRequest(request, env, options = {}) {
     ["/api/business/ai-usage", ["GET"]],
     ["/api/owner/overview", ["GET"]],
     ["/api/owner/audit", ["GET"]],
+    ["/api/owner/requests", ["GET"]],
   ]);
-  const allowed = path.startsWith("/api/owner/businesses/")
-    ? ["PATCH"]
-    : /^\/api\/business\/tasks\/[A-Za-z0-9-]{1,64}\/decision$/.test(path)
+  const reviewMatch = /^\/api\/owner\/requests\/([A-Za-z0-9-]{1,64})\/review$/.exec(path);
+  const ownerAgentMatch =
+    /^\/api\/owner\/businesses\/([A-Za-z0-9-]{1,64})\/agents\/([A-Za-z0-9-]{1,64})$/.exec(path);
+  const ownerTaskMatch =
+    /^\/api\/owner\/businesses\/([A-Za-z0-9-]{1,64})\/tasks\/([A-Za-z0-9-]{1,64})\/decision$/.exec(path);
+  const ownerBusinessMatch = /^\/api\/owner\/businesses\/([A-Za-z0-9-]{1,64})$/.exec(path);
+  const allowed = reviewMatch
+    ? ["POST"]
+    : ownerTaskMatch
       ? ["POST"]
-      : methods.get(path);
+      : ownerAgentMatch
+        ? ["PATCH"]
+      : ownerBusinessMatch
+        ? ["GET", "PATCH"]
+        : /^\/api\/business\/tasks\/[A-Za-z0-9-]{1,64}\/decision$/.test(path)
+          ? ["POST"]
+          : methods.get(path);
   if (allowed && !allowed.includes(request.method)) {
     return json(
       { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use a supported method." } },
@@ -857,6 +1175,13 @@ export async function handleTenantRequest(request, env, options = {}) {
     if (path === "/api/auth/logout") return await handleLogout(request, store);
     if (path === "/api/auth/me") return await handleMe(request, store);
     if (path === "/api/auth/switch-business") return await handleSwitch(request, store);
+    if (path === "/api/public/workspace-requests") {
+      return await handlePublicWorkspaceRequest(request, env, store);
+    }
+    if (path === "/api/public/invitation") return await handlePublicInvitation(request, store);
+    if (path === "/api/public/invitation/accept") {
+      return await handlePublicInvitationAccept(request, env, store);
+    }
 
     const context = await requireSession(request, store);
 
@@ -895,8 +1220,45 @@ export async function handleTenantRequest(request, env, options = {}) {
       return await handleOwnerOverview(request, store, context, options);
     }
     if (path === "/api/owner/audit") return await handleOwnerAudit(request, store, context);
-    const ownerBusinessMatch = /^\/api\/owner\/businesses\/([A-Za-z0-9-]{1,64})$/.exec(path);
+    if (path === "/api/owner/requests") {
+      return await handleOwnerRequests(request, store, context);
+    }
+    if (reviewMatch) {
+      return await handleOwnerRequestReview(
+        request,
+        store,
+        context,
+        reviewMatch[1],
+        env,
+      );
+    }
+    if (ownerTaskMatch) {
+      return await handleOwnerTaskDecision(
+        request,
+        store,
+        context,
+        ownerTaskMatch[1],
+        ownerTaskMatch[2],
+      );
+    }
+    if (ownerAgentMatch) {
+      return await handleOwnerAgentToggle(
+        request,
+        store,
+        context,
+        ownerAgentMatch[1],
+        ownerAgentMatch[2],
+      );
+    }
     if (ownerBusinessMatch) {
+      if (request.method === "GET") {
+        return await handleOwnerBusinessDetail(
+          request,
+          store,
+          context,
+          ownerBusinessMatch[1],
+        );
+      }
       return await handleOwnerBusinessStatus(request, store, context, ownerBusinessMatch[1]);
     }
 

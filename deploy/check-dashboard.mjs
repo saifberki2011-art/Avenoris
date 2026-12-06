@@ -60,7 +60,7 @@ try {
 
   const email = `dashboard-${Date.now()}@local.test`;
   const password = "local-dashboard-passphrase-2026";
-  const register = await fetch(`${origin}/api/auth/register`, {
+  const register = await fetch(`${origin}/__dev/workspace`, {
     method: "POST",
     headers: { origin, "content-type": "application/json" },
     body: JSON.stringify({
@@ -72,7 +72,7 @@ try {
     }),
   });
   const registered = await register.json();
-  assert(register.status === 201 && registered.ok, "dashboard test can register a workspace");
+  assert(register.status === 201 && registered.ok, "dashboard test can create a local workspace");
   const cookie = register.headers.get("set-cookie")?.split(";")[0] || "";
   assert(cookie.startsWith("__Host-avenoris_session="), "registration returns a session cookie");
 
@@ -117,15 +117,16 @@ try {
   });
   const onboardPayload = await onboard.json();
   assert(
-    onboard.status === 201 && onboardPayload.activeBusiness?.name === "Onboard Test Co",
-    "dashboard test can complete onboarding",
+    onboard.status === 410 && onboardPayload.error?.code === "ONBOARDING_DISABLED",
+    "dashboard test cannot bypass gated onboarding",
   );
 
-  const rootResponse = await fetch(`${origin}/`, { redirect: "manual" });
-  assert(rootResponse.status >= 300 && rootResponse.status < 400, "root redirects");
+  const rootResponse = await fetch(`${origin}/`);
+  const rootHtml = await rootResponse.text();
+  assert(rootResponse.status === 200, "root serves the public website");
   assert(
-    (rootResponse.headers.get("location") || "").endsWith("/dashboard"),
-    "root redirects to the dashboard",
+    rootHtml.includes('id="apply-form"') && rootHtml.includes("/app/"),
+    "public website exposes the application form and customer login",
   );
 } finally {
   child.kill();
