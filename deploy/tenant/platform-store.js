@@ -125,7 +125,11 @@ export class PlatformStore {
 
   async getAgentByKey(businessId, agentKey) {
     return this.first(
-      "SELECT * FROM agents WHERE business_id = ? AND agent_key = ? LIMIT 1",
+      `SELECT a.*, CASE WHEN p.agent_key IS NULL THEN 0 ELSE 1 END AS platform_disabled
+         FROM agents a
+         LEFT JOIN agent_platform_pauses p
+           ON p.business_id = a.business_id AND p.agent_key = a.agent_key
+        WHERE a.business_id = ? AND a.agent_key = ? LIMIT 1`,
       businessId,
       agentKey,
     );
@@ -1034,6 +1038,7 @@ export class PlatformStore {
       "business_memberships",
       "agents",
       "agent_configs",
+      "agent_platform_pauses",
       "tasks",
       "activities",
       "workflows",
@@ -1081,6 +1086,7 @@ export class PlatformStore {
       "DELETE FROM oauth_states WHERE business_id = ?",
       "DELETE FROM integrations WHERE business_id = ?",
       "DELETE FROM agent_configs WHERE business_id = ?",
+      "DELETE FROM agent_platform_pauses WHERE business_id = ?",
       "DELETE FROM background_jobs WHERE business_id = ?",
       "DELETE FROM error_events WHERE business_id = ?",
       "DELETE FROM ai_usage WHERE business_id = ?",

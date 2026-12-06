@@ -63,9 +63,9 @@ certification. No penetration test against a live deployment was performed.
    is now closed as `failed` and the execution records the error.
 8. **Provider outages killed a run outright.** Added a provider chain with
    per-provider retries (configurable, default one) and recorded attempts.
-9. **A tenant could undo a platform agent pause.** Added
-   `agents.platform_disabled`; the platform toggle writes it and every read path
-   (direct AI, workflow, orchestrator, tools, Bot City) treats it as final.
+9. **A tenant could undo a platform agent pause.** Added `agent_platform_pauses`;
+   the platform toggle writes it and every read path (direct AI, workflow,
+   orchestrator, tools, Bot City) treats it as final.
 10. **Tenant agent instructions were stored but never used.** They are now
     loaded in `executeBusinessAi` and applied to all three execution paths.
 11. **Saving an n8n connection rotated its webhook secret and dropped health.**
@@ -79,8 +79,8 @@ certification. No penetration test against a live deployment was performed.
     unverified connection is now `pending`, its generated signing secret is
     returned once for configuration, and the no-key path is covered by a test.
 15. **Platform resume overwrote the tenant's own agent pause.** Platform state
-    only writes `platform_disabled`; the tenant flag is preserved and the
-    inspector binds it separately.
+    only writes the pause table; the tenant flag is preserved and the inspector
+    binds it separately.
 16. **Tool execution was possible for an agent with no tenant row.** It now
     returns `404 AGENT_NOT_FOUND` instead of falling back to platform defaults.
 
@@ -122,7 +122,7 @@ reviewed.
 
 ## Verification
 
-- `bun run check:platform` — 134 checks covering provider chain and fallback,
+- `bun run check:platform` — 136 checks covering provider chain and fallback,
   retries, cost, encryption, document extraction (including compressed PDF),
   document isolation, OAuth state/PKCE/callback/refresh, API-key health,
   credential secrecy, n8n connection/mapping/trigger/webhook signature/replay,

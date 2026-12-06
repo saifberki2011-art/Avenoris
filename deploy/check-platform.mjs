@@ -60,6 +60,15 @@ function assert(condition, label) {
   console.log(`ok ${passed} - ${label}`);
 }
 
+/* Every migration after the first must be safe to apply to an existing
+   database. Re-running the newest file must not throw or duplicate a row. */
+d1.exec(readFileSync(new URL("./db/migrations/0008_agent_policy.sql", import.meta.url), "utf8"));
+assert(
+  (await d1.prepare("SELECT version FROM schema_migrations WHERE version = '0008_agent_policy'").first())
+    ?.version === "0008_agent_policy",
+  "the agent policy migration is recorded and re-runnable",
+);
+
 const state = {
   groq: "ok",
   gemini: "ok",
@@ -848,6 +857,47 @@ const reenabled = await request("/api/business/agents/research", {
   body: { instructions: instruction, enabled: true },
 });
 assert(reenabled.payload.agent.enabled === true, "the tenant can re-enable its own agent");
+
+/* The orchestrator performs one authorized read-only lookup before planning. */
+const { startOrchestration } = await import("./tenant/orchestrator.js");
+const membershipRow = await store.first(
+  "SELECT * FROM business_memberships WHERE business_id = ? AND user_id = ? LIMIT 1",
+  a.business.id,
+  a.user.id,
+);
+const toolRowsBefore = await platformStore.listToolExecutions(a.business.id, 50);
+await startOrchestration({
+  store,
+  context: { user: { id: a.user.id, name: "Padra Owner", email: a.user.email } },
+  membership: membershipRow,
+  goal: "Summarize the refund policy for a client",
+  options: {
+    env,
+    executeBusinessAi: async () => ({
+      ok: true,
+      output: JSON.stringify({
+        summary: "One delegated step.",
+        steps: [
+          {
+            agentKey: "assistant",
+            title: "Draft the answer",
+            instruction: "Draft a short answer about the refund policy.",
+            dependsOn: [],
+          },
+        ],
+      }),
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      provider: "fake",
+      model: "fake",
+    }),
+  },
+});
+const toolRowsAfter = await platformStore.listToolExecutions(a.business.id, 50);
+assert(
+  toolRowsAfter.length > toolRowsBefore.length &&
+    toolRowsAfter.some((row) => row.tool === "business.search" && row.status === "completed"),
+  "orchestration runs an authorized read tool before planning",
+);
 
 const ownerDenied = await request("/api/owner/monitoring", { cookie: a.cookie });
 assert(ownerDenied.response.status === 403, "a customer cannot read platform monitoring");

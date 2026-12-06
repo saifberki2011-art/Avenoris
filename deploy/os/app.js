@@ -1613,7 +1613,7 @@ function renderN8nPage() {
     ${pageHead('Connections / Automation', 'n8n workflows', 'n8n owns the automation graph. Avenoris stores the tenant mapping, triggers it durably and records every execution.', `<span class="head-meta">${esc(connection?.status || 'not connected')}</span>`)}
     ${unavailable ? notice(`The n8n API is unavailable (${envelope.code || envelope.status}).`, 'bad') : ''}
     <section class="section">
-      <div class="section-head"><div><h2 class="section-title">Connection</h2><p class="section-note">API key and webhook secret are encrypted before storage and never returned.</p></div></div>
+      <div class="section-head"><div><h2 class="section-title">Connection</h2><p class="section-note">API key and webhook secret are encrypted before storage. A new signing secret is shown once; stored values are never returned again.</p></div></div>
       <form id="n8n-connection-form" class="panel">      ${state.lastN8nSecret ? notice(`Webhook signing secret (shown once): ${state.lastN8nSecret}`, 'warning', 'lock') : ''}
       <div class="panel-body stack" style="gap:12px">
         <label class="field"><span>n8n base URL</span><input name="baseUrl" type="url" required placeholder="https://n8n.example.com" value="${esc(connection?.baseUrl || '')}"></label>

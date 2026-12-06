@@ -532,8 +532,12 @@ export class TenantStore {
 
   async listBusinessAgents(businessId) {
     return this.all(
-      `SELECT id, agent_key, name, enabled, platform_disabled, config_json, created_at
-         FROM agents WHERE business_id = ? ORDER BY name ASC`,
+      `SELECT a.id, a.agent_key, a.name, a.enabled, a.config_json, a.created_at,
+              CASE WHEN p.agent_key IS NULL THEN 0 ELSE 1 END AS platform_disabled
+         FROM agents a
+         LEFT JOIN agent_platform_pauses p
+           ON p.business_id = a.business_id AND p.agent_key = a.agent_key
+        WHERE a.business_id = ? ORDER BY a.name ASC`,
       businessId,
     );
   }
@@ -1585,16 +1589,32 @@ export class TenantStore {
   }
 
   /* Platform pause is separate from the tenant's own enable flag. Only this
-     path writes platform_disabled; a tenant PUT cannot clear it, and resuming an
-     agent does not overwrite the tenant's own pause. */
-  async setPlatformAgentEnabled(businessId, agentId, enabled) {
-    const result = await this.run(
-      "UPDATE agents SET platform_disabled = ? WHERE id = ? AND business_id = ?",
-      enabled ? 0 : 1,
+     path writes it; a tenant PUT cannot clear it, and resuming an agent does not
+     overwrite the tenant's own pause. */
+  async setPlatformAgentEnabled(businessId, agentId, enabled, now = new Date().toISOString()) {
+    const agent = await this.first(
+      "SELECT agent_key FROM agents WHERE id = ? AND business_id = ? LIMIT 1",
       agentId,
       businessId,
     );
-    return Number(result?.meta?.changes ?? 0) > 0;
+    if (!agent) return false;
+    if (enabled) {
+      await this.run(
+        "DELETE FROM agent_platform_pauses WHERE business_id = ? AND agent_key = ?",
+        businessId,
+        agent.agent_key,
+      );
+    } else {
+      await this.run(
+        `INSERT INTO agent_platform_pauses (business_id, agent_key, paused_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(business_id, agent_key) DO UPDATE SET paused_at = excluded.paused_at`,
+        businessId,
+        agent.agent_key,
+        now,
+      );
+    }
+    return true;
   }
 
   async getOwnerBusinessDetail(businessId) {

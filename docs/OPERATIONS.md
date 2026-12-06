@@ -40,11 +40,11 @@ Never put any of these in `deploy/os` or `deploy/public`.
 | `0005_legacy_knowledge_permissions.sql` | legacy knowledge grants |
 | `0006_orchestrator.sql` | orchestrator runs, steps, messages, usage attribution |
 | `0007_platform.sql` | documents, integration credentials, n8n, tools, jobs, errors, cost |
-| `0008_agent_policy.sql` | `agents.platform_disabled` so a platform pause beats a tenant enable |
+| `0008_agent_policy.sql` | `agent_platform_pauses` so a platform pause beats a tenant enable |
 
 Apply them in order. `0007` is additive: it adds columns to `ai_usage` and
-`integrations` and creates new tables. `0008` adds one non-null column with a
-default, so it is safe on existing rows.
+`integrations` and creates new tables. `0008` creates one table and is safe to
+run again, like the earlier migrations.
 
 ```bash
 # remote D1, with authorization

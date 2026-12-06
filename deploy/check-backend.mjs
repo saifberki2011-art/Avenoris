@@ -111,8 +111,8 @@ const agentPolicyMigration = readFileSync(
   "utf8",
 );
 ok(
-  agentPolicyMigration.includes("platform_disabled"),
-  "agent policy migration adds the platform pause flag",
+  agentPolicyMigration.includes("agent_platform_pauses"),
+  "agent policy migration creates the platform pause table",
 );
 for (const table of ["orchestrator_runs", "orchestrator_steps", "orchestrator_messages"]) {
   ok(

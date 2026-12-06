@@ -25,10 +25,10 @@ same-origin product client is in `deploy/os`. The frontend contract is
 - **Audit**: account creation, login/logout, business creation/update,
   membership add, business status changes, AI task creation/decision and
   tenant switches write audit/activity rows.
-- **Agent policy**: `agents.platform_disabled` (migration `0008`) is written only
-  by the platform owner toggle. Every execution path uses
-  `agentIsEnabled()`; a tenant owner can pause and configure its own agents but
-  cannot clear a platform pause.
+- **Agent policy**: `agent_platform_pauses` (migration `0008`) is written only by
+  the platform owner toggle. Every execution path uses `agentIsEnabled()`; a
+  tenant owner can pause and configure its own agents but cannot clear a
+  platform pause.
 - **AI**: `POST /api/business/ai/execute` requires a session, active business,
   `ai.execute`, CSRF and an enabled agent row. It creates and audits a task
   before the provider call, records success/failure usage per business, closes

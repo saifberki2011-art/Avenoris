@@ -901,9 +901,12 @@ These are real backend limitations. Do not fabricate them in the frontend:
   backend must not fake them.
 - **No availability schedule/shift table exists.** `available` only reflects
   effective stored/policy enablement.
-- **No agent configuration API exists.** `agents.manage` is reserved but there is
-  no endpoint yet to enable/disable an agent, edit its config or change its
-  role. Bot City is read-only; do not fake an edit.
+- **Agent configuration is a separate tenant surface.**
+  `GET/PUT /api/business/agents/:key` reads or updates tenant instructions, a
+  tool subset and the tenant enable flag; see
+  [`PLATFORM-API.md`](./PLATFORM-API.md). Bot City itself stays read-only, a
+  platform pause overrides a tenant enable, and an agent's role/capabilities
+  cannot be edited.
 - **No manual task-creation or task-detail endpoint exists.** Tasks are created
   through AI execution; the list and approval decision are the available
   endpoints.

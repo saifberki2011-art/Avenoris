@@ -214,7 +214,7 @@ bun run check:onboarding # public request, approval, invitation, surface and iso
 bun run check:tenant    # 128 tenant, auth, knowledge, approval and isolation checks
 bun run check:workflows # 53 workflow execution, chaining, concurrency, stale-run and approval checks
 bun run check:orchestrator # 58 planner, delegation, retry, verification, recovery, approval and isolation checks
-bun run check:platform  # 134 provider-chain, document, integration, n8n, tool, job, agent-policy and account checks
+bun run check:platform  # 136 provider-chain, document, integration, n8n, tool, job, agent-policy and account checks
 bun run check:ai        # 80 AI engine, provider adapter, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
 bun run build           # bundles the backend Worker graph to build/worker.js

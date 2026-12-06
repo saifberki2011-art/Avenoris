@@ -139,8 +139,9 @@ the approval decision and the execution record.
 - The base URL must be HTTPS and must not contain credentials.
 - If an API key is supplied, Avenoris calls
   `GET /api/v1/workflows?limit=1` and stores `connected` only if n8n accepts it.
-- A webhook secret is generated when none is supplied. It is returned only as
-  "issued", never as a value.
+- A webhook secret is generated when none is supplied. The create response
+  returns it once as `webhookSecret` so it can be configured on the receiving
+  workflow; later reads return only its presence, never the value.
 - The API key and secret are encrypted with the server key.
 
 `POST /api/business/n8n/connection/test` re-runs the check.
