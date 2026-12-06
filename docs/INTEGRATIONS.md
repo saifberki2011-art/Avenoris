@@ -108,6 +108,8 @@ Tools are the only execution boundary. The AI runtime itself has no tools.
 | `whatsapp.send_template` | write | always | WhatsApp Cloud API |
 | `n8n.trigger` | write | always | tenant-mapped n8n workflow |
 | `http.request` | high | always | `custom_api` host only |
+| `computer.observe` | high | never | local CUA bridge, read-only observation |
+| `computer.act` | high | always | local CUA bridge, one allowlisted action |
 
 Platform policy per agent lives in `AGENT_TOOL_DEFAULTS`
 (`deploy/tenant/tools.js`). A tenant configuration can only narrow that list.
@@ -122,6 +124,10 @@ it marks the execution `denied` and the task `failed`. A tool failure after
 approval is recorded and the task is closed as `failed`, never as completed.
 
 Every tool call is tenant-scoped and supports an idempotency key per agent.
+Computer use has a separate platform policy: only the `developer` agent has
+`computer.observe` and `computer.act` by default, and there is no generic path
+that lets another agent request them. Both fail closed without
+`CUA_BRIDGE_URL` and `CUA_BRIDGE_SECRET`. See [CUA-SETUP.md](./CUA-SETUP.md).
 
 ## n8n
 
@@ -207,6 +213,14 @@ Headers:
 There is no inbound WhatsApp or generic provider webhook yet; only the n8n
 receiver is implemented.
 
+### Diagnostics
+
+`GET /api/business/n8n/diagnostics` returns the stored connection view, whether
+the webhook signing secret is present, the six template mappings, recent
+executions and counts of queued/failed trigger jobs. `live` is true only after a
+successful n8n API health check; a saved webhook-only connection reports
+`webhookReady`, not `live`.
+
 ### Connection updates
 
 Saving a connection again with the base URL only keeps the stored API key and
@@ -234,19 +248,26 @@ starts with a Webhook node.
 
 Importable starting points live in `deploy/integrations/n8n/`:
 
-| File | Purpose |
-| --- | --- |
-| `email-automation.json` | Webhook → SMTP send |
-| `calendar-appointment.json` | Webhook → Google Calendar create |
-| `whatsapp-followup.json` | Webhook → Meta Cloud API template |
-| `crm-update.json` | Webhook → HubSpot contact upsert |
-| `customer-support.json` | Webhook → refund routing branch |
-| `business-admin.json` | Webhook → bookkeeping API entry |
+| File | Webhook path | Purpose |
+| --- | --- | --- |
+| `email-automation.json` | `avenoris-email-automation` | Webhook → SMTP send |
+| `calendar-appointment.json` | `avenoris-calendar-appointment` | Webhook → Google Calendar create |
+| `whatsapp-followup.json` | `avenoris-whatsapp-followup` | Webhook → Meta Cloud API template |
+| `crm-update.json` | `avenoris-crm-update` | Webhook → HubSpot contact upsert |
+| `customer-support.json` | `avenoris-support-triage` | Webhook → refund routing branch |
+| `business-admin.json` | `avenoris-business-admin` | Webhook → bookkeeping API entry |
+
+`bun run check:n8n` validates all six files: unique Avenoris webhook path,
+`POST` + node response, an `executionId` normalisation field, a JSON response
+that echoes the execution id, resolvable connections, canvas positions and no
+embedded credentials or live secrets.
 
 In n8n: **Workflows → Import from File**, then set the credentials on the
-provider node. The webhook path in each template matches its key. These files
-were validated as JSON and bundled as documentation; they were **not** imported
-into a live n8n instance because none is connected.
+provider node and publish the workflow. These files were statically validated
+and were **not** imported into a live n8n instance because none is connected.
+The templates do not verify the inbound HMAC themselves; terminating signature
+verification is the receiving proxy's or n8n workflow's responsibility, and
+Avenoris always verifies the signed callback it receives.
 
 ## What is not implemented
 

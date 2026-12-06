@@ -7,6 +7,9 @@
    so a killed isolate cannot strand a job permanently. */
 
 import { executeN8nTrigger } from "./n8n.js";
+import { TenantStore } from "./store.js";
+import { recoverOrchestration } from "./orchestrator.js";
+import { recoverWorkflow } from "./workflow-runner.js";
 
 const LEASE_MS = 2 * 60 * 1000;
 
@@ -19,6 +22,7 @@ export async function runDueJobs({
   env,
   limit = 5,
   now = nowIso(),
+  executeBusinessAi = null,
 } = {}) {
   const summary = { claimed: 0, completed: 0, failed: 0, requeued: 0, errors: [] };
   const recovered = await platformStore.requeueExpiredJobs(now).catch(() => 0);
@@ -37,10 +41,111 @@ export async function runDueJobs({
           executionId: payload.executionId,
           now: nowIso(),
         });
+      } else if (job.kind === "workflow.watch") {
+        const run = await platformStore.first(
+          "SELECT * FROM workflow_runs WHERE business_id = ? AND id = ? LIMIT 1",
+          job.business_id,
+          payload.runId,
+        );
+        if (!run || ["completed", "failed", "cancelled", "needs_approval"].includes(run.status)) {
+          await platformStore.finishJob(job.id, nowIso(), job.lease_token);
+          summary.completed += 1;
+          continue;
+        }
+        if (Date.parse(run.updated_at) > Date.now() - 90 * 1000) {
+          await platformStore.failJob({
+            id: job.id,
+            error: "The workflow is still running; recovery check deferred.",
+            retry: true,
+            runAt: new Date(Date.now() + 60 * 1000).toISOString(),
+            now: nowIso(),
+            leaseToken: job.lease_token,
+          });
+          summary.requeued += 1;
+          continue;
+        }
+        if (typeof executeBusinessAi !== "function") {
+          throw Object.assign(new Error("Recovery needs the AI runtime."), {
+            code: "RECOVERY_AI_UNAVAILABLE",
+          });
+        }
+        await platformStore.updateJobProgress({
+          id: job.id,
+          leaseToken: job.lease_token,
+          progress: { runId: run.id, stage: "recovering", priorStatus: run.status },
+          now: nowIso(),
+        });
+        const recovered = await recoverWorkflow({
+          store: new TenantStore(env.DB),
+          env,
+          businessId: job.business_id,
+          runId: run.id,
+          executeBusinessAi,
+          now: nowIso(),
+        });
+        await platformStore.updateJobProgress({
+          id: job.id,
+          leaseToken: job.lease_token,
+          progress: { runId: run.id, stage: "recovered", result: recovered },
+          now: nowIso(),
+        });
+      } else if (job.kind === "orchestration.watch") {
+        const run = await platformStore.first(
+          "SELECT * FROM orchestrator_runs WHERE business_id = ? AND id = ? LIMIT 1",
+          job.business_id,
+          payload.runId,
+        );
+        if (!run || ["completed", "failed", "cancelled", "needs_approval", "needs_review"].includes(run.status)) {
+          summary.completed += 1;
+          await platformStore.finishJob(job.id, nowIso(), job.lease_token);
+          continue;
+        }
+        if (Date.parse(run.updated_at) > Date.now() - 90 * 1000) {
+          // The original request is still working; check again later without
+          // treating this as a failed attempt.
+          await platformStore.failJob({
+            id: job.id,
+            error: "The orchestration is still running; recovery check deferred.",
+            retry: true,
+            runAt: new Date(Date.now() + 60 * 1000).toISOString(),
+            now: nowIso(),
+            leaseToken: job.lease_token,
+          });
+          summary.requeued += 1;
+          continue;
+        }
+        if (typeof executeBusinessAi !== "function") {
+          throw Object.assign(new Error("Recovery needs the AI runtime."), {
+            code: "RECOVERY_AI_UNAVAILABLE",
+          });
+        }
+        await platformStore.updateJobProgress({
+          id: job.id,
+          leaseToken: job.lease_token,
+          progress: { runId: run.id, stage: "recovering", priorStatus: run.status },
+          now: nowIso(),
+        });
+        const recovered = await recoverOrchestration({
+          store: new TenantStore(env.DB),
+          platformStore,
+          env,
+          businessId: job.business_id,
+          runId: run.id,
+          executeBusinessAi,
+          now: nowIso(),
+        });
+        await platformStore.updateJobProgress({
+          id: job.id,
+          leaseToken: job.lease_token,
+          progress: { runId: run.id, stage: "recovered", result: recovered },
+          now: nowIso(),
+        });
       } else {
-        throw new Error(`Unknown job kind: ${job.kind}`);
+        throw Object.assign(new Error(`Unknown job kind: ${job.kind}`), {
+          code: "JOB_KIND_UNKNOWN",
+        });
       }
-      await platformStore.finishJob(job.id, nowIso());
+      await platformStore.finishJob(job.id, nowIso(), job.lease_token);
       summary.completed += 1;
     } catch (error) {
       const message = String(error?.message || "Job failed.").slice(0, 300);
@@ -53,6 +158,7 @@ export async function runDueJobs({
         retry,
         runAt: new Date(Date.now() + attempts * 60 * 1000).toISOString(),
         now: nowIso(),
+        leaseToken: job.lease_token,
       });
       if (retry) {
         summary.requeued += 1;

@@ -542,8 +542,9 @@ async function loadWorkspace() {
       api('/api/business/ai/status'),
       optional('/api/health')
     ]);
-    const [usage, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, n8n, errors, owner, ownerAudit, ownerRequests] = await Promise.all([
+    const [usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, errors, owner, ownerAudit, ownerRequests] = await Promise.all([
       optional('/api/business/ai-usage'),
+      optional('/api/business/usage-limits'),
       optional('/api/business/team'),
       optional('/api/business/memory'),
       optional('/api/business/workflows'),
@@ -553,14 +554,16 @@ async function loadWorkspace() {
       optional('/api/business/tools'),
       optional('/api/business/tools/executions'),
       optional('/api/business/monitoring'),
+      optional('/api/business/computer-sessions'),
       optional('/api/business/n8n'),
+      optional('/api/business/n8n/diagnostics'),
       optional('/api/business/errors'),
       isPlatformOwner() ? optional('/api/owner/overview') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/audit') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/requests') : Promise.resolve(null)
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, n8n, errors, owner, ownerRequests };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, errors, owner, ownerRequests };
     state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
@@ -601,7 +604,7 @@ function showApp() {
 }
 
 async function loadPlatformWorkspace() {
-  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, usage: null, team: null, owner: null, ownerRequests: null, agents: null };
+  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, usage: null, usageLimits: null, team: null, owner: null, ownerRequests: null, agents: null };
   showApp();
   renderNav();
   try {
@@ -645,6 +648,7 @@ function renderNav() {
 
 function navigate(route) {
   if (!ROUTES.has(route)) route = 'command';
+  closeInspector();
   closeNav();
   if (location.hash === `#${route}`) renderPage();
   else location.hash = route;
@@ -1291,11 +1295,14 @@ async function runWorkflow(workflowId) {
 /* — Orchestrator — */
 function orchestrationStep(step) {
   const meta = statusMeta(step.status);
+  const tool = step.tool;
+  const toolTone = tool?.status === 'completed' ? 'good' : tool?.status === 'failed' || tool?.status === 'denied' ? 'bad' : tool?.status === 'pending_approval' ? 'warning' : '';
   return `<div class="orchestration-step ${esc(step.status)}">
     <span class="orchestration-index">${Number(step.index) + 1}</span>
     <div class="orchestration-step-main">
       <div class="orchestration-step-head"><strong>${esc(step.title)}</strong><span class="state ${meta.tone}">${statusDot(step.status)}${esc(meta.label)}</span></div>
       <span class="orchestration-meta">${esc(step.agentKey)}${step.dependsOn?.length ? ` · waits for ${step.dependsOn.map((index) => Number(index) + 1).join(', ')}` : ''}${step.attempts ? ` · ${step.attempts} attempt${step.attempts === 1 ? '' : 's'}` : ''}</span>
+      ${tool ? `<div class="orchestration-tool"><code>${esc(tool.name)}</code><span class="state ${toolTone}">${esc(tool.status === 'pending_approval' ? 'waiting for approval' : tool.status)}</span><span>${esc(tool.risk)} risk</span>${tool.result ? `<span class="orchestration-tool-result">${esc(short(tool.result, 180))}</span>` : tool.error ? `<span class="orchestration-tool-result">${esc(short(tool.error, 180))}</span>` : ''}</div>` : ''}
       ${step.error ? `<p class="orchestration-error">${esc(step.error)}</p>` : step.output ? `<p class="orchestration-output">${esc(short(step.output, 360))}</p>` : ''}
     </div>
   </div>`;
@@ -1333,8 +1340,9 @@ function orchestrationRun(run, canManage) {
       ${messages.length ? `<div class="orchestration-messages">${messages.slice(-10).map((message) => `<div class="orchestration-message"><div><b>${esc(message.from)}</b><span>→</span><b>${esc(message.to)}</b><span class="orchestration-kind">${esc(message.kind)}</span></div><p>${esc(short(message.content, 500))}</p></div>`).join('')}</div>` : '<p class="section-note">No handoff messages recorded.</p>'}
       ${run.output ? `<div class="orchestration-deliverable"><strong>Delivered work</strong><p>${esc(run.output)}</p></div>` : ''}
     </details>
-    ${run.status === 'needs_approval' ? `<div class="orchestration-actions"><span>${canRecover ? 'The decision was recorded, but the run did not resume.' : 'A delegated step is waiting for a human decision.'}</span>${canRecover ? `<button class="button small primary" type="button" data-orchestration-resume="${esc(run.id)}">Resume run</button>` : '<button class="button small primary" type="button" data-route="approvals">Open approvals</button>'}</div>` : ''}
+    ${run.status === 'needs_approval' ? `<div class="orchestration-actions"><span>${canRecover ? 'The decision was recorded, but the run did not resume.' : pausedStep?.tool ? 'A write tool has its own approval task. The plan resumes only after that tool executes.' : 'A delegated step is waiting for a human decision.'}</span>${canRecover ? `<button class="button small primary" type="button" data-orchestration-resume="${esc(run.id)}">Resume run</button>` : '<button class="button small primary" type="button" data-route="approvals">Open approvals</button>'}</div>` : ''}
     ${run.status === 'needs_review' ? `<div class="orchestration-actions"><span>The work is preserved, but verification did not pass. Retry the verifier or review the delivered output.</span><button class="button small primary" type="button" data-orchestration-verify="${esc(run.id)}">Retry verification</button></div>` : ''}
+    ${['planning', 'running', 'needs_approval', 'needs_review'].includes(run.status) && canManage ? `<div class="orchestration-actions"><span>Stops new steps and closes queued work. A tool already executing is not interrupted.</span><button class="button small ghost" type="button" data-orchestration-cancel="${esc(run.id)}">Cancel run</button></div>` : ''}
     ${run.status === 'failed' && canManage ? `<span class="orchestration-meta">A failed run is preserved with its step outputs. Start a new goal to retry.</span>` : ''}
   </article>`;
 }
@@ -1572,6 +1580,9 @@ function renderMonitoringPage() {
   const attention = m.attention || {};
   const errors = (state.data.errors && !state.data.errors.__unavailable ? state.data.errors.errors : []) || [];
   const usage = m.usage || {};
+  const cua = state.data.computerSessions && !state.data.computerSessions.__unavailable
+    ? state.data.computerSessions
+    : null;
   $('#view').innerHTML = `
     ${pageHead('Workspace / Operations', 'Monitoring', 'Counts come from stored rows: tasks, tool executions, jobs, errors and usage. Nothing is simulated.', `<span class="head-meta">${esc(m.generatedAt ? timeFormat.format(new Date(m.generatedAt)) : 'not synced')}</span>`)}
     ${unavailable ? notice(`Monitoring is unavailable (${envelope.code || envelope.status}).`, 'bad') : ''}
@@ -1595,6 +1606,13 @@ function renderMonitoringPage() {
       <div class="fact-list">${(m.integrations || []).map((row) => `<div class="fact-row"><span>${esc(row.provider)}</span><strong>${esc(row.status)}${row.verified ? ' · verified' : ''}</strong></div>`).join('') || '<div class="fact-row"><span>Integrations</span><strong>none configured</strong></div>'}</div>
     </section>
     <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Computer use</h2><p class="section-note">Separate permission from ordinary agent tools. Every session is tenant-scoped and approval-gated for actions.</p></div><span class="head-meta">${cua?.configured ? 'bridge configured' : 'no bridge'}</span></div>
+      ${cua?.configured ? '' : notice('No CUA bridge is configured. Computer-use requests fail closed; no session is simulated.', 'warning')}
+      <div class="table-wrap"><table><thead><tr><th>Agent</th><th>Tool</th><th>Status</th><th>Target</th><th>Created</th><th>Error</th></tr></thead><tbody>
+        ${(cua?.sessions || []).map((session) => `<tr><td>${esc(session.agent_key)}</td><td><code>${esc(session.tool)}</code></td><td>${statusPill(session.status)}</td><td>${esc(short(session.target || '—', 40))}</td><td>${esc(timeFormat.format(new Date(session.created_at)))}</td><td>${esc(short(session.error || '—', 60))}</td></tr>`).join('') || '<tr><td colspan="6"><div class="small-empty">No computer sessions recorded.</div></td></tr>'}
+      </tbody></table></div>
+    </section>
+    <section class="section">
       <div class="section-head"><div><h2 class="section-title">Recent errors</h2><p class="section-note">Sanitized codes and messages, no prompts or credentials.</p></div></div>
       <div class="table-wrap"><table><thead><tr><th>Source</th><th>Code</th><th>Message</th><th>At</th></tr></thead><tbody>
         ${errors.map((row) => `<tr><td>${esc(row.source)}</td><td><code>${esc(row.code)}</code></td><td>${esc(short(row.message, 90))}</td><td>${esc(timeFormat.format(new Date(row.created_at)))}</td></tr>`).join('') || '<tr><td colspan="4"><div class="small-empty">No stored errors.</div></td></tr>'}
@@ -1609,6 +1627,9 @@ function renderN8nPage() {
   const workflows = envelope?.workflows || [];
   const executions = envelope?.executions || [];
   const templates = envelope?.templates || [];
+  const diagnostics = state.data.n8nDiagnostics && !state.data.n8nDiagnostics.__unavailable
+    ? state.data.n8nDiagnostics.diagnostics
+    : null;
   $('#view').innerHTML = `
     ${pageHead('Connections / Automation', 'n8n workflows', 'n8n owns the automation graph. Avenoris stores the tenant mapping, triggers it durably and records every execution.', `<span class="head-meta">${esc(connection?.status || 'not connected')}</span>`)}
     ${unavailable ? notice(`The n8n API is unavailable (${envelope.code || envelope.status}).`, 'bad') : ''}
@@ -1627,6 +1648,23 @@ function renderN8nPage() {
         <div class="fact-row"><span>Webhook receiver</span><strong><code>${esc(connection.webhookUrl)}</code></strong></div>
         <div class="fact-row"><span>Last checked</span><strong>${connection.lastCheckedAt ? esc(timeFormat.format(new Date(connection.lastCheckedAt))) : 'never'}</strong></div>
       </div>` : ''}
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Execution contract</h2><p class="section-note">What the server will actually do. A saved connection is not a live connection until n8n answers a health check.</p></div><span class="head-meta">${diagnostics?.live ? 'live' : diagnostics?.webhookReady ? 'webhook ready' : 'not ready'}</span></div>
+      ${diagnostics ? `<div class="panel"><div class="panel-body"><div class="fact-list">
+        <div class="fact-row"><span>Mode</span><strong>signed webhook</strong></div>
+        <div class="fact-row"><span>API-run mode</span><strong>unavailable by design</strong></div>
+        <div class="fact-row"><span>Signature</span><strong><code>${esc(diagnostics.signing?.header || 'x-avenoris-signature')}</code></strong></div>
+        <div class="fact-row"><span>Replay window</span><strong>${number(diagnostics.signing?.replayWindowSeconds || 0)} seconds</strong></div>
+        <div class="fact-row"><span>Duplicate callbacks</span><strong>${diagnostics.signing?.duplicateProtection ? 'deduplicated' : 'not recorded'}</strong></div>
+        <div class="fact-row"><span>Templates mapped</span><strong>${number((diagnostics.templates || []).filter((template) => template.mapped).length)} / ${number((diagnostics.templates || []).length)}</strong></div>
+        <div class="fact-row"><span>Queued triggers</span><strong>${number(diagnostics.jobCounts?.queued || 0)}</strong></div>
+        <div class="fact-row"><span>Failed triggers</span><strong>${number(diagnostics.jobCounts?.failed || 0)}</strong></div>
+      </div>
+      <p class="section-note" style="margin-top:12px">Each unversioned template is importable with its Webhook, normalise and response nodes. n8n must hold the provider credential. Avenoris verifies the callback signature and records one execution even when n8n retries delivery.</p>
+      ${(diagnostics.templates || []).some((template) => !template.mapped) ? notice('Some templates are not registered in this workspace yet. Registering maps the workflow to this tenant only.', 'warning') : ''}
+      ${diagnostics.live ? '' : notice('No live n8n API check has passed. Triggers may still be queued and will show their real failure until n8n answers.', 'warning')}
+      </div></div>` : notice('n8n diagnostics are unavailable for this session.', 'warning')}
     </section>
     <section class="section">
       <div class="section-head"><div><h2 class="section-title">Register a workflow</h2><p class="section-note">Start from a prepared template. The n8n workflow itself is imported in n8n.</p></div><span class="head-meta">${templates.length} templates</span></div>
@@ -1776,6 +1814,17 @@ function renderUsagePage() {
   const { overview, usage } = state.data;
   const available = usage && !usage.__unavailable;
   const rows = available ? usage.usage || [] : [];
+  const limitEnvelope = state.data.usageLimits && !state.data.usageLimits.__unavailable
+    ? state.data.usageLimits
+    : null;
+  const limitChecks = limitEnvelope?.checks || [];
+  const limitWarnings = limitEnvelope?.warnings || [];
+  const limitRow = (check, label, format = number) => {
+    const limit = check.limit === null || check.limit === undefined
+      ? 'No cap set'
+      : `${format(check.used)} / ${format(check.limit)}`;
+    return `<div class="fact-row"><span>${label}</span><strong>${limit}</strong></div>`;
+  };
   const agentTotals = new Map();
   rows.forEach((row) => {
     const key = row.agent_id || 'unassigned';
@@ -1788,7 +1837,7 @@ function renderUsagePage() {
   const failures = rows.filter((row) => row.status === 'failed').length;
 
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Insight', 'Usage and costs', 'Provider usage recorded by the backend. Token counts are provider-reported; cost fields are not exposed, so no currency figure is invented.', `<span class="head-meta">${rows.length} usage rows</span>`)}
+    ${pageHead('Workspace / Insight', 'Usage and costs', 'Provider usage recorded by the backend. Token counts are provider-reported. A cost figure appears only when the server has a configured price for the provider that answered.', `<span class="head-meta">${rows.length} usage rows</span>`)}
     ${metrics([
       { label: 'Provider requests', count: overview.usage?.requests || 0, note: 'stored aggregate' },
       { label: 'Input tokens', count: overview.usage?.inputTokens || 0, note: 'reported by provider' },
@@ -1825,13 +1874,23 @@ function renderUsagePage() {
         </section>
       </div>
       <div class="stack">
-        ${panel('Cost', 'not exposed', `<div class="panel-body">
-          <div class="metric-value" style="font-size:26px">Not exposed</div>
-          <p class="section-note" style="margin-top:8px">The API has no cost column or billing integration. A currency figure would be invented, so this surface does not show one.</p>
+        ${panel('Monthly limits', limitEnvelope?.limits?.updatedAt ? 'set by Avenoris' : 'no cap set', `<div class="panel-body">
+          ${limitWarnings.length ? notice(`${limitWarnings.some((warning) => warning.limitReached) ? 'A monthly limit has been reached.' : 'A monthly limit is close.'} Provider work is refused by the server when a hard limit is reached.`, limitWarnings.some((warning) => warning.limitReached) ? 'bad' : 'warning') : ''}
+          ${limitEnvelope ? `<div class="fact-list">
+            ${limitRow(limitChecks.find((check) => check.dimension === 'tokens') || { used: 0, limit: null }, 'Tokens this month')}
+            ${limitRow(limitChecks.find((check) => check.dimension === 'executions') || { used: 0, limit: null }, 'Executions this month')}
+            ${limitRow(limitChecks.find((check) => check.dimension === 'cost') || { used: 0, limit: null }, 'Cost this month', (value) => `$${(Number(value) / 1e6).toFixed(4)}`)}
+            <div class="fact-row"><span>Warning threshold</span><strong>${number(limitEnvelope.limits.warningPercent)}%</strong></div>
+          </div>
+          <p class="section-note" style="margin-top:12px">${limitEnvelope.costEstimated ? 'At least one usage row has no configured price, so its cost is excluded from the limit. ' : ''}Only the platform owner can change these limits, and every change is audited.</p>` : `<p class="section-note" style="margin:0">${esc(limitEnvelope?.message || 'Monthly limits are unavailable for this session.')}</p>`}
+        </div>`)}
+        ${panel('Cost', 'recorded, never estimated', `<div class="panel-body">
+          <div class="metric-value" style="font-size:26px">${limitEnvelope?.usage?.costMicros ? `$${(limitEnvelope.usage.costMicros / 1e6).toFixed(4)}` : 'No priced usage'}</div>
+          <p class="section-note" style="margin-top:8px">Cost is recorded only where a provider price is configured server-side. Unpriced requests stay unpriced instead of being assigned a guessed rate.</p>
           <div class="fact-list" style="margin-top:12px">
-            <div class="fact-row"><span>Billing source</span><strong>none</strong></div>
-            <div class="fact-row"><span>Cost per model</span><strong>not recorded</strong></div>
-            <div class="fact-row"><span>Currency</span><strong>not configured</strong></div>
+            <div class="fact-row"><span>Priced rows</span><strong>${number(Math.max(0, (limitEnvelope?.usage?.executions || 0) - (limitEnvelope?.usage?.unpricedRows || 0)))}</strong></div>
+            <div class="fact-row"><span>Unpriced rows</span><strong>${number(limitEnvelope?.usage?.unpricedRows || 0)}</strong></div>
+            <div class="fact-row"><span>Basis</span><strong>server configuration</strong></div>
           </div>
         </div>`)}
         ${panel('Performance', 'newest 50', `<div class="panel-body">
@@ -2260,7 +2319,7 @@ function renderAgentDetail(agent) {
         <div><span class="panel-meta">Allowed tools</span>
           <div class="fact-list" style="margin-top:6px">${(toolsAgent?.platformTools || []).map((tool) => `<label class="fact-row"><span><input type="checkbox" name="tools" value="${esc(tool)}" ${(toolsAgent?.allowedTools || []).includes(tool) ? 'checked' : ''}> ${esc(tool)}</span><strong>${(toolsAgent?.allowedTools || []).includes(tool) ? 'allowed' : 'off'}</strong></label>`).join('') || '<div class="fact-row"><span>No tool policy returned</span><strong>read-only</strong></div>'}</div>
         </div>
-        <label class="memory-check"><input type="checkbox" name="enabled" ${agent.tenantEnabled ? 'checked' : ''} ${agent.platformPaused ? 'disabled' : ''}> Agent enabled</label>
+        <label class="memory-check"><input type="checkbox" name="enabled" ${agent.storedEnabled ? 'checked' : ''} ${agent.platformPaused ? 'disabled' : ''}> Agent enabled</label>
         ${agent.platformPaused ? '<p class="section-note">This specialist is paused by the platform. A workspace owner cannot re-enable it.</p>' : ''}
         <div class="form-actions"><button class="button small primary" type="submit">Save agent</button></div>
       </form>
@@ -2316,6 +2375,23 @@ async function resumeOrchestrationRun(id) {
       headers: { 'x-csrf-token': state.me.csrfToken }
     });
     toast('Orchestration resumed.');
+    await loadWorkspace();
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function cancelOrchestrationRun(id) {
+  const button = $(`[data-orchestration-cancel="${id}"]`);
+  if (button) button.disabled = true;
+  try {
+    await api(`/api/business/orchestrations/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ reason: 'Cancelled from the orchestrator' })
+    });
+    toast('Orchestration cancelled.');
     await loadWorkspace();
   } catch (error) {
     if (button) button.disabled = false;
@@ -2431,6 +2507,9 @@ async function submitAuth(event) {
       else showNoWorkspace();
     } else {
       await loadWorkspace();
+      if (!ROUTES.has(location.hash.replace(/^#\/?/, ''))) {
+        history.replaceState(null, '', '#command');
+      }
     }
   } catch (err) {
     fail(err.message);
@@ -2524,6 +2603,7 @@ async function copyInvitation(url) {
 async function openBusiness(id) {
   try {
     const detail = await api(`/api/owner/businesses/${encodeURIComponent(id)}`);
+    const limits = await optional(`/api/owner/businesses/${encodeURIComponent(id)}/usage-limits`);
     const business = detail.business;
     const agents = detail.agents || [];
     const tasks = detail.tasks || [];
@@ -2540,7 +2620,25 @@ async function openBusiness(id) {
       <section class="detail-section"><h3>Agents</h3><div class="detail-list">${agents.map((agent) => { const platformPaused = Number(agent.platform_disabled || 0) === 1; return `<div class="detail-list-row owner-agent-row"><span>${esc(agent.name)} <small>${esc(agent.agent_key)}${agent.enabled ? '' : ' · tenant paused'}</small></span><span class="row-actions"><b>${platformPaused ? 'platform paused' : 'platform enabled'}</b><button class="button small ghost" type="button" data-owner-agent="${esc(agent.id)}" data-owner-business="${esc(business.id)}" data-owner-enabled="${platformPaused ? 'true' : 'false'}">${platformPaused ? 'Resume' : 'Pause'}</button></span></div>`; }).join('') || '<div class="small-empty">No agent rows.</div>'}</div></section>
       <section class="detail-section"><h3>Members</h3><div class="detail-list">${members.map((member) => `<div class="detail-list-row"><span>${esc(member.name)} <small>${esc(member.email)}</small></span><b>${esc(member.role)}</b></div>`).join('') || '<div class="small-empty">No members yet.</div>'}</div></section>
       <section class="detail-section"><h3>Newest tasks</h3><div class="detail-list">${tasks.slice(0, 8).map((task) => `<div class="detail-list-row"><span>${esc(task.title)} <small>${esc(statusMeta(task.status).label)}</small></span><span class="row-actions">${task.status === 'needs_approval' ? `<button class="button small primary" type="button" data-owner-task-decision="approve" data-owner-task="${esc(task.id)}" data-owner-business="${esc(business.id)}">Approve</button><button class="button small ghost" type="button" data-owner-task-decision="reject" data-owner-task="${esc(task.id)}" data-owner-business="${esc(business.id)}">Reject</button>` : `<b>${esc(statusMeta(task.status).label)}</b>`}</span></div>`).join('') || '<div class="small-empty">No tasks stored.</div>'}</div></section>
-      <div>${notice('Platform administrators can inspect a tenant, pause or enable agents and decide approval-gated tasks. Customer work is changed only through these audited controls.', '', 'lock')}</div>
+      <section class="detail-section"><h3>Monthly usage and limits</h3>
+        ${limits && !limits.__unavailable ? `<div class="fact-list">
+          <div class="fact-row"><span>Tokens used this month</span><strong>${number(limits.usage?.tokens || 0)}</strong></div>
+          <div class="fact-row"><span>Executions this month</span><strong>${number(limits.usage?.executions || 0)}</strong></div>
+          <div class="fact-row"><span>Cost recorded</span><strong>${limits.usage?.costMicros ? `$${(limits.usage.costMicros / 1e6).toFixed(4)}` : 'none priced'}</strong></div>
+        </div>
+        <form data-owner-limits-form data-business="${esc(business.id)}" class="stack" style="gap:8px;margin-top:10px">
+          <div class="form-row">
+            <label class="field grow"><span>Monthly tokens</span><input name="monthlyTokenLimit" type="number" min="0" step="1" placeholder="No cap" value="${limits.limits?.monthlyTokenLimit ?? ''}"></label>
+            <label class="field grow"><span>Monthly cost (USD)</span><input name="monthlyCostLimitUsd" type="number" min="0" step="0.01" placeholder="No cap" value="${limits.limits?.monthlyCostLimitMicros != null ? (limits.limits.monthlyCostLimitMicros / 1e6).toFixed(2) : ''}"></label>
+          </div>
+          <div class="form-row">
+            <label class="field grow"><span>Monthly executions</span><input name="monthlyExecutionLimit" type="number" min="0" step="1" placeholder="No cap" value="${limits.limits?.monthlyExecutionLimit ?? ''}"></label>
+            <label class="field grow"><span>Warning threshold (%)</span><input name="warningPercent" type="number" min="1" max="100" step="1" value="${limits.limits?.warningPercent ?? 80}"></label>
+          </div>
+          <div class="form-actions"><button class="button small primary" type="button" data-owner-limits-save="${esc(business.id)}">Save limits</button><span class="panel-meta">An empty field removes that cap. Every change is audited.</span></div>
+        </form>` : notice(limits?.message || 'Usage limits are unavailable for this business.', 'warning')}
+      </section>
+      <div>${notice('Platform administrators can inspect a tenant, pause or enable agents, decide approval-gated tasks and set usage caps. Customer work is changed only through these audited controls.', '', 'lock')}</div>
     `);
   } catch (error) {
     toast(error.message);
@@ -2557,6 +2655,33 @@ async function decideOwnerTask(businessId, taskId, decision) {
     toast(decision === 'approve' ? 'Task approved.' : 'Task rejected.');
     await openBusiness(businessId);
   } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function saveOwnerLimits(businessId) {
+  const form = $(`[data-owner-limits-form][data-business="${businessId}"]`);
+  const button = $(`[data-owner-limits-save="${businessId}"]`);
+  if (!form) return;
+  if (button) button.disabled = true;
+  const raw = new FormData(form);
+  const numberOrNull = (value) => (String(value || '').trim() === '' ? null : Number(value));
+  const costUsd = numberOrNull(raw.get('monthlyCostLimitUsd'));
+  try {
+    await api(`/api/owner/businesses/${encodeURIComponent(businessId)}/usage-limits`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({
+        monthlyTokenLimit: numberOrNull(raw.get('monthlyTokenLimit')),
+        monthlyCostLimitMicros: costUsd === null ? null : Math.round(costUsd * 1e6),
+        monthlyExecutionLimit: numberOrNull(raw.get('monthlyExecutionLimit')),
+        warningPercent: Number(raw.get('warningPercent') || 80)
+      })
+    });
+    toast('Usage limits saved.');
+    await openBusiness(businessId);
+  } catch (error) {
+    if (button) button.disabled = false;
     toast(error.message);
   }
 }
@@ -2870,6 +2995,8 @@ function init() {
     if (resumeRun) { event.preventDefault(); resumeOrchestrationRun(resumeRun.dataset.orchestrationResume); return; }
     const verifyRun = target.closest('[data-orchestration-verify]');
     if (verifyRun) { event.preventDefault(); retryOrchestrationVerification(verifyRun.dataset.orchestrationVerify); return; }
+    const cancelRun = target.closest('[data-orchestration-cancel]');
+    if (cancelRun) { event.preventDefault(); cancelOrchestrationRun(cancelRun.dataset.orchestrationCancel); return; }
     const openRun = target.closest('[data-orchestration-open]');
     if (openRun) { event.preventDefault(); openOrchestration(openRun.dataset.orchestrationOpen); return; }
     const integrationOauth = target.closest('[data-integration-oauth]');
@@ -2911,6 +3038,8 @@ function init() {
     if (copyInvite) { event.preventDefault(); copyInvitation(copyInvite.dataset.copyInvite); return; }
     const businessOpen = target.closest('[data-business-open]');
     if (businessOpen) { event.preventDefault(); openBusiness(businessOpen.dataset.businessOpen); return; }
+    const limitsSave = target.closest('[data-owner-limits-save]');
+    if (limitsSave) { event.preventDefault(); saveOwnerLimits(limitsSave.dataset.ownerLimitsSave); return; }
     const ownerAgent = target.closest('[data-owner-agent]');
     if (ownerAgent) { event.preventDefault(); setOwnerAgent(ownerAgent.dataset.ownerBusiness, ownerAgent.dataset.ownerAgent, ownerAgent.dataset.ownerEnabled === 'true'); return; }
     const ownerTask = target.closest('[data-owner-task-decision]');
@@ -2923,7 +3052,7 @@ function init() {
     if (workflowRun) { event.preventDefault(); runWorkflow(workflowRun.dataset.workflowRun); return; }
   });
 
-  $('#view').addEventListener('submit', (event) => {
+  document.addEventListener('submit', (event) => {
     if (event.target.id === 'command-form') { event.preventDefault(); submitCommand(event.target); }
     if (event.target.id === 'team-form') { event.preventDefault(); submitTeam(event.target); }
     if (event.target.id === 'settings-form') { event.preventDefault(); submitSettings(event.target); }
@@ -2951,6 +3080,7 @@ function init() {
   });
 
   window.addEventListener('hashchange', () => {
+    closeInspector();
     const inviteMatch = /(?:^|[#&?])invite=([A-Za-z0-9_-]{20,200})/.exec(location.hash);
     if (inviteMatch) {
       closeNav({ restoreFocus: false });

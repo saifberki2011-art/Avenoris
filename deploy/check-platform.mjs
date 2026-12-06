@@ -26,7 +26,7 @@ const migrations = [
   "0005_legacy_knowledge_permissions.sql",
   "0006_orchestrator.sql",
   "0007_platform.sql",
-  "0008_agent_policy.sql",
+  "0008_agent_policy.sql", "0009_execution.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrations) {
@@ -63,10 +63,16 @@ function assert(condition, label) {
 /* Every migration after the first must be safe to apply to an existing
    database. Re-running the newest file must not throw or duplicate a row. */
 d1.exec(readFileSync(new URL("./db/migrations/0008_agent_policy.sql", import.meta.url), "utf8"));
+d1.exec(readFileSync(new URL("./db/migrations/0009_execution.sql", import.meta.url), "utf8"));
 assert(
   (await d1.prepare("SELECT version FROM schema_migrations WHERE version = '0008_agent_policy'").first())
     ?.version === "0008_agent_policy",
   "the agent policy migration is recorded and re-runnable",
+);
+assert(
+  (await d1.prepare("SELECT version FROM schema_migrations WHERE version = '0009_execution'").first())
+    ?.version === "0009_execution",
+  "the execution migration is recorded and re-runnable",
 );
 
 const state = {
@@ -88,6 +94,19 @@ const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init = {}) => {
   const url = String(input);
   state.calls.push({ url, method: init.method || "GET", headers: init.headers || {}, body: init.body });
+  if (url.startsWith("https://cua.local.test")) {
+    if (url.endsWith("/v1/sessions")) return response({ sessionRef: "cua-test-session" });
+    if (url.endsWith("/v1/sessions/end")) return response({ ok: true });
+    if (url.endsWith("/v1/actions")) {
+      return response({
+        observed: "Avenoris dashboard loaded",
+        password: "must-not-be-stored",
+        cookie: "must-not-be-stored",
+        nested: { authorization: "must-not-be-stored", visibleText: "Settings" },
+      });
+    }
+    return response({ error: "unknown bridge path" }, 404);
+  }
   if (url.includes("api.groq.com")) {
     if (state.groq === "500") return response({ error: "provider down" }, 500);
     if (state.groq === "429-once") {
@@ -762,6 +781,189 @@ const expiredAfter = await platformStore.getJob(expired.id);
 assert(expiredAfter.status === "failed", "a job that exhausts retries is closed as failed");
 assert((await platformStore.listErrors(a.business.id)).length >= 1, "a failed job writes a stored error");
 
+// A stale orchestration is resumed by the durable watcher rather than being
+// left running forever or run a second time by a live request.
+const recoveryRunId = crypto.randomUUID();
+await store.createOrchestratorRun({
+  id: recoveryRunId,
+  businessId: a.business.id,
+  goal: "Recover an interrupted operator briefing after a Worker restart.",
+  userId: a.user.id,
+  now: new Date(Date.now() - 10 * 60_000).toISOString(),
+});
+await store.saveOrchestratorPlan({
+  id: recoveryRunId,
+  businessId: a.business.id,
+  plan: {
+    summary: "Deliver and verify the recovered briefing.",
+    steps: [
+      {
+        agentKey: "assistant",
+        title: "Recovered briefing",
+        instruction: "Deliver the interrupted operator briefing.",
+        dependsOn: [],
+      },
+    ],
+  },
+  summary: "Deliver and verify the recovered briefing.",
+  now: new Date(Date.now() - 10 * 60_000).toISOString(),
+});
+await store.createOrchestratorStep({
+  id: crypto.randomUUID(),
+  runId: recoveryRunId,
+  businessId: a.business.id,
+  stepIndex: 0,
+  agentKey: "assistant",
+  title: "Recovered briefing",
+  instruction: "Deliver the interrupted operator briefing.",
+  dependsOn: [],
+  now: new Date(Date.now() - 10 * 60_000).toISOString(),
+});
+await d1
+  .prepare("UPDATE orchestrator_runs SET updated_at = ? WHERE id = ?")
+  .bind(new Date(Date.now() - 5 * 60_000).toISOString(), recoveryRunId)
+  .run();
+await platformStore.enqueueJob({
+  id: crypto.randomUUID(),
+  businessId: a.business.id,
+  kind: "orchestration.watch",
+  payload: { runId: recoveryRunId },
+  runAt: new Date(Date.now() - 60_000).toISOString(),
+  maxAttempts: 3,
+  now: new Date(Date.now() - 60_000).toISOString(),
+});
+const recoveryAi = async (input) => {
+  if (String(input.prompt || "").includes("Verify whether")) {
+    return {
+      ok: true,
+      output: JSON.stringify({ pass: true, summary: "Recovered work verified.", issues: [] }),
+      provider: "fake",
+      model: "fake",
+      requestId: crypto.randomUUID(),
+    };
+  }
+  return {
+    ok: true,
+    output: "Recovered step output.",
+    provider: "fake",
+    model: "fake",
+    requestId: crypto.randomUUID(),
+  };
+};
+const recoverySummary = await runDueJobs({
+  platformStore,
+  env,
+  limit: 3,
+  executeBusinessAi: recoveryAi,
+});
+assert(recoverySummary.claimed >= 1, "the durable watcher claims the recovery job");
+const recoveredRun = await store.getOrchestratorRun(a.business.id, recoveryRunId);
+assert(recoveredRun.status === "completed", "a stale orchestration is recovered and completed");
+assert(
+  (await store.listOrchestratorSteps(a.business.id, recoveryRunId))[0].status === "completed",
+  "recovery resumes from the persisted step state",
+);
+const recoveryJob = await platformStore.first(
+  "SELECT status FROM background_jobs WHERE business_id = ? AND kind = 'orchestration.watch' ORDER BY created_at DESC LIMIT 1",
+  a.business.id,
+);
+assert(recoveryJob.status === "completed", "the recovery job records its completion");
+
+const cancelledRunId = crypto.randomUUID();
+await store.createOrchestratorRun({
+  id: cancelledRunId,
+  businessId: a.business.id,
+  goal: "Cancel this long-running operator request safely.",
+  userId: a.user.id,
+  now: new Date().toISOString(),
+});
+await store.saveOrchestratorPlan({
+  id: cancelledRunId,
+  businessId: a.business.id,
+  plan: {
+    summary: "A cancellable briefing.",
+    steps: [
+      {
+        agentKey: "assistant",
+        title: "Cancellable step",
+        instruction: "Deliver a briefing that will be cancelled.",
+        dependsOn: [],
+      },
+    ],
+  },
+  summary: "A cancellable briefing.",
+  now: new Date().toISOString(),
+});
+await store.createOrchestratorStep({
+  id: crypto.randomUUID(),
+  runId: cancelledRunId,
+  businessId: a.business.id,
+  stepIndex: 0,
+  agentKey: "assistant",
+  title: "Cancellable step",
+  instruction: "Deliver a briefing that will be cancelled.",
+  dependsOn: [],
+  now: new Date().toISOString(),
+});
+const cancelled = await request(`/api/business/orchestrations/${cancelledRunId}/cancel`, {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { reason: "No longer needed" },
+});
+assert(cancelled.response.status === 200, "an owner can cancel an active orchestration");
+assert(cancelled.payload.run.status === "cancelled", "a cancelled run is terminal");
+assert(
+  cancelled.payload.run.steps[0].status === "skipped",
+  "queued work is skipped on cancellation",
+);
+const cancelledJob = await platformStore.enqueueJob({
+  id: crypto.randomUUID(),
+  businessId: a.business.id,
+  kind: "orchestration.watch",
+  payload: { runId: cancelledRunId },
+  runAt: new Date().toISOString(),
+  maxAttempts: 2,
+  now: new Date().toISOString(),
+});
+await runDueJobs({ platformStore, env, limit: 2, executeBusinessAi: recoveryAi });
+assert(
+  (await platformStore.getJob(cancelledJob.id)).status === "completed",
+  "the watcher closes cleanly for a cancelled run",
+);
+assert(
+  (await store.getOrchestratorRun(a.business.id, cancelledRunId)).status === "cancelled",
+  "recovery never reopens a cancelled run",
+);
+
+// A stale worker with the wrong lease token cannot finalize a job.
+const leaseJob = await platformStore.enqueueJob({
+  id: crypto.randomUUID(),
+  businessId: a.business.id,
+  kind: "n8n.trigger",
+  payload: { executionId: "none" },
+  runAt: new Date().toISOString(),
+  maxAttempts: 2,
+  now: new Date().toISOString(),
+});
+const claimedLease = await platformStore.claimDueJob(
+  new Date().toISOString(),
+  new Date(Date.now() + 60_000).toISOString(),
+);
+assert(claimedLease?.id === leaseJob.id, "a due job is claimed with a lease token");
+const staleFinish = await platformStore.finishJob(leaseJob.id, new Date().toISOString(), "wrong-token");
+assert(staleFinish === false, "a stale worker cannot finalize a claimed job");
+const stillRunning = await platformStore.getJob(leaseJob.id);
+assert(stillRunning.status === "running", "the lease owner keeps the job");
+await platformStore.failJob({
+  id: leaseJob.id,
+  error: "test cleanup",
+  retry: false,
+  runAt: new Date().toISOString(),
+  now: new Date().toISOString(),
+  leaseToken: claimedLease.lease_token,
+});
+
 /* --------------------------------------------------------------- monitoring */
 
 const monitoring = await request("/api/business/monitoring", { cookie: a.cookie });
@@ -906,6 +1108,56 @@ const ownerMonitoring = await request("/api/owner/monitoring", { cookie: a.cooki
 assert(ownerMonitoring.payload.monitoring.businesses >= 2, "a platform owner sees platform totals");
 assert(typeof ownerMonitoring.payload.monitoring.usage.costMicros === "number", "platform monitoring reports stored cost");
 
+/* ------------------------------------------------------ usage limits */
+
+const noLimits = await request("/api/business/usage-limits", { cookie: a.cookie });
+assert(noLimits.response.status === 200, "a workspace can read its usage limits");
+assert(noLimits.payload.limits.monthlyTokenLimit === null, "a new workspace has no invented limit");
+const limited = await request(`/api/owner/businesses/${a.business.id}/usage-limits`, {
+  method: "PATCH",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { monthlyTokenLimit: 1, warningPercent: 80 },
+});
+assert(limited.response.status === 200, "the platform owner can set a usage limit");
+assert(limited.payload.limits.monthlyTokenLimit === 1, "the usage limit is persisted");
+const blockedAi = await request("/api/business/ai/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { agentId: "research", prompt: "This call must be refused by the monthly limit." },
+});
+assert(blockedAi.response.status === 402, "the monthly token limit blocks provider work");
+assert(
+  blockedAi.payload.error.code === "USAGE_TOKEN_LIMIT_REACHED",
+  "the limit refusal names the exceeded dimension",
+);
+const limitedView = await request("/api/business/usage-limits", { cookie: a.cookie });
+assert(
+  limitedView.payload.warnings.some((warning) => warning.limitReached),
+  "the workspace sees a reached-limit warning",
+);
+const auditLimit = await platformStore.first(
+  "SELECT action FROM audit_log WHERE business_id = ? AND action = 'platform.usage_limits_updated' LIMIT 1",
+  a.business.id,
+);
+assert(Boolean(auditLimit), "an administrative limit change is audited");
+const raised = await request(`/api/owner/businesses/${a.business.id}/usage-limits`, {
+  method: "PATCH",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { monthlyTokenLimit: 100_000_000, warningPercent: 80 },
+});
+assert(raised.response.status === 200, "the platform owner can raise a usage limit");
+state.groq = "ok";
+const unblockedAi = await request("/api/business/ai/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { agentId: "research", prompt: "Provider work resumes after the limit is raised." },
+});
+assert(unblockedAi.response.status === 200, "provider work resumes after an override");
+
 /* ------------------------------------------------------- sessions/security */
 
 const secondLogin = await request("/api/auth/login", {
@@ -965,6 +1217,129 @@ const pendingN8n = await request("/api/business/n8n/connection", {
 assert(pendingN8n.response.status === 201, "a webhook-only n8n connection can be saved without an API key");
 assert(pendingN8n.payload.connection.status === "pending", "a connection without a key is pending, not an error");
 assert(typeof pendingN8n.payload.webhookSecret === "string", "the first connection returns its signing secret");
+
+/* ------------------------------------------------------- computer use */
+
+const cuaUnavailable = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    agentKey: "developer",
+    tool: "computer.observe",
+    input: { target: "browser", instruction: "Read the dashboard state." },
+  },
+});
+assert(cuaUnavailable.response.status === 409, "computer use fails closed without a bridge");
+assert(
+  cuaUnavailable.payload.error.code === "CUA_BRIDGE_NOT_CONFIGURED",
+  "the missing CUA bridge is reported explicitly",
+);
+const failedSessions = await platformStore.listComputerSessions(a.business.id, 10);
+assert(
+  failedSessions.some((session) => session.status === "failed"),
+  "a failed computer session is recorded",
+);
+const cuaUnauthorized = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    agentKey: "research",
+    tool: "computer.observe",
+    input: { target: "browser" },
+  },
+});
+assert(cuaUnauthorized.response.status === 403, "only an authorized agent may request computer use");
+assert(
+  cuaUnauthorized.payload.error.code === "TOOL_NOT_PERMITTED",
+  "computer-use permission is separate from ordinary agent access",
+);
+const cuaAct = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    agentKey: "developer",
+    tool: "computer.act",
+    input: { target: "browser", action: "click", selector: "#save" },
+  },
+});
+assert(cuaAct.response.status === 202, "a computer action always waits for approval");
+const cuaTaskId = cuaAct.payload.execution.approvalTaskId;
+const cuaApprovedWithoutBridge = await request(`/api/business/tasks/${cuaTaskId}/decision`, {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { decision: "approve" },
+});
+assert(cuaApprovedWithoutBridge.response.status === 200, "the approval decision is recorded");
+assert(
+  cuaApprovedWithoutBridge.payload.tool?.status === "failed",
+  "an approved action cannot claim success without a bridge",
+);
+
+env.CUA_BRIDGE_URL = "https://cua.local.test";
+env.CUA_BRIDGE_SECRET = "cua-test-secret-at-least-16";
+state.calls.length = 0;
+const cuaObserve = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    agentKey: "developer",
+    tool: "computer.observe",
+    input: { target: "browser", instruction: "Read the dashboard state." },
+  },
+});
+assert(cuaObserve.response.status === 200, "an authorized observation runs through the bridge");
+assert(
+  cuaObserve.payload.execution.output?.result?.observed === "Avenoris dashboard loaded",
+  "the bridge observation is returned",
+);
+const cuaCallText = JSON.stringify(
+  state.calls.filter((call) => call.url.startsWith("https://cua.local.test")),
+);
+assert(
+  !cuaCallText.includes("must-not-be-stored"),
+  "passwords, cookies and authorization values never reach the stored session",
+);
+const cuaSessionList = await request("/api/business/computer-sessions", { cookie: a.cookie });
+assert(cuaSessionList.payload.configured === true, "the workspace sees the bridge as configured");
+assert(
+  cuaSessionList.payload.sessions.some((session) => session.status === "completed"),
+  "a completed computer session is recorded",
+);
+const cuaActConfigured = await request("/api/business/tools/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {
+    agentKey: "developer",
+    tool: "computer.act",
+    input: { target: "browser", action: "click", selector: "#save" },
+  },
+});
+assert(cuaActConfigured.response.status === 202, "a configured computer action still needs approval");
+const cuaApprove = await request(
+  `/api/business/tasks/${cuaActConfigured.payload.execution.approvalTaskId}/decision`,
+  {
+    method: "POST",
+    cookie: a.cookie,
+    csrf: a.csrf,
+    body: { decision: "approve" },
+  },
+);
+assert(cuaApprove.payload.tool?.status === "completed", "the approved computer action executes once");
+const actionCalls = state.calls.filter((call) => call.url.endsWith("/v1/actions"));
+assert(actionCalls.length === 2, "each observed or approved action opens its own bridge call");
+const actionBodies = actionCalls.map((call) => String(call.body));
+assert(
+  actionBodies.every((body) => !body.includes("password") && !body.includes("cookie")),
+  "the bridge request carries no browser secrets",
+);
+delete env.CUA_BRIDGE_URL;
+delete env.CUA_BRIDGE_SECRET;
 
 const storedDocumentId = crypto.randomUUID();
 await platformStore.createDocument({

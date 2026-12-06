@@ -66,11 +66,46 @@ write tool. Approving that task through
 `tool` object with the real result. `GET /api/business/tools/executions` is the
 history. The product client exposes both from the Integrations screen.
 
+## Orchestrator and execution tools
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/business/orchestrations?full=1` | stored runs, steps and handoffs |
+| `POST` | `/api/business/orchestrations` | plan and execute a goal (owner + `ai.execute`) |
+| `GET` | `/api/business/orchestrations/:id` | one run with step tool records |
+| `POST` | `/api/business/orchestrations/:id/resume` | recover an AI-approval step after a crash |
+| `POST` | `/api/business/orchestrations/:id/verify` | retry verification on `needs_review` |
+| `POST` | `/api/business/orchestrations/:id/cancel` | cancel queued/running/approval/review work |
+
+A plan step may declare `"tool": { "name": "business.search", "input": { "query": "hours" } }`.
+The planner prompt receives only the tools each enabled agent may use. The server
+rejects unknown tools and tools outside the agent's platform policy before any
+task is created. A read tool runs at step time, its tenant-scoped result is stored
+on `orchestrator_step_tools` and added to that step's context. A write tool creates
+its own approval task; the run reaches `needs_approval` and resumes only after the
+approved tool has executed. A duplicate decision returns `409` and cannot send a
+second email, calendar event or webhook.
+
+```json
+{ "summary": "...", "steps": [
+  { "agentKey": "research", "title": "Check hours", "instruction": "...",
+    "dependsOn": [], "tool": { "name": "business.search", "input": { "query": "Opening hours" } } },
+  { "agentKey": "support", "title": "Prepare reply", "instruction": "...", "dependsOn": [0],
+    "tool": { "name": "email.send", "input": { "to": "customer@example.test", "subject": "...", "text": "..." } } }
+] }
+```
+
+Every run also enqueues an `orchestration.watch` job. If the request dies after a
+step is persisted, a stale run is claimed and resumed from its persisted steps.
+Planning that never saved a plan closes as failed rather than inventing steps.
+The watcher leaves `needs_approval`, `needs_review` and terminal runs alone.
+
 ## n8n
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/business/n8n` | connection, templates, workflows, recent executions |
+| `GET` | `/api/business/n8n/diagnostics` | live/ready state, signing contract, mapped templates, job counts |
 | `POST` | `/api/business/n8n/connection` | save/update connection, verify; returns a new signing secret once |
 | `POST` | `/api/business/n8n/connection/test` | re-check |
 | `POST` | `/api/business/n8n/connection/disconnect` | delete credentials |
@@ -88,6 +123,8 @@ history. The product client exposes both from the Integrations screen.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/business/monitoring` | stored task/tool/job/error/usage counts |
+| `GET` | `/api/business/usage-limits` | monthly token/cost/execution usage and warnings |
+| `GET` | `/api/business/computer-sessions` | bridge readiness and session history |
 | `GET` | `/api/business/errors` | sanitized error rows |
 | `GET` | `/api/business/export` | tenant JSON export (secrets removed) |
 | `DELETE` | `/api/business/workspace` | confirmed cascade delete |
@@ -97,6 +134,8 @@ history. The product client exposes both from the Integrations screen.
 | `GET` | `/api/owner/monitoring` | platform totals (platform owner) |
 | `GET` | `/api/owner/jobs` | recent jobs (platform owner) |
 | `POST` | `/api/owner/jobs/pump` | drain due jobs and recover expired leases |
+| `GET` | `/api/owner/businesses/:id/usage-limits` | per-tenant monthly limits (platform owner) |
+| `PATCH` | `/api/owner/businesses/:id/usage-limits` | set limits; audited (platform owner) |
 
 ## Error codes
 
@@ -117,6 +156,13 @@ history. The product client exposes both from the Integrations screen.
 | `OBJECT_DELETE_FAILED` | 502 | object storage could not be cleared; deletion was not started |
 | `STORAGE_NOT_CONFIGURED` | 503 | document needs R2 |
 | `RATE_LIMITED` | 429 | durable bucket exhausted |
+| `USAGE_TOKEN_LIMIT_REACHED` | 402 | monthly token cap reached; no provider call made |
+| `USAGE_COST_LIMIT_REACHED` | 402 | monthly priced-spend cap reached |
+| `USAGE_EXECUTION_LIMIT_REACHED` | 402 | monthly execution cap reached |
+| `INVALID_PLAN_TOOL` | 502 | planner invented or overreached a tool; plan refused |
+| `CUA_BRIDGE_NOT_CONFIGURED` | 409 | no computer-use bridge; fails closed |
+| `CUA_TIMEOUT` / `CUA_UNREACHABLE` | 504/502 | bridge did not answer |
+| `ORCHESTRATION_TOOL_APPROVAL_REQUIRED` | 409 | do not resume a tool step through the AI resume route |
 
 Provider, tool and webhook failures are sanitized; prompts, document text and
 credentials are never returned in an error.

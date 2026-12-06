@@ -115,14 +115,16 @@ no animation dependency.
 
 ## Multi-agent orchestrator
 
-- `POST /api/business/orchestrations` first runs an authorized read-only
-  business-knowledge lookup (recorded as a tool execution) and then asks the
-  configured cloud provider for a JSON delegation plan. The plan is validated against the
-  business's enabled agents and a strict dependency rule before any task is
-  created.
+- `POST /api/business/orchestrations` asks the configured cloud provider for a
+  JSON delegation plan. The plan is validated against the business's enabled
+  agents, a strict dependency rule and the tool registry. A step can declare a
+  tool; the server rejects unknown tools and tools outside that agent's
+  platform + tenant policy before any task is created.
 - Each delegated step is a real persisted task with its own provider call,
   bounded shared context, retry count, output and handoff messages. A later
-  step receives its dependencies' outputs.
+  step receives its dependencies' outputs. Read tools execute at step time with
+  a tenant-scoped audit record and result; write tools create their own approval
+  task, pause the run and execute exactly once after approval.
 - A sensitive step pauses the run for owner approval; approving resumes at the
   next step, rejecting closes the run. If the decision was persisted but the
   resume was interrupted, `POST /api/business/orchestrations/:id/resume`
@@ -130,11 +132,19 @@ no animation dependency.
 - A final verifier can pass, veto or be recorded as unavailable. A verifier
   outage closes the run as `needs_review`, never as a silent pass. Late steps
   after a terminal failure are marked `skipped`.
+- Every run enqueues a durable `orchestration.watch` job. A request that dies
+  after a step was saved is claimed after its lease goes stale and resumes from
+  persisted state; an abandoned plan is failed instead of invented. Workflow
+  runs have the equivalent `workflow.watch` guard, which never replays an
+  in-flight step.
 - Runs, steps, messages, usage and audit rows are tenant-scoped. Another tenant
   gets `404` even with a valid run id. The internal Orchestrator surface is at
   `/os/#orchestrator`; it is not part of the public website. Every planner,
   specialist and verifier call is attributed to its `orchestrator_run_id` in
   `ai_usage`.
+- Monthly token, priced-cost and execution limits are enforced before every
+  provider call. Unpriced calls are excluded from cost limits; no price is
+  guessed. The platform owner can set and audit overrides per tenant.
 
 ## Free cloud AI configuration
 
@@ -164,7 +174,8 @@ honest result is `AI_NOT_CONFIGURED` with no fabricated plan.
   versus partial features, security findings, licensing and the port map.
 - `docs/FREE-HOSTING.md` — the €0 hosting investigation and exact limits.
 - `docs/CUA-SETUP.md` — CUA Driver installation, agent connection, verification
-  evidence, the proposed local bridge architecture and its security boundary.
+  evidence, the implemented Avenoris bridge client/protocol and the missing
+  local bridge runtime.
 - `docs/PLATFORM-API.md` — endpoints for integrations, documents, tools, n8n and
   operations.
 - `docs/INTEGRATIONS.md` — encryption, OAuth, provider actions, n8n procedures
@@ -213,8 +224,10 @@ AI key. After you add one to `.env`, real calls go to that cloud provider.
 bun run check:onboarding # public request, approval, invitation, surface and isolation checks
 bun run check:tenant    # 128 tenant, auth, knowledge, approval and isolation checks
 bun run check:workflows # 53 workflow execution, chaining, concurrency, stale-run and approval checks
-bun run check:orchestrator # 58 planner, delegation, retry, verification, recovery, approval and isolation checks
-bun run check:platform  # 136 provider-chain, document, integration, n8n, tool, job, agent-policy and account checks
+bun run check:orchestrator # 85 planner, per-step tool, approval, exactly-once, recovery and isolation checks
+bun run check:platform  # 176 provider-chain, document, integration, n8n, tool, job, limit, CUA and account checks
+bun run check:n8n       # 165 static checks over the six importable n8n templates
+bun run check:acceptance # 31 end-to-end business request and failure-path checks
 bun run check:ai        # 80 AI engine, provider adapter, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
 bun run build           # bundles the backend Worker graph to build/worker.js

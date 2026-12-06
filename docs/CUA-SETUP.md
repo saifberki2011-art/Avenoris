@@ -155,27 +155,49 @@ browser or native application
 Avenoris Worker stores tool_execution result + audit row
 ```
 
-Requirements if this is built later:
+## Implemented Avenoris side
 
-1. A new read/write tool pair in `deploy/tenant/tools.js` (for example
-   `computer.observe` and `computer.act`). `computer.act` must be a write tool,
-   so it always requires a human approval before it runs.
-2. The bridge listens on `127.0.0.1` only, is started deliberately by the
-   operator, and authenticates every request with a bridge secret stored as a
-   Worker secret and a bridge-side environment variable. It must reject
-   unsigned requests and requests from other origins.
-3. The bridge maps one approved `tool_execution` to one CUA session, with an
-   explicit target window or profile. It must not attach to a signed-in personal
-   browser profile unless the operator selected that profile on purpose.
-4. Every action returns a bounded, structured log (action, target, outcome). No
-   screenshots, keystrokes or page contents are stored unless the operator
-   enables that explicitly.
-5. The bridge is never exposed publicly, never auto-started, and fails closed
-   when the driver is not running.
+`deploy/tenant/cua.js` now implements the Worker side of that bridge:
 
-None of this bridge code exists in the repository. Adding it is a separate,
-reviewed change that needs the operator present, because it grants real control
-of this computer.
+1. `computer.observe` (read, still high risk) and `computer.act` (write, always
+   approval) are registry tools. Only the `developer` agent has them by default;
+   a tenant can remove them, never grant them to another agent.
+2. Every call is tenant-scoped and passes the agent policy check before the
+   bridge is contacted. `computer.act` creates an approval task; the bridge is
+   not called until that task is approved.
+3. The bridge URL must be HTTPS and comes only from Worker configuration. Every
+   request carries `x-avenoris-bridge-secret`; no user cookie or session token
+   is ever sent to the bridge.
+4. Results are recursively sanitized before storage: password, cookie, token,
+   secret, authorization and API-key fields are removed, and screenshot/image
+   values are reduced to a digest.
+5. `computer_use_sessions` records requested/running/completed/failed/timed_out
+   sessions and a bounded action log. A missing bridge fails closed with
+   `CUA_BRIDGE_NOT_CONFIGURED`; no session is simulated.
+6. The bridge is never auto-started by Avenoris. `CUA_BRIDGE_URL` and
+   `CUA_BRIDGE_SECRET` (≥16 chars) are required; an outage returns a timeout or
+   unreachable error and the session closes as `timed_out` or `failed`.
+
+## Bridge protocol
+
+All requests are `POST` JSON with `x-avenoris-bridge-secret`.
+
+| Path | Body | Response |
+| --- | --- | --- |
+| `/v1/sessions` | `{ requestId, tenant, agent, target, mode, input }` | `{ sessionRef }` |
+| `/v1/actions` | `{ sessionRef, tenant, agent, input }` | bounded JSON observation |
+| `/v1/sessions/end` | `{ sessionRef, tenant }` | `{ ok: true }` |
+
+The bridge must listen on loopback only, verify the secret with a constant-time
+comparison, map `sessionRef` to one process/profile, and reject a tenant or
+agent mismatch. It must not attach to a signed-in personal browser profile
+unless the operator explicitly selected that profile.
+
+A local bridge implementation is **not** included, because it grants real
+control of this computer and needs a separate reviewed process. The Freebuff
+agent did not run one. Therefore CUA is **IMPLEMENTED BUT AWAITING EXTERNAL
+CONNECTION**, not operational: no Avenoris agent has yet controlled an
+authorized test environment through this bridge.
 
 ## Security notes
 

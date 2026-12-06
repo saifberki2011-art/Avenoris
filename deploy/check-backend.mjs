@@ -26,6 +26,7 @@ const required = [
   "deploy/db/migrations/0006_orchestrator.sql",
   "deploy/db/migrations/0007_platform.sql",
   "deploy/db/migrations/0008_agent_policy.sql",
+  "deploy/db/migrations/0009_execution.sql",
   "deploy/tenant/providers.js",
   "deploy/tenant/platform-store.js",
   "deploy/tenant/platform-routes.js",

@@ -9,6 +9,7 @@ import {
   sha256,
 } from "./tenant/auth.js";
 import { parseOrchestratorPlan } from "./tenant/orchestrator.js";
+import { connectWithCredentials } from "./tenant/integrations.js";
 
 const d1 = new LocalD1();
 for (const file of [
@@ -19,7 +20,7 @@ for (const file of [
   "0005_legacy_knowledge_permissions.sql",
   "0006_orchestrator.sql",
   "0007_platform.sql",
-  "0008_agent_policy.sql",
+  "0008_agent_policy.sql", "0009_execution.sql",
 ]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }
@@ -32,6 +33,7 @@ const env = {
   APP_ORIGIN: appOrigin,
   CLOUDFLARE_ACCOUNT_ID: "fake-account",
   CLOUDFLARE_AI_TOKEN: "fake-provider-token",
+  INTEGRATION_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
 };
 
 let pass = 0;
@@ -150,6 +152,7 @@ const approvalPlan = {
 
 let mode = "normal";
 let providerCalls = [];
+let sentEmails = [];
 let lastPlan = normalPlan;
 let invalidVerifierCalls = 0;
 const realFetch = globalThis.fetch;
@@ -164,6 +167,19 @@ globalThis.fetch = async (url, init) => {
   const userContent = body.messages?.find((message) => message.role === "user")?.content || "";
   providerCalls.push({ url: textUrl, body, userContent });
 
+  if (textUrl.includes("api.resend.com/domains")) {
+    return new Response(JSON.stringify({ data: [] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }
+  if (textUrl.includes("api.resend.com/emails")) {
+    sentEmails.push(body);
+    return new Response(JSON.stringify({ id: `email-${sentEmails.length}` }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }
   if (textUrl.includes("generativelanguage.googleapis.com")) {
     return new Response(
       JSON.stringify({
@@ -540,6 +556,221 @@ const rejected = await request(`/api/business/tasks/${rejectTask.id}/decision`, 
 assert(rejected.response.status === 200, "an owner can reject a paused step");
 assert(rejected.payload.orchestration?.status === "failed", "rejection closes the orchestration");
 assert(providerCalls.length === callsBeforeReject, "rejection executes no later provider calls");
+
+/* ---------------------------------------------------------------- step tools */
+
+// A fresh tenant isolates the provider rate window used by this scenario.
+const toolTenant = await seedTenant({
+  email: "orchestrator-tools@avenoris.test",
+  name: "Orchestrator Tools Owner",
+  businessName: "Orchestrator Tools Studio",
+  industry: "Professional Services",
+});
+await connectWithCredentials({
+  platformStore: new (await import("./tenant/platform-store.js")).PlatformStore(d1),
+  env,
+  businessId: toolTenant.businessId,
+  userId: toolTenant.userId,
+  provider: "email_resend",
+  credentials: { apiKey: "re_test_key", fromAddress: "owner@orchestrator.test" },
+  now: new Date().toISOString(),
+});
+await d1
+  .prepare(
+    `INSERT INTO business_memory (id, business_id, title, content, kind, pinned, source, created_by, created_at, updated_at)
+     VALUES (?, ?, 'Opening hours', 'Opening hours: the studio opens at 08:30 and closes at 17:00.', 'fact', 1, 'manual', ?, ?, ?)`,
+  )
+  .bind(crypto.randomUUID(), toolTenant.businessId, toolTenant.userId, new Date().toISOString(), new Date().toISOString())
+  .run();
+
+const toolPlan = {
+  summary: "Check the business facts, draft a customer reply and send it after approval.",
+  steps: [
+    {
+      agentKey: "research",
+      title: "Business fact lookup",
+      instruction: "Read the tenant's opening hours and summarize them.",
+      dependsOn: [],
+      tool: { name: "business.search", input: { query: "Opening hours" } },
+    },
+    {
+      agentKey: "support",
+      title: "Customer reply",
+      instruction: "Draft a short reply confirming the opening hours for the customer.",
+      dependsOn: [0],
+      tool: {
+        name: "email.send",
+        input: {
+          to: "customer@example.test",
+          subject: "Our opening hours",
+          text: "Thank you for your message. We are open from 08:30 to 17:00.",
+        },
+      },
+    },
+  ],
+};
+
+mode = "normal";
+lastPlan = toolPlan;
+const callsBeforeToolRun = providerCalls.length;
+const toolRun = await request("/api/business/orchestrations", {
+  method: "POST",
+  cookie: toolTenant.cookie,
+  csrf: toolTenant.csrf,
+  body: { goal: "Check our business information and prepare a reply to a customer inquiry." },
+});
+assert(toolRun.response.status === 201, "a plan with per-step tools starts");
+assert(toolRun.payload.run.status === "needs_approval", "a write tool pauses the plan for approval");
+assert(toolRun.payload.run.steps[0].tool?.status === "completed", "an authorized read tool runs at step time");
+assert(
+  toolRun.payload.run.steps[0].tool?.result?.includes("08:30"),
+  "the read tool result is persisted on the step",
+);
+assert(
+  providerCalls
+    .slice(callsBeforeToolRun)
+    .some((call) => call.userContent.includes("08:30")),
+  "the read tool observation reaches the specialist context",
+);
+assert(
+  toolRun.payload.run.steps[1].tool?.status === "pending_approval",
+  "the write tool is recorded as pending approval",
+);
+const toolApprovalId = toolRun.payload.run.steps[1].tool?.approvalTaskId;
+assert(Boolean(toolApprovalId), "the write tool created its own approval task");
+assert(sentEmails.length === 0, "no external write happens before approval");
+
+const approvedTool = await request(`/api/business/tasks/${toolApprovalId}/decision`, {
+  method: "POST",
+  cookie: toolTenant.cookie,
+  csrf: toolTenant.csrf,
+  body: { decision: "approve" },
+});
+assert(approvedTool.response.status === 200, "the owner can approve the write tool");
+assert(approvedTool.payload.tool?.status === "completed", "the approved tool executes");
+assert(approvedTool.payload.orchestration?.status === "completed", "the plan resumes after the tool executes");
+assert(sentEmails.length === 1, "the approved email is sent exactly once");
+const completedToolRun = await request(
+  `/api/business/orchestrations/${toolRun.payload.run.id}`,
+  { cookie: toolTenant.cookie },
+);
+assert(
+  completedToolRun.payload.run.steps[1].tool?.result?.includes("sent"),
+  "the tool result is stored on the completed step",
+);
+assert(
+  completedToolRun.payload.run.steps[1].tool?.status === "completed",
+  "the tool record is completed after approval",
+);
+const duplicateDecision = await request(`/api/business/tasks/${toolApprovalId}/decision`, {
+  method: "POST",
+  cookie: toolTenant.cookie,
+  csrf: toolTenant.csrf,
+  body: { decision: "approve" },
+});
+assert(duplicateDecision.response.status === 409, "a decided tool approval cannot run twice");
+assert(sentEmails.length === 1, "the duplicate decision sends no second email");
+const executionCount = await d1
+  .prepare(
+    "SELECT COUNT(*) AS count FROM tool_executions WHERE business_id = ? AND tool = 'email.send' AND status = 'completed'",
+  )
+  .bind(toolTenant.businessId)
+  .first();
+assert(executionCount.count === 1, "exactly one completed tool execution is stored");
+
+mode = "normal";
+lastPlan = toolPlan;
+const rejectedToolRun = await request("/api/business/orchestrations", {
+  method: "POST",
+  cookie: toolTenant.cookie,
+  csrf: toolTenant.csrf,
+  body: { goal: "Prepare another customer reply and wait for approval before sending." },
+});
+assert(rejectedToolRun.payload.run.status === "needs_approval", "the rejection fixture pauses");
+const rejectedToolId = rejectedToolRun.payload.run.steps[1].tool?.approvalTaskId;
+const rejectedTool = await request(`/api/business/tasks/${rejectedToolId}/decision`, {
+  method: "POST",
+  cookie: toolTenant.cookie,
+  csrf: toolTenant.csrf,
+  body: { decision: "reject" },
+});
+assert(rejectedTool.response.status === 200, "the owner can reject the write tool");
+assert(rejectedTool.payload.orchestration?.status === "failed", "rejection closes the plan");
+assert(sentEmails.length === 1, "rejection sends no email");
+
+mode = "normal";
+lastPlan = {
+  summary: "Attempt an unknown tool.",
+  steps: [
+    {
+      agentKey: "research",
+      title: "Unsafe lookup",
+      instruction: "Try to use an unregistered tool.",
+      dependsOn: [],
+      tool: { name: "shell.exec", input: { command: "whoami" } },
+    },
+  ],
+};
+const unknownTool = await request("/api/business/orchestrations", {
+  method: "POST",
+  cookie: toolTenant.cookie,
+  csrf: toolTenant.csrf,
+  body: { goal: "Attempt an operation outside the registered tool catalog." },
+});
+assert(unknownTool.payload.run.status === "failed", "an unknown tool fails the plan");
+assert(
+  /unknown tool/i.test(unknownTool.payload.run.error || ""),
+  "the unknown tool is rejected before any task runs",
+);
+
+lastPlan = {
+  summary: "Attempt an unauthorized tool.",
+  steps: [
+    {
+      agentKey: "research",
+      title: "Unauthorized send",
+      instruction: "Try to send email without the permission.",
+      dependsOn: [],
+      tool: {
+        name: "email.send",
+        input: { to: "x@example.test", subject: "x", text: "x" },
+      },
+    },
+  ],
+};
+const unauthorizedTool = await request("/api/business/orchestrations", {
+  method: "POST",
+  cookie: toolTenant.cookie,
+  csrf: toolTenant.csrf,
+  body: { goal: "Attempt to send from an agent without the email permission." },
+});
+assert(unauthorizedTool.payload.run.status === "failed", "an unauthorized tool fails the plan");
+assert(
+  /not permitted/i.test(unauthorizedTool.payload.run.error || ""),
+  "the tool permission policy rejects the plan",
+);
+
+// Concurrent plans and duplicate decisions must not leak tenant state or run a
+// tool twice.
+lastPlan = normalPlan;
+const concurrent = await Promise.all(
+  ["Concurrent plan one for the salon.", "Concurrent plan two for the salon."].map((goal) =>
+    request("/api/business/orchestrations", {
+      method: "POST",
+      cookie: toolTenant.cookie,
+      csrf: toolTenant.csrf,
+      body: { goal },
+    }),
+  ),
+);
+assert(
+  concurrent.every((entry) => entry.payload.run.status === "completed"),
+  "concurrent orchestrations both complete",
+);
+assert(
+  concurrent[0].payload.run.id !== concurrent[1].payload.run.id,
+  "concurrent orchestrations have separate durable runs",
+);
 
 // The parser rejects cycles, forward references and unprovisioned agents before
 // any task or provider call is made.

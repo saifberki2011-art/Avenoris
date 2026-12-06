@@ -19,7 +19,9 @@
     "check:ai": "bun deploy/check-ai.mjs",
     "check:live": "bun deploy/check-live.mjs",
     "check:dashboard": "bun deploy/check-dashboard.mjs",
-    "check": "bun run typecheck && bun run check:ai && bun run check:tenant && bun run check:onboarding && bun run check:workflows && bun run check:orchestrator && bun run check:platform && bun run build && bun run check:dashboard"
+    "check:n8n": "bun deploy/check-n8n-templates.mjs",
+    "check:acceptance": "bun deploy/check-acceptance.mjs",
+    "check": "bun run typecheck && bun run check:ai && bun run check:tenant && bun run check:onboarding && bun run check:workflows && bun run check:orchestrator && bun run check:platform && bun run check:n8n && bun run check:acceptance && bun run build && bun run check:dashboard"
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0"

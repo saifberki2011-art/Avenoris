@@ -24,6 +24,8 @@ performed.
 | `AI_PRICE_<PROVIDER>_INPUT_PER_MTOK` / `..._OUTPUT_PER_MTOK` | optional | USD per 1M tokens; without it cost is `null` |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | for Google OAuth | callback `${APP_ORIGIN}/api/integrations/callback` |
 | `HUBSPOT_CLIENT_ID` / `HUBSPOT_CLIENT_SECRET` | for HubSpot OAuth | same callback |
+| `CUA_BRIDGE_URL` | for computer use | HTTPS loopback bridge origin; absent means computer tools fail closed |
+| `CUA_BRIDGE_SECRET` | for computer use | ≥16-character bridge secret shared only with the local bridge |
 | `AVENORIS_AI_TOKEN` | legacy route only | server-to-server bearer gate |
 | `AVENORIS_LEGACY_AI_ENABLED` | legacy route only | must be exactly `true` |
 
@@ -41,10 +43,12 @@ Never put any of these in `deploy/os` or `deploy/public`.
 | `0006_orchestrator.sql` | orchestrator runs, steps, messages, usage attribution |
 | `0007_platform.sql` | documents, integration credentials, n8n, tools, jobs, errors, cost |
 | `0008_agent_policy.sql` | `agent_platform_pauses` so a platform pause beats a tenant enable |
+| `0009_execution.sql` | step tools, cancellations, job leases/progress, usage limits, CUA sessions |
 
 Apply them in order. `0007` is additive: it adds columns to `ai_usage` and
-`integrations` and creates new tables. `0008` creates one table and is safe to
-run again, like the earlier migrations.
+`integrations` and creates new tables. `0008` and `0009` create tables only and
+are safe to run again. `0009` intentionally uses side tables instead of
+`ALTER TABLE`, so replaying it is idempotent.
 
 ```bash
 # remote D1, with authorization
@@ -77,6 +81,37 @@ If the host does not invoke `scheduled()`, jobs still run through `waitUntil`
 from the request that enqueues them, and the owner pump endpoint above can drain
 anything left behind. The cron line is not in `sites.manifest.json`; configure
 it on the host when `scheduled()` is supported.
+
+## Durable jobs and recovery
+
+Job kinds currently registered:
+
+| Kind | Work | Recovery semantics |
+| --- | --- | --- |
+| `n8n.trigger` | signed webhook to the tenant-mapped workflow | bounded retries with exponential backoff |
+| `orchestration.watch` | claims a stale orchestration and resumes at the first incomplete step | leaves approvals, reviews and terminal runs alone |
+| `workflow.watch` | resumes a stale workflow after its last completed step | an in-flight step is not replayed; the run closes as interrupted and preserves prior output |
+
+Claims are guarded by a unique lease token in `background_job_runtime`. A worker
+whose lease expired cannot finalize a job that another worker has claimed.
+Progress is stored beside the token and exposed on `GET /api/owner/jobs`.
+Cancellation sets the orchestrator run to `cancelled`, skips queued steps, denies
+pending step tools and closes their approval tasks. It does not interrupt a tool
+that has already started.
+
+Manual recovery: `POST /api/owner/jobs/pump`. A failed job can be re-driven only
+by starting the corresponding run again or by operator action on the run; there
+is no blind replay endpoint that could duplicate an external write.
+
+## Usage limits
+
+Limits live in `usage_limits` and are optional per dimension. The platform owner
+sets them on the Agency Center tenant inspector or through
+`PATCH /api/owner/businesses/:id/usage-limits`. Enforcement happens in
+`executeBusinessAi` before the provider call, and every change is written to
+`audit_log` as `platform.usage_limits_updated`. Cost limits use recorded priced
+micros only; unpriced provider rows are never assigned a guessed price. Raising a
+limit takes effect on the next request.
 
 ## Background jobs
 

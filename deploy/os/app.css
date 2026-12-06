@@ -1201,6 +1201,10 @@ button.city-core:focus-visible { outline: 2px solid var(--accent); outline-offse
 .orchestration-step-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .orchestration-step-head strong { font-size: 11.5px; font-weight: 500; }
 .orchestration-step-head .state { flex: none; font-size: 9px; }
+.orchestration-tool { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; color: var(--muted); font-family: var(--mono); font-size: 9.5px; line-height: 1.5; }
+.orchestration-tool code { padding: 1px 5px; border: 1px solid var(--line-soft); border-radius: 4px; color: var(--ink-2); background: var(--surface); font-size: 9.5px; }
+.orchestration-tool .state { font-size: 9px; }
+.orchestration-tool-result { flex-basis: 100%; color: var(--muted); font-family: var(--body); font-size: 10px; }
 .orchestration-output { margin: 0; color: var(--ink-2); font-size: 10.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .orchestration-error { margin: 0; color: #993d2f; font-size: 10.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .orchestration-facts { display: flex; flex-wrap: wrap; gap: 10px; color: var(--muted); font-family: var(--mono); font-size: 9.5px; }

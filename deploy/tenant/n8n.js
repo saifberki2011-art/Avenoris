@@ -29,6 +29,7 @@ export const N8N_TEMPLATES = Object.freeze([
   {
     key: "email-automation",
     name: "Email automation",
+    webhookPath: "avenoris-email-automation",
     description:
       "Receives a webhook from Avenoris and hands the message to an email node. The owner connects the mailbox inside n8n.",
     events: ["contact.created", "task.completed"],
@@ -36,6 +37,7 @@ export const N8N_TEMPLATES = Object.freeze([
   {
     key: "calendar-appointment",
     name: "Calendar appointment",
+    webhookPath: "avenoris-calendar-appointment",
     description:
       "Takes an approved appointment request and creates the event in the owner's calendar provider.",
     events: ["appointment.requested"],
@@ -43,6 +45,7 @@ export const N8N_TEMPLATES = Object.freeze([
   {
     key: "whatsapp-followup",
     name: "WhatsApp follow-up",
+    webhookPath: "avenoris-whatsapp-followup",
     description:
       "Sends an approved WhatsApp template message and returns the delivery id to Avenoris.",
     events: ["followup.due"],
@@ -50,6 +53,7 @@ export const N8N_TEMPLATES = Object.freeze([
   {
     key: "crm-update",
     name: "CRM update",
+    webhookPath: "avenoris-crm-update",
     description:
       "Upserts a contact or deal in the owner's CRM. The CRM credential stays inside n8n.",
     events: ["contact.updated"],
@@ -57,6 +61,7 @@ export const N8N_TEMPLATES = Object.freeze([
   {
     key: "customer-support",
     name: "Customer support triage",
+    webhookPath: "avenoris-support-triage",
     description:
       "Classifies an incoming support message, records a ticket and notifies the responsible person.",
     events: ["support.message"],
@@ -64,6 +69,7 @@ export const N8N_TEMPLATES = Object.freeze([
   {
     key: "business-admin",
     name: "Business administration",
+    webhookPath: "avenoris-business-admin",
     description:
       "Writes an approved invoice or expense event to the owner's bookkeeping workflow.",
     events: ["invoice.approved"],
@@ -721,6 +727,55 @@ export async function receiveN8nWebhook({
     now,
   });
   return { ok: true, duplicate: false, eventId, matchedExecution: matched?.id || null };
+}
+
+export async function n8nDiagnostics({ platformStore, env, businessId }) {
+  const [connection, workflows, executions, jobs] = await Promise.all([
+    platformStore.getN8nConnection(businessId).catch(() => null),
+    platformStore
+      .all(
+        "SELECT workflow_key, status, event, last_run_at, last_error FROM n8n_workflows WHERE business_id = ?",
+        businessId,
+      )
+      .catch(() => []),
+    platformStore
+      .all(
+        "SELECT id, workflow_key, status, error, created_at, finished_at FROM n8n_executions WHERE business_id = ? ORDER BY created_at DESC LIMIT 5",
+        businessId,
+      )
+      .catch(() => []),
+    platformStore
+      .all(
+        "SELECT status, COUNT(*) AS count FROM background_jobs WHERE business_id = ? AND kind = 'n8n.trigger' GROUP BY status",
+        businessId,
+      )
+      .catch(() => []),
+  ]);
+  const mapped = new Map(workflows.map((row) => [row.workflow_key, row]));
+  return {
+    live: connection?.status === "connected",
+    mode: "webhook",
+    apiRunAvailable: false,
+    apiRunNote:
+      "Avenoris triggers n8n through signed webhooks. Running arbitrary workflows by n8n API is intentionally unavailable.",
+    connection: connection ? view(connection, env) : null,
+    webhookReady: Boolean(connection?.webhook_secret_enc),
+    signing: {
+      header: "x-avenoris-signature",
+      format: "sha256=<hex hmac of timestamp.body>",
+      replayWindowSeconds: 300,
+      duplicateProtection: true,
+    },
+    templates: N8N_TEMPLATES.map((template) => ({
+      ...template,
+      mapped: mapped.has(template.key),
+      workflow: mapped.get(template.key) || null,
+    })),
+    workflows: workflows.length,
+    executions,
+    jobCounts: Object.fromEntries(jobs.map((row) => [row.status, Number(row.count || 0)])),
+    checkedAt: new Date().toISOString(),
+  };
 }
 
 export { TenantError as N8nTenantError };

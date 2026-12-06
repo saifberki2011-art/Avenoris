@@ -810,6 +810,7 @@ export class PlatformStore {
       now,
     );
     if (!candidate) return null;
+    const leaseToken = crypto.randomUUID();
     const result = await this.run(
       `UPDATE background_jobs
           SET status = 'running', attempts = attempts + 1, lease_until = ?, updated_at = ?
@@ -819,10 +820,41 @@ export class PlatformStore {
       candidate.id,
     );
     if (Number(result?.meta?.changes || 0) !== 1) return null;
-    return this.getJob(candidate.id);
+    await this.run(
+      `INSERT INTO background_job_runtime (job_id, lease_token, progress_json, updated_at)
+       VALUES (?, ?, '{}', ?)
+       ON CONFLICT(job_id) DO UPDATE SET lease_token = excluded.lease_token,
+         progress_json = '{}', updated_at = excluded.updated_at`,
+      candidate.id,
+      leaseToken,
+      now,
+    );
+    return { ...(await this.getJob(candidate.id)), lease_token: leaseToken };
   }
 
-  async finishJob(id, now) {
+  async jobLeaseValid(id, leaseToken) {
+    if (!leaseToken) return true;
+    const row = await this.first(
+      "SELECT lease_token FROM background_job_runtime WHERE job_id = ? LIMIT 1",
+      id,
+    );
+    return Boolean(row && row.lease_token === leaseToken);
+  }
+
+  async updateJobProgress({ id, leaseToken, progress, now }) {
+    if (!(await this.jobLeaseValid(id, leaseToken))) return false;
+    await this.run(
+      `UPDATE background_job_runtime SET progress_json = ?, updated_at = ? WHERE job_id = ?`,
+      JSON.stringify(progress || {}).slice(0, 4000),
+      now,
+      id,
+    );
+    await this.run("UPDATE background_jobs SET updated_at = ? WHERE id = ?", now, id);
+    return true;
+  }
+
+  async finishJob(id, now, leaseToken = null) {
+    if (!(await this.jobLeaseValid(id, leaseToken))) return false;
     await this.run(
       `UPDATE background_jobs SET status = 'completed', lease_until = NULL, finished_at = ?, updated_at = ?
         WHERE id = ?`,
@@ -830,9 +862,12 @@ export class PlatformStore {
       now,
       id,
     );
+    await this.run("DELETE FROM background_job_runtime WHERE job_id = ?", id);
+    return true;
   }
 
-  async failJob({ id, error, retry, runAt, now }) {
+  async failJob({ id, error, retry, runAt, now, leaseToken = null }) {
+    if (!(await this.jobLeaseValid(id, leaseToken))) return false;
     if (retry) {
       await this.run(
         `UPDATE background_jobs SET status = 'queued', lease_until = NULL, last_error = ?, run_at = ?, updated_at = ?
@@ -842,7 +877,8 @@ export class PlatformStore {
         now,
         id,
       );
-      return;
+      await this.run("DELETE FROM background_job_runtime WHERE job_id = ?", id);
+      return true;
     }
     await this.run(
       `UPDATE background_jobs SET status = 'failed', lease_until = NULL, last_error = ?, finished_at = ?, updated_at = ?
@@ -852,6 +888,8 @@ export class PlatformStore {
       now,
       id,
     );
+    await this.run("DELETE FROM background_job_runtime WHERE job_id = ?", id);
+    return true;
   }
 
   async requeueExpiredJobs(now) {
@@ -874,15 +912,28 @@ export class PlatformStore {
         now,
         row.id,
       );
+      await this.run("DELETE FROM background_job_runtime WHERE job_id = ?", row.id);
     }
     return rows.length;
   }
 
   async listJobs(businessId, limit = 25) {
     return this.all(
-      `SELECT * FROM background_jobs WHERE business_id = ? ORDER BY created_at DESC LIMIT ?`,
+      `SELECT j.*, r.progress_json, r.updated_at AS progress_updated_at
+         FROM background_jobs j
+         LEFT JOIN background_job_runtime r ON r.job_id = j.id
+        WHERE j.business_id = ? ORDER BY j.created_at DESC LIMIT ?`,
       businessId,
       Math.min(Math.max(Number(limit) || 25, 1), 100),
+    );
+  }
+
+  async listAllJobs(limit = 50) {
+    return this.all(
+      `SELECT j.*, r.progress_json FROM background_jobs j
+         LEFT JOIN background_job_runtime r ON r.job_id = j.id
+        ORDER BY j.created_at DESC LIMIT ?`,
+      Math.min(Math.max(Number(limit) || 50, 1), 200),
     );
   }
 
@@ -980,6 +1031,132 @@ export class PlatformStore {
       JSON.stringify(attempts || []),
       businessId,
       requestId,
+    );
+  }
+
+  async getUsageLimits(businessId) {
+    return this.first("SELECT * FROM usage_limits WHERE business_id = ? LIMIT 1", businessId);
+  }
+
+  async setUsageLimits({
+    businessId,
+    monthlyTokenLimit,
+    monthlyCostLimitMicros,
+    monthlyExecutionLimit,
+    warningPercent,
+    updatedBy,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO usage_limits
+        (business_id, monthly_token_limit, monthly_cost_limit_micros, monthly_execution_limit,
+         warning_percent, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(business_id) DO UPDATE SET
+         monthly_token_limit = excluded.monthly_token_limit,
+         monthly_cost_limit_micros = excluded.monthly_cost_limit_micros,
+         monthly_execution_limit = excluded.monthly_execution_limit,
+         warning_percent = excluded.warning_percent,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`,
+      businessId,
+      monthlyTokenLimit,
+      monthlyCostLimitMicros,
+      monthlyExecutionLimit,
+      Math.min(Math.max(Number(warningPercent) || 80, 1), 100),
+      updatedBy || null,
+      now,
+    );
+    return this.getUsageLimits(businessId);
+  }
+
+  async createComputerSession({ id, businessId, agentKey, tool, target, input, now }) {
+    await this.run(
+      `INSERT INTO computer_use_sessions
+        (id, business_id, agent_key, tool, target, input_json, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'requested', ?, ?)`,
+      id,
+      businessId,
+      agentKey,
+      tool,
+      target,
+      JSON.stringify(input || {}).slice(0, 8000),
+      now,
+      now,
+    );
+    return this.getComputerSession(businessId, id);
+  }
+
+  async getComputerSession(businessId, id) {
+    return this.first(
+      "SELECT * FROM computer_use_sessions WHERE business_id = ? AND id = ? LIMIT 1",
+      businessId,
+      id,
+    );
+  }
+
+  async updateComputerSession({
+    id,
+    businessId,
+    status,
+    sessionRef,
+    result,
+    error,
+    startedAt,
+    finishedAt,
+    now,
+  }) {
+    await this.run(
+      `UPDATE computer_use_sessions
+          SET status = ?, session_ref = COALESCE(?, session_ref), result_json = COALESCE(?, result_json),
+              error = ?, started_at = COALESCE(?, started_at), finished_at = COALESCE(?, finished_at),
+              updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      status,
+      sessionRef ?? null,
+      result ? JSON.stringify(result).slice(0, 12000) : null,
+      error ?? null,
+      startedAt ?? null,
+      finishedAt ?? null,
+      now,
+      id,
+      businessId,
+    );
+    return this.getComputerSession(businessId, id);
+  }
+
+  async appendComputerAction({ id, businessId, action, result, now }) {
+    const session = await this.getComputerSession(businessId, id);
+    if (!session) return null;
+    let parsed = {};
+    try {
+      parsed = JSON.parse(session.result_json || "{}");
+    } catch {
+      parsed = {};
+    }
+    const actions = Array.isArray(parsed.actions) ? parsed.actions : [];
+    actions.push({
+      action: String(action || "observe").slice(0, 60),
+      result: String(result || "").slice(0, 2000),
+      at: now,
+    });
+    await this.run(
+      `UPDATE computer_use_sessions SET result_json = ?, updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      JSON.stringify({ ...parsed, actions: actions.slice(-25) }).slice(0, 12000),
+      now,
+      id,
+      businessId,
+    );
+    return this.getComputerSession(businessId, id);
+  }
+
+  async listComputerSessions(businessId, limit = 20) {
+    return this.all(
+      `SELECT id, agent_key, tool, status, target, error, started_at, finished_at, created_at
+         FROM computer_use_sessions WHERE business_id = ? ORDER BY created_at DESC LIMIT ?`,
+      businessId,
+      Math.min(Math.max(Number(limit) || 20, 1), 100),
     );
   }
 

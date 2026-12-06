@@ -1,8 +1,10 @@
 # Security review — platform completion
 
-Scope: the December 2026 completion pass (providers, tools, integrations, n8n,
-documents, jobs, sessions, export/deletion). This is an engineering review, not a
-certification. No penetration test against a live deployment was performed.
+Scope: the December 2026 execution pass (per-step orchestration tools, durable
+recovery, usage limits, CUA bridge, n8n template contracts) on top of the
+completion pass (providers, tools, integrations, n8n, documents, jobs, sessions,
+export/deletion). This is an engineering review, not a certification. No
+penetration test against a live deployment was performed.
 
 ## Trust boundaries
 
@@ -14,6 +16,9 @@ certification. No penetration test against a live deployment was performed.
 | Worker → database | Tenant queries always bind a server-derived `business_id` |
 | Public webhook | HMAC signature + timestamp window + event idempotency |
 | Tool execution | Agent policy ∩ tenant policy, then human approval at the boundary |
+| Plan tool declaration | Server catalog + agent policy; the model can never name an unregistered or unauthorized tool |
+| Durable job | Unique claim + lease token; a stale worker cannot finalize another worker's job |
+| Computer use | Separate agent policy + bridge secret + approval for actions; results sanitized |
 
 ## Controls
 
@@ -83,6 +88,28 @@ certification. No penetration test against a live deployment was performed.
     binds it separately.
 16. **Tool execution was possible for an agent with no tenant row.** It now
     returns `404 AGENT_NOT_FOUND` instead of falling back to platform defaults.
+17. **A planner could not select tools, or could have invented one.** Step tools
+    are validated against `TOOL_CATALOG` and the assigned agent's effective
+    policy before a task is created. Unknown or unauthorized names fail the run.
+18. **A tool-step run could be resumed without executing its tool.** The resume
+    endpoint now refuses steps that have a tool approval task; the task decision
+    executes the tool first and only then resumes the plan.
+19. **A stale worker could finalize a job after its lease expired.** Claims now
+    issue a lease token stored in `background_job_runtime`; finish/fail require
+    the same token. A wrong token changes nothing.
+20. **A duplicate approval could attempt a second write.** The task claim plus
+    the persisted tool execution make a second decision return `409`, and the
+    acceptance test proves exactly one email and one calendar event.
+21. **CUA results could have leaked browser secrets into storage.** The bridge
+    client recursively removes password/cookie/token/secret/authorization/API
+    key fields, reduces screenshot payloads to digests, bounds the response and
+    stores only the sanitized result.
+22. **A usage limit could be bypassed by each AI entry point.** Enforcement is
+    inside `executeBusinessAi`, which every direct, workflow and orchestration
+    call uses, not only in the HTTP handler.
+23. **An unreviewed tool could be granted to a new agent.** Computer tools are
+    in the platform default for `developer` only; tenants can narrow but not add
+    tools outside platform policy.
 
 ## Residual risks
 
@@ -91,7 +118,7 @@ certification. No penetration test against a live deployment was performed.
 | No password reset / email verification | High | A locked-out customer cannot recover without an operator. Requires a transactional email provider and token tables. |
 | No 2FA / passkeys | Medium | Password-only accounts. |
 | AI rate limit is isolate-local | Medium | Durable with D1 for tools/webhooks, not yet for AI calls. |
-| AI and tool calls run inside the request | Medium | Long calls can hit host time limits; durable jobs currently cover n8n triggers only, not AI or tool steps. |
+| AI and tool calls start inside the request | Medium | Requests can still hit host time limits. Orchestration and workflow runs persist every step and have durable watch jobs that resume or close stale runs, but the first attempt is not queued before it starts. |
 | Documents are not malware-scanned | Medium | Extraction is bounded and text-only, but untrusted files are accepted. |
 | Document text is stored unencrypted in D1 | Medium | Tenant isolation applies; database-level encryption is not available in this design. |
 | Encryption key rotation is manual | Medium | See OPERATIONS.md. |
@@ -122,14 +149,21 @@ reviewed.
 
 ## Verification
 
-- `bun run check:platform` — 136 checks covering provider chain and fallback,
-  retries, cost, encryption, document extraction (including compressed PDF),
-  document isolation, OAuth state/PKCE/callback/refresh, API-key health,
-  credential secrecy, n8n connection/mapping/trigger/webhook signature/replay,
-  tool policy, platform-pause precedence, tenant instructions in the provider
-  prompt, approval execution and denial, idempotency, job lease recovery,
-  monitoring, session revocation, password change, export sanitization and
-  tenant deletion including object storage.
+- `bun run check:platform` — 176 checks covering provider chain and fallback,
+  retries, cost, encryption, documents, OAuth, n8n signatures/replay, tool
+  policy, platform-pause precedence, approval execution/denial, idempotency,
+  usage-limit enforcement and audited override, job lease recovery and stale
+  token rejection, orchestration recovery and cancellation, CUA permission and
+  sanitization, monitoring, session revocation, export and tenant deletion.
+- `bun run check:orchestrator` — 85 checks covering plans, verification,
+  approvals, per-step read tools, write-tool approval, exactly-once execution,
+  unknown/unauthorized tool rejection, rejection and concurrent runs.
+- `bun run check:workflows` — 53 checks for workflow approvals and concurrency.
+- `bun run check:n8n` — 165 static template checks.
+- `bun run check:acceptance` — 31 end-to-end checks for the business request
+  (knowledge → reply approval → send → appointment approval → create → verify →
+  workspace history) and the external-tool failure path.
 - `bun run check:tenant` — 128 checks for the preserved auth/tenant surface.
-- All provider, mail, CRM, OAuth and n8n calls were mocked. No live external
-  service was contacted in any automated check.
+- All provider, mail, CRM, OAuth, calendar and n8n calls were mocked. No live
+  external service was contacted in any automated check. No CUA bridge existed,
+  so no real computer-use session was executed.

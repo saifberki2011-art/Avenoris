@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import worker from "./worker.js";
 import { LocalD1 } from "./tenant/local-d1.mjs";
 import { TenantStore } from "./tenant/store.js";
+import { recoverWorkflow } from "./tenant/workflow-runner.js";
 import {
   hashPassword,
   randomToken,
@@ -18,7 +19,7 @@ for (const file of [
   "0005_legacy_knowledge_permissions.sql",
   "0006_orchestrator.sql",
   "0007_platform.sql",
-  "0008_agent_policy.sql",
+  "0008_agent_policy.sql", "0009_execution.sql",
 ]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }
@@ -300,6 +301,150 @@ const staleAudit = await d1
   .bind(staleRunId)
   .first();
 assert(Boolean(staleAudit), "stale cleanup writes an audit trail");
+
+// Durable workflow.watch recovery resumes after the last completed step and
+// preserves the earlier output. It never invents a second task for step 0.
+const recoveryTenant = await seedTenant({
+  email: "recovery@workflow.test",
+  name: "Recovery Owner",
+  businessName: "Recovery Studio",
+  industry: "Other",
+});
+const recoveryWorkflowId = crypto.randomUUID();
+const recoveryDefinition = {
+  steps: [
+    { agentKey: "research", title: "Recovered first step", instruction: "Collect facts." },
+    { agentKey: "support", title: "Recovered second step", instruction: "Write the reply." },
+  ],
+};
+await store.createBusinessWorkflow({
+  id: recoveryWorkflowId,
+  businessId: recoveryTenant.businessId,
+  name: "Recovery workflow",
+  steps: recoveryDefinition.steps,
+  now: new Date().toISOString(),
+});
+const recoveryRunId = crypto.randomUUID();
+const recoveryTaskId = crypto.randomUUID();
+const recoveryStepId = crypto.randomUUID();
+const recoveryAgent = await d1
+  .prepare("SELECT id, agent_key FROM agents WHERE business_id = ? AND agent_key = 'research' LIMIT 1")
+  .bind(recoveryTenant.businessId)
+  .first();
+const recoveryStepCount = recoveryDefinition.steps.length;
+await d1
+  .prepare(
+    `INSERT INTO workflow_runs
+      (id, business_id, workflow_id, status, input_text, started_by, created_at, updated_at)
+     VALUES (?, ?, ?, 'running', 'Recover this run', ?, '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')`,
+  )
+  .bind(recoveryRunId, recoveryTenant.businessId, recoveryWorkflowId, recoveryTenant.userId)
+  .run();
+await d1
+  .prepare(
+    `INSERT INTO tasks
+      (id, business_id, user_id, agent_id, title, status, prompt, output, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'completed', 'Completed step', 'Recovered prior output', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')`,
+  )
+  .bind(recoveryTaskId, recoveryTenant.businessId, recoveryTenant.userId, recoveryAgent.id, recoveryDefinition.steps[0].title)
+  .run();
+await d1
+  .prepare(
+    `INSERT INTO workflow_run_steps
+      (id, run_id, business_id, step_index, agent_key, title, instruction, status, output, task_id, created_at, updated_at)
+     VALUES (?, ?, ?, 0, ?, ?, ?, 'completed', 'Recovered prior output', ?, '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')`,
+  )
+  .bind(
+    recoveryStepId,
+    recoveryRunId,
+    recoveryTenant.businessId,
+    recoveryDefinition.steps[0].agentKey,
+    recoveryDefinition.steps[0].title,
+    recoveryDefinition.steps[0].instruction,
+    recoveryTaskId,
+  )
+  .run();
+const recoveryCallsBefore = providerCalls;
+let recoveryAiCalls = 0;
+const recovered = await recoverWorkflow({
+  store,
+  env,
+  businessId: recoveryTenant.businessId,
+  runId: recoveryRunId,
+  executeBusinessAi: async (input) => {
+    recoveryAiCalls += 1;
+    assert(
+      input.context.includes("Recovered prior output"),
+      "workflow recovery passes the completed step output forward",
+    );
+    return {
+      ok: true,
+      output: `Recovered step ${providerCalls + 1}`,
+      requestId: crypto.randomUUID(),
+      provider: "fake",
+      model: "fake-model",
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      latencyMs: 1,
+    };
+  },
+});
+const recoverySteps = await d1
+  .prepare("SELECT COUNT(*) AS count FROM workflow_run_steps WHERE run_id = ?")
+  .bind(recoveryRunId)
+  .first();
+const recoveryRun = await d1
+  .prepare("SELECT status FROM workflow_runs WHERE id = ?")
+  .bind(recoveryRunId)
+  .first();
+assert(recovered.recovered === true, "a stale workflow run is claimed and resumed");
+assert(recoveryRun.status === "completed", "a resumed workflow reaches completion");
+assert(
+  Number(recoverySteps.count) === recoveryStepCount &&
+    recoveryAiCalls === recoveryStepCount - 1 &&
+    providerCalls === recoveryCallsBefore,
+  "recovery continues after the last step instead of replaying it",
+);
+
+const interruptedRunId = crypto.randomUUID();
+await d1
+  .prepare(
+    `INSERT INTO workflow_runs
+      (id, business_id, workflow_id, status, input_text, started_by, created_at, updated_at)
+     VALUES (?, ?, ?, 'running', 'Interrupted run', ?, '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')`,
+  )
+  .bind(interruptedRunId, recoveryTenant.businessId, recoveryWorkflowId, recoveryTenant.userId)
+  .run();
+await d1
+  .prepare(
+    `INSERT INTO workflow_run_steps
+      (id, run_id, business_id, step_index, agent_key, title, instruction, status, created_at, updated_at)
+     VALUES (?, ?, ?, 0, ?, 'In-flight step', 'Interrupted', 'running', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')`,
+  )
+  .bind(crypto.randomUUID(), interruptedRunId, recoveryTenant.businessId, recoveryDefinition.steps[0].agentKey)
+  .run();
+const interruptedCallsBefore = providerCalls;
+const interrupted = await recoverWorkflow({
+  store,
+  env,
+  businessId: recoveryTenant.businessId,
+  runId: interruptedRunId,
+  executeBusinessAi: async () => {
+    throw new Error("must not be called for an in-flight step");
+  },
+});
+const interruptedRun = await d1
+  .prepare("SELECT status, error FROM workflow_runs WHERE id = ?")
+  .bind(interruptedRunId)
+  .first();
+assert(
+  interrupted.recovered === false && interrupted.reason === "incomplete_step",
+  "recovery refuses to replay a step that was in flight",
+);
+assert(
+  interruptedRun.status === "failed" && /interrupted/i.test(interruptedRun.error || ""),
+  "an unrecoverable in-flight workflow is closed honestly",
+);
+assert(providerCalls === interruptedCallsBefore, "an in-flight step makes no duplicate provider call");
 
 const crossList = await request("/api/business/workflows", { cookie: b.cookie });
 assert(

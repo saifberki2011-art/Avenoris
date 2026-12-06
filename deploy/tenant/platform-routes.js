@@ -39,6 +39,7 @@ import {
   listN8nExecutions,
   listN8nRemoteWorkflows,
   listN8nWorkflows,
+  n8nDiagnostics,
   queueN8nTrigger,
   receiveN8nWebhook,
   recheckN8nConnection,
@@ -56,6 +57,13 @@ import {
 } from "./tools.js";
 import { businessMonitoring, ownerMonitoring } from "./monitor.js";
 import { runDueJobs } from "./jobs.js";
+import {
+  UsageLimitError,
+  monthUsage,
+  normalizeLimit,
+  usageLimitView,
+  usageLimits,
+} from "./limits.js";
 
 const MAX_UPLOAD_JSON = 7 * 1024 * 1024;
 
@@ -189,6 +197,8 @@ export async function handlePlatformTenantRequest(request, env, { store, context
     path === "/api/business/tools/executions" ||
     path.startsWith("/api/business/agents/") ||
     path === "/api/business/monitoring" ||
+    path === "/api/business/usage-limits" ||
+    path === "/api/business/computer-sessions" ||
     path === "/api/business/errors" ||
     path === "/api/business/n8n" ||
     path.startsWith("/api/business/n8n/") ||
@@ -294,6 +304,62 @@ export async function handlePlatformTenantRequest(request, env, { store, context
       if (path === "/api/owner/monitoring" && method === "GET") {
         return json({ ok: true, monitoring: await ownerMonitoring({ platformStore }) });
       }
+      const ownerLimitsMatch =
+        /^\/api\/owner\/businesses\/([A-Za-z0-9-]{1,64})\/usage-limits$/.exec(path);
+      if (ownerLimitsMatch && (method === "GET" || method === "PATCH")) {
+        const businessId = ownerLimitsMatch[1];
+        const business = await store.getOwnerBusiness(businessId);
+        if (!business) throw new TenantError("BUSINESS_NOT_FOUND", "Business not found.", 404);
+        if (method === "GET") {
+          const limits = await usageLimits(platformStore, businessId);
+          const usage = await monthUsage(platformStore, businessId);
+          return json({ ok: true, ...usageLimitView(limits, usage) });
+        }
+        requireCsrf(request, context.session);
+        const body = await readJson(request, 4 * 1024);
+        try {
+          const limits = await platformStore.setUsageLimits({
+            businessId,
+            monthlyTokenLimit: normalizeLimit(body.monthlyTokenLimit, {
+              max: 5_000_000_000,
+              field: "monthlyTokenLimit",
+            }),
+            monthlyCostLimitMicros: normalizeLimit(body.monthlyCostLimitMicros, {
+              max: 1_000_000_000_000,
+              field: "monthlyCostLimitMicros",
+            }),
+            monthlyExecutionLimit: normalizeLimit(body.monthlyExecutionLimit, {
+              max: 1_000_000,
+              field: "monthlyExecutionLimit",
+            }),
+            warningPercent: body.warningPercent,
+            updatedBy: context.user.id,
+            now: nowIso(),
+          });
+          await platformStore.run(
+            `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+             VALUES (?, ?, ?, 'platform.usage_limits_updated', 'business', ?, ?, ?)`,
+            crypto.randomUUID(),
+            context.user.id,
+            businessId,
+            businessId,
+            JSON.stringify({
+              monthlyTokenLimit: limits.monthly_token_limit,
+              monthlyCostLimitMicros: limits.monthly_cost_limit_micros,
+              monthlyExecutionLimit: limits.monthly_execution_limit,
+              warningPercent: limits.warning_percent,
+            }),
+            nowIso(),
+          );
+          const usage = await monthUsage(platformStore, businessId);
+          return json({ ok: true, ...usageLimitView(limits, usage) });
+        } catch (error) {
+          if (error instanceof UsageLimitError) {
+            throw new TenantError(error.code, error.message, error.status);
+          }
+          throw error;
+        }
+      }
       if (path === "/api/owner/jobs" && method === "GET") {
         return json({
           ok: true,
@@ -306,7 +372,12 @@ export async function handlePlatformTenantRequest(request, env, { store, context
          requeues an expired lease, so an interrupted job cannot stay stuck. */
       if (path === "/api/owner/jobs/pump" && method === "POST") {
         requireCsrf(request, context.session);
-        const summary = await runDueJobs({ platformStore, env, limit: 10 });
+        const summary = await runDueJobs({
+          platformStore,
+          env,
+          limit: 10,
+          executeBusinessAi: options?.executeBusinessAi,
+        });
         return json({ ok: true, summary });
       }
       return null;
@@ -654,6 +725,20 @@ export async function handlePlatformTenantRequest(request, env, { store, context
       requirePermission(membership, "usage.read");
       return json({ ok: true, monitoring: await businessMonitoring({ platformStore, businessId }) });
     }
+    if (path === "/api/business/usage-limits" && method === "GET") {
+      requirePermission(membership, "usage.read");
+      const limits = await usageLimits(platformStore, businessId);
+      const usage = await monthUsage(platformStore, businessId);
+      return json({ ok: true, ...usageLimitView(limits, usage) });
+    }
+    if (path === "/api/business/computer-sessions" && method === "GET") {
+      requirePermission(membership, "activity.read");
+      return json({
+        ok: true,
+        configured: Boolean(env.CUA_BRIDGE_URL && env.CUA_BRIDGE_SECRET),
+        sessions: await platformStore.listComputerSessions(businessId, 20),
+      });
+    }
     if (path === "/api/business/errors" && method === "GET") {
       requirePermission(membership, "activity.read");
       return json({ ok: true, errors: await platformStore.listErrors(businessId, 25) });
@@ -670,6 +755,13 @@ export async function handlePlatformTenantRequest(request, env, { store, context
         templates: N8N_TEMPLATES,
         workflows: await listN8nWorkflows({ platformStore, businessId }),
         executions: await listN8nExecutions({ platformStore, businessId, limit: 10 }),
+      });
+    }
+    if (path === "/api/business/n8n/diagnostics" && method === "GET") {
+      requirePermission(membership, "workflows.read");
+      return json({
+        ok: true,
+        diagnostics: await n8nDiagnostics({ platformStore, env, businessId }),
       });
     }
     if (path === "/api/business/n8n/connection" && method === "POST") {
@@ -764,10 +856,20 @@ export async function handlePlatformTenantRequest(request, env, { store, context
         });
         if (typeof options?.waitUntil === "function") {
           options.waitUntil(
-            runDueJobs({ platformStore, env, limit: 2 }).catch(() => {}),
+            runDueJobs({
+              platformStore,
+              env,
+              limit: 2,
+              executeBusinessAi: options?.executeBusinessAi,
+            }).catch(() => {}),
           );
         } else {
-          await runDueJobs({ platformStore, env, limit: 2 }).catch(() => {});
+          await runDueJobs({
+            platformStore,
+            env,
+            limit: 2,
+            executeBusinessAi: options?.executeBusinessAi,
+          }).catch(() => {});
         }
         return json({ ok: true, execution }, 202);
       }

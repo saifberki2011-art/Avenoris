@@ -45,10 +45,12 @@ import { handlePlatformTenantRequest } from "./platform-routes.js";
 import { denyApprovedTool, executeApprovedTool } from "./tools.js";
 import {
   OrchestratorError,
+  cancelOrchestrationRun,
   getOrchestration,
   listOrchestrations,
   retryOrchestrationVerification,
   resumeOrchestrationAfterDecision,
+  resumeOrchestrationAfterToolDecision,
   startOrchestration,
 } from "./orchestrator.js";
 
@@ -873,6 +875,26 @@ async function handleBusinessOrchestrationDetail(request, store, context, runId)
   return json({ ok: true, run });
 }
 
+async function handleBusinessOrchestrationCancel(request, store, context, runId) {
+  if (request.method !== "POST") return null;
+  const membership = await activeMembership(context, store);
+  assertOwner(membership);
+  requireCsrf(request, context.session);
+  const body = await readJson(request, 2 * 1024).catch(() => ({}));
+  try {
+    const run = await cancelOrchestrationRun({
+      store,
+      context,
+      membership,
+      runId,
+      reason: body.reason,
+    });
+    return json({ ok: true, run });
+  } catch (error) {
+    rethrowOrchestrator(error);
+  }
+}
+
 async function handleBusinessOrchestrationResume(request, store, context, options, runId) {
   if (request.method !== "POST") return null;
   const membership = await activeMembership(context, store);
@@ -894,6 +916,13 @@ async function handleBusinessOrchestrationResume(request, store, context, option
   );
   if (!step) {
     throw new TenantError("ORCHESTRATION_STEP_NOT_FOUND", "The paused step was not found.", 409);
+  }
+  if (step.tool_approval_task_id) {
+    throw new TenantError(
+      "ORCHESTRATION_TOOL_APPROVAL_REQUIRED",
+      "Approve or reject the waiting tool task; the plan resumes only after the tool is executed.",
+      409,
+    );
   }
   const task = await store.getTask(membership.business_id, step.task_id);
   if (!task) {
@@ -1294,14 +1323,21 @@ async function decideTask({ request, store, env, context, membership, task, opti
       };
     }
   }
-  // An orchestrator step uses the same approval gate. The durable plan resumes
-  // at the next delegated step, or closes honestly if the operator rejects it.
+  // An orchestrator step uses the same approval gate. A tool approval task is
+  // resolved first, then the plan resumes from the step that requested it.
+  // The plan may only resume after the tool has actually run or been denied.
   let orchestration = null;
+  const platformStore = new PlatformStore(store.db);
+  const pendingTool = await platformStore
+    .findToolExecutionByApprovalTask(membership.business_id, task.id)
+    .catch(() => null);
+  const toolOrchestratorStep = pendingTool
+    ? await store.getOrchestratorStepByApprovalTask(membership.business_id, task.id)
+    : null;
   if (!workflowStep) {
-    const orchestratorStep = await store.getOrchestratorStepByTask(
-      membership.business_id,
-      task.id,
-    );
+    const orchestratorStep = pendingTool
+      ? null
+      : await store.getOrchestratorStepByTask(membership.business_id, task.id);
     if (orchestratorStep) {
       try {
         orchestration = await resumeOrchestrationAfterDecision({
@@ -1357,10 +1393,6 @@ async function decideTask({ request, store, env, context, membership, task, opti
   // is already persisted; the tool runs exactly once and its real result is
   // recorded on the execution row.
   let toolExecution = null;
-  const platformStore = new PlatformStore(store.db);
-  const pendingTool = await platformStore
-    .findToolExecutionByApprovalTask(membership.business_id, task.id)
-    .catch(() => null);
   if (pendingTool) {
     try {
       toolExecution =
@@ -1394,6 +1426,43 @@ async function decideTask({ request, store, env, context, membership, task, opti
         detail: `${pendingTool.tool} failed after approval (${error?.code || "TOOL_FAILED"})`,
         now: nowIso(),
       });
+    }
+  }
+  if (toolOrchestratorStep && !workflowStep) {
+    try {
+      orchestration = await resumeOrchestrationAfterToolDecision({
+        store,
+        context,
+        membership,
+        step: toolOrchestratorStep,
+        decision,
+        toolExecution,
+        options,
+      });
+    } catch (error) {
+      const message =
+        error instanceof OrchestratorError
+          ? error.message
+          : "The decision was recorded, but the orchestration could not resume.";
+      const current = await store.getOrchestratorRun(
+        membership.business_id,
+        toolOrchestratorStep.run_id,
+      );
+      if (current && current.status === "needs_approval") {
+        await store.finishOrchestratorRun({
+          id: current.id,
+          businessId: membership.business_id,
+          status: "failed",
+          output: current.output_text,
+          error: message,
+          now: nowIso(),
+        });
+      }
+      orchestration = {
+        id: current?.id || toolOrchestratorStep.run_id,
+        status: current?.status === "completed" ? "completed" : "failed",
+        error: message,
+      };
     }
   }
   const finalStatus =
@@ -1762,6 +1831,8 @@ export async function handleTenantRequest(request, env, options = {}) {
   const orchestrationMatch = /^\/api\/business\/orchestrations\/([A-Za-z0-9-]{1,64})$/.exec(path);
   const orchestrationResumeMatch =
     /^\/api\/business\/orchestrations\/([A-Za-z0-9-]{1,64})\/resume$/.exec(path);
+  const orchestrationCancelMatch =
+    /^\/api\/business\/orchestrations\/([A-Za-z0-9-]{1,64})\/cancel$/.exec(path);
   const orchestrationVerifyMatch =
     /^\/api\/business\/orchestrations\/([A-Za-z0-9-]{1,64})\/verify$/.exec(path);
   const allowed = reviewMatch
@@ -1776,7 +1847,7 @@ export async function handleTenantRequest(request, env, options = {}) {
           ? ["PATCH", "DELETE"]
         : workflowRunMatch
           ? ["POST"]
-        : orchestrationResumeMatch || orchestrationVerifyMatch
+        : orchestrationResumeMatch || orchestrationVerifyMatch || orchestrationCancelMatch
           ? ["POST"]
         : orchestrationMatch
           ? ["GET"]
@@ -1863,6 +1934,14 @@ export async function handleTenantRequest(request, env, options = {}) {
     }
     if (path === "/api/business/orchestrations") {
       return await handleBusinessOrchestrations(request, store, context, options);
+    }
+    if (orchestrationCancelMatch) {
+      return await handleBusinessOrchestrationCancel(
+        request,
+        store,
+        context,
+        orchestrationCancelMatch[1],
+      );
     }
     if (orchestrationResumeMatch) {
       return await handleBusinessOrchestrationResume(

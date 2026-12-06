@@ -725,6 +725,18 @@ export class TenantStore {
     );
   }
 
+  async claimStaleWorkflowRun({ id, businessId, cutoff, now }) {
+    const result = await this.run(
+      `UPDATE workflow_runs SET status = 'running', error = NULL, updated_at = ?
+        WHERE id = ? AND business_id = ? AND status = 'running' AND updated_at < ?`,
+      now,
+      id,
+      businessId,
+      cutoff,
+    );
+    return Number(result?.meta?.changes ?? 0) === 1;
+  }
+
   async createWorkflowStep({
     id,
     runId,
@@ -902,6 +914,20 @@ export class TenantStore {
     return Number(result?.meta?.changes ?? 0) === 1;
   }
 
+  async claimStaleOrchestratorRun({ id, businessId, cutoff, now }) {
+    const result = await this.run(
+      `UPDATE orchestrator_runs
+          SET status = 'running', error = NULL, updated_at = ?
+        WHERE id = ? AND business_id = ? AND status IN ('planning', 'running')
+          AND updated_at < ?`,
+      now,
+      id,
+      businessId,
+      cutoff,
+    );
+    return Number(result?.meta?.changes ?? 0) === 1;
+  }
+
   async claimOrchestratorVerification({ id, businessId, now }) {
     const result = await this.run(
       `UPDATE orchestrator_runs
@@ -923,6 +949,7 @@ export class TenantStore {
     title,
     instruction,
     dependsOn,
+    tool = null,
     now,
   }) {
     await this.run(
@@ -941,17 +968,123 @@ export class TenantStore {
       now,
       now,
     );
+    if (tool?.name) {
+      await this.run(
+        `INSERT INTO orchestrator_step_tools
+          (step_id, business_id, run_id, tool, input_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'planned', ?, ?)`,
+        id,
+        businessId,
+        runId,
+        tool.name,
+        JSON.stringify(tool.input || {}),
+        now,
+        now,
+      );
+    }
     return this.first(
-      "SELECT * FROM orchestrator_steps WHERE id = ? AND business_id = ? LIMIT 1",
+      `SELECT s.*, t.tool AS tool_name, t.input_json AS tool_input_json,
+              t.status AS tool_status, t.execution_id AS tool_execution_id,
+              t.approval_task_id AS tool_approval_task_id, t.result AS tool_result,
+              t.error AS tool_error
+         FROM orchestrator_steps s
+         LEFT JOIN orchestrator_step_tools t ON t.step_id = s.id
+        WHERE s.id = ? AND s.business_id = ? LIMIT 1`,
       id,
       businessId,
     );
   }
 
+  async updateOrchestratorStepTool({
+    stepId,
+    businessId,
+    status,
+    executionId,
+    approvalTaskId,
+    result,
+    error,
+    now,
+  }) {
+    await this.run(
+      `UPDATE orchestrator_step_tools
+          SET status = ?, execution_id = COALESCE(?, execution_id),
+              approval_task_id = COALESCE(?, approval_task_id),
+              result = COALESCE(?, result), error = ?, updated_at = ?
+        WHERE step_id = ? AND business_id = ?`,
+      status,
+      executionId ?? null,
+      approvalTaskId ?? null,
+      result ?? null,
+      error ?? null,
+      now,
+      stepId,
+      businessId,
+    );
+  }
+
+  async isOrchestrationCancelled(businessId, runId) {
+    const row = await this.first(
+      "SELECT run_id FROM orchestrator_cancellations WHERE business_id = ? AND run_id = ? LIMIT 1",
+      businessId,
+      runId,
+    );
+    return Boolean(row);
+  }
+
+  async cancelOrchestration({ id, businessId, userId, reason, now }) {
+    const run = await this.getOrchestratorRun(businessId, id);
+    if (!run) return null;
+    if (["completed", "failed", "cancelled"].includes(run.status)) return run;
+    await this.run(
+      `INSERT OR IGNORE INTO orchestrator_cancellations
+        (run_id, business_id, requested_by, reason, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      id,
+      businessId,
+      userId || null,
+      reason ? String(reason).slice(0, 300) : null,
+      now,
+    );
+    await this.db.batch([
+      this.stmt(
+        `UPDATE orchestrator_steps SET status = 'skipped', error = 'Cancelled by an operator.',
+                updated_at = ?
+          WHERE business_id = ? AND run_id = ? AND status IN ('queued', 'running')`,
+        now,
+        businessId,
+        id,
+      ),
+      this.stmt(
+        `UPDATE orchestrator_step_tools SET status = 'denied', error = 'Cancelled by an operator.',
+                updated_at = ?
+          WHERE business_id = ? AND run_id = ? AND status IN ('planned', 'running', 'pending_approval')`,
+        now,
+        businessId,
+        id,
+      ),
+      this.stmt(
+        `UPDATE orchestrator_runs SET status = 'cancelled', error = 'Cancelled by an operator.',
+                updated_at = ?, completed_at = ?
+          WHERE business_id = ? AND id = ? AND status NOT IN ('completed', 'failed', 'cancelled')`,
+        now,
+        now,
+        businessId,
+        id,
+      ),
+    ]);
+    return this.getOrchestratorRun(businessId, id);
+  }
+
   async listOrchestratorSteps(businessId, runId) {
     return this.all(
-      `SELECT * FROM orchestrator_steps WHERE business_id = ? AND run_id = ?
-        ORDER BY step_index ASC`,
+      `SELECT s.*, t.tool AS tool_name, t.input_json AS tool_input_json,
+              t.status AS tool_status, t.execution_id AS tool_execution_id,
+              t.approval_task_id AS tool_approval_task_id, t.result AS tool_result,
+              t.error AS tool_error
+         FROM orchestrator_steps s
+         LEFT JOIN orchestrator_step_tools t ON t.step_id = s.id
+        WHERE s.business_id = ? AND s.run_id = ?
+        ORDER BY s.step_index ASC`,
       businessId,
       runId,
     );
@@ -962,9 +1095,14 @@ export class TenantStore {
     const placeholders = runIds.map(() => "?").join(", ");
     const rows = await this.db
       .prepare(
-        `SELECT * FROM orchestrator_steps
-         WHERE business_id = ? AND run_id IN (${placeholders})
-         ORDER BY run_id, step_index`,
+        `SELECT s.*, t.tool AS tool_name, t.input_json AS tool_input_json,
+                t.status AS tool_status, t.execution_id AS tool_execution_id,
+                t.approval_task_id AS tool_approval_task_id, t.result AS tool_result,
+                t.error AS tool_error
+           FROM orchestrator_steps s
+           LEFT JOIN orchestrator_step_tools t ON t.step_id = s.id
+          WHERE s.business_id = ? AND s.run_id IN (${placeholders})
+          ORDER BY s.run_id, s.step_index`,
       )
       .bind(businessId, ...runIds)
       .all();
@@ -973,7 +1111,27 @@ export class TenantStore {
 
   async getOrchestratorStepByTask(businessId, taskId) {
     return this.first(
-      `SELECT * FROM orchestrator_steps WHERE business_id = ? AND task_id = ? LIMIT 1`,
+      `SELECT s.*, t.tool AS tool_name, t.input_json AS tool_input_json,
+              t.status AS tool_status, t.execution_id AS tool_execution_id,
+              t.approval_task_id AS tool_approval_task_id, t.result AS tool_result,
+              t.error AS tool_error
+         FROM orchestrator_steps s
+         LEFT JOIN orchestrator_step_tools t ON t.step_id = s.id
+        WHERE s.business_id = ? AND s.task_id = ? LIMIT 1`,
+      businessId,
+      taskId,
+    );
+  }
+
+  async getOrchestratorStepByApprovalTask(businessId, taskId) {
+    return this.first(
+      `SELECT s.*, t.tool AS tool_name, t.input_json AS tool_input_json,
+              t.status AS tool_status, t.execution_id AS tool_execution_id,
+              t.approval_task_id AS tool_approval_task_id, t.result AS tool_result,
+              t.error AS tool_error
+         FROM orchestrator_steps s
+         JOIN orchestrator_step_tools t ON t.step_id = s.id
+        WHERE s.business_id = ? AND t.approval_task_id = ? LIMIT 1`,
       businessId,
       taskId,
     );

@@ -24,6 +24,12 @@ import {
   executeN8nTrigger,
   queueN8nTrigger,
 } from "./n8n.js";
+import {
+  CuaError,
+  endCuaSession,
+  runCuaAction,
+  startCuaSession,
+} from "./cua.js";
 
 export class ToolError extends Error {
   constructor(code, message, status = 400, detail = null) {
@@ -122,6 +128,24 @@ export const TOOL_CATALOG = Object.freeze({
       "Call the workspace's configured HTTPS API base URL. The host must match the connected custom API.",
     input: { method: "string", path: "string", body: "object" },
   },
+  "computer.observe": {
+    name: "computer.observe",
+    label: "Observe a computer session",
+    risk: "high",
+    approval: "never",
+    description:
+      "Open an isolated local computer-use session through the configured CUA bridge and read a bounded observation. Only for authorized agents.",
+    input: { target: "string", instruction: "string" },
+  },
+  "computer.act": {
+    name: "computer.act",
+    label: "Act in a computer session",
+    risk: "high",
+    approval: "always",
+    description:
+      "Perform one allowlisted action (click, type, key, scroll, open) in an isolated CUA bridge session after explicit approval.",
+    input: { target: "string", action: "string", selector: "string", text: "string", key: "string" },
+  },
 });
 
 /* Platform policy: which tools an agent may ever use. A tenant config can only
@@ -131,7 +155,13 @@ export const AGENT_TOOL_DEFAULTS = Object.freeze({
   assistant: ["business.search", "business.profile"],
   sales: ["business.search", "business.profile", "crm.upsert_contact", "email.send"],
   operations: ["business.search", "business.profile", "webhook.send", "n8n.trigger"],
-  developer: ["business.search", "business.profile", "http.request"],
+  developer: [
+    "business.search",
+    "business.profile",
+    "http.request",
+    "computer.observe",
+    "computer.act",
+  ],
   support: ["business.search", "business.profile", "email.send"],
   scheduling: ["business.search", "business.profile", "calendar.create_event"],
 });
@@ -221,6 +251,40 @@ function cleanInput(tool, input) {
     const workflowId = text(body.workflowId, 64);
     if (!workflowId) throw new ToolError("TOOL_INPUT_REQUIRED", "A workflow id is required.", 400);
     return { workflowId, payload: body.payload && typeof body.payload === "object" ? body.payload : {} };
+  }
+  if (tool.name === "computer.observe") {
+    return {
+      target: text(body.target, 120) || "browser",
+      instruction: text(body.instruction, 500) || "Describe the visible application state.",
+    };
+  }
+  if (tool.name === "computer.act") {
+    const action = text(body.action, 20).toLowerCase();
+    if (!["click", "type", "key", "scroll", "open"].includes(action)) {
+      throw new ToolError(
+        "TOOL_INPUT_REJECTED",
+        "The computer action must be click, type, key, scroll or open.",
+        400,
+      );
+    }
+    const input = { target: text(body.target, 120) || "browser", action };
+    if (body.selector !== undefined) input.selector = text(body.selector, 200);
+    if (body.text !== undefined) input.text = text(body.text, 1000);
+    if (body.key !== undefined) input.key = text(body.key, 40);
+    if (body.url !== undefined) {
+      const url = text(body.url, 500);
+      if (!/^https:\/\//i.test(url)) {
+        throw new ToolError("TOOL_INPUT_REJECTED", "Open only accepts an HTTPS URL.", 400);
+      }
+      input.url = url;
+    }
+    if (["click", "type"].includes(action) && !input.selector) {
+      throw new ToolError("TOOL_INPUT_REQUIRED", "A selector is required for this action.", 400);
+    }
+    if (action === "type" && !input.text) {
+      throw new ToolError("TOOL_INPUT_REQUIRED", "Text is required for a type action.", 400);
+    }
+    return input;
   }
   if (tool.name === "http.request") {
     const method = text(body.method, 6).toUpperCase() || "GET";
@@ -318,7 +382,7 @@ async function fetchWithTimeout(url, options) {
   }
 }
 
-async function dispatchTool({ platformStore, env, businessId, userId, tool, input, now }) {
+async function dispatchTool({ platformStore, env, businessId, userId, agentKey, tool, input, now }) {
   if (tool.name === "business.search") {
     const found = await searchBusinessBrain({
       platformStore,
@@ -421,6 +485,45 @@ async function dispatchTool({ platformStore, env, businessId, userId, tool, inpu
       now,
     });
     return { execution: completed };
+  }
+  if (tool.name === "computer.observe" || tool.name === "computer.act") {
+    const started = await startCuaSession({
+      platformStore,
+      env,
+      businessId,
+      agentKey,
+      tool: tool.name,
+      input,
+      now,
+    });
+    try {
+      const result = await runCuaAction({
+        platformStore,
+        env,
+        businessId,
+        agentKey,
+        sessionId: started.id,
+        input:
+          tool.name === "computer.observe"
+            ? { action: "observe", instruction: input.instruction }
+            : input,
+        now,
+      });
+      return {
+        sessionId: started.id,
+        target: started.target,
+        result,
+        note: "Isolated computer-use session. Never includes cookies, passwords or provider credentials.",
+      };
+    } finally {
+      await endCuaSession({
+        platformStore,
+        env,
+        businessId,
+        sessionId: started.id,
+        now: new Date().toISOString(),
+      }).catch(() => null);
+    }
   }
   if (tool.name === "http.request") {
     const row = await platformStore.getIntegration(businessId, "custom_api");
@@ -552,6 +655,7 @@ export async function executeTool({
       env,
       businessId,
       userId,
+      agentKey,
       tool,
       input: clean,
       now,
@@ -612,6 +716,7 @@ export async function executeApprovedTool({
       env,
       businessId,
       userId: userId || execution.user_id,
+      agentKey: execution.agent_key,
       tool,
       input,
       now,
@@ -712,4 +817,4 @@ export async function runReadToolForAgent({
   return JSON.stringify(result.output || {}).slice(0, 3000);
 }
 
-export { IntegrationError, N8nError, TenantError, randomToken };
+export { CuaError, IntegrationError, N8nError, TenantError, randomToken };

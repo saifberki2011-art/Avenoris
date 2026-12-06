@@ -5,6 +5,7 @@
 
 import { memoryContext, stepContext } from "./context.js";
 import { agentIsEnabled } from "./store.js";
+import { PlatformStore } from "./platform-store.js";
 
 export const MAX_WORKFLOW_STEPS = 6;
 
@@ -469,6 +470,20 @@ export async function startWorkflow({
     metadata: { workflowId: workflow.id, steps: workflow.steps.length },
     now: new Date().toISOString(),
   });
+  if (options.env?.DB) {
+    const platformStore = new PlatformStore(options.env.DB);
+    await platformStore
+      .enqueueJob({
+        id: crypto.randomUUID(),
+        businessId: membership.business_id,
+        kind: "workflow.watch",
+        payload: { runId: run.id },
+        runAt: new Date(Date.now() + 90 * 1000).toISOString(),
+        maxAttempts: 8,
+        now: new Date().toISOString(),
+      })
+      .catch(() => null);
+  }
   return executeSteps({
     store,
     context,
@@ -480,6 +495,119 @@ export async function startWorkflow({
     inputText: run.input_text,
     priorOutputs: [],
   });
+}
+
+/* Resume a workflow whose request died between steps. A step that was already
+   in flight is not replayed blindly: the run closes as interrupted when an
+   incomplete step exists, because repeating an unspecified provider call could
+   duplicate work. Completed steps are reused as structured prior output. */
+export async function recoverWorkflow({
+  store,
+  env,
+  businessId,
+  runId,
+  executeBusinessAi,
+  now = new Date().toISOString(),
+}) {
+  const run = await store.getWorkflowRun(businessId, runId);
+  if (!run) return { status: "missing", recovered: false };
+  if (["completed", "failed", "cancelled", "needs_approval"].includes(run.status)) {
+    return { status: run.status, recovered: false };
+  }
+  const user = run.started_by ? await store.findUserById(run.started_by) : null;
+  const membership = user ? await store.getMembership(user.id, businessId) : null;
+  if (!membership) {
+    await store.finishWorkflowRun({
+      id: run.id,
+      businessId,
+      status: "failed",
+      output: run.output_text || null,
+      error: "The operator who started this workflow is no longer an active member.",
+      now,
+    });
+    return { status: "failed", recovered: false, reason: "membership_missing" };
+  }
+  const workflow = await store.getBusinessWorkflow(businessId, run.workflow_id);
+  if (!workflow) {
+    await store.finishWorkflowRun({
+      id: run.id,
+      businessId,
+      status: "failed",
+      output: run.output_text || null,
+      error: "The workflow definition no longer exists.",
+      now,
+    });
+    return { status: "failed", recovered: false, reason: "workflow_missing" };
+  }
+  const steps = await store.listWorkflowRunSteps(businessId, run.id);
+  const incomplete = steps.find((step) => !["completed", "skipped"].includes(step.status));
+  if (incomplete) {
+    await store.finishWorkflowRun({
+      id: run.id,
+      businessId,
+      status: "failed",
+      output: steps
+        .filter((step) => step.status === "completed" && step.output)
+        .map((step) => `### ${step.title} (${step.agent_key})\n${step.output}`)
+        .join("\n\n")
+        .slice(0, 12000) || null,
+      error: `The workflow was interrupted while step ${incomplete.step_index + 1} was in flight. Start it again; completed output is preserved.`,
+      now,
+    });
+    return { status: "failed", recovered: false, reason: "incomplete_step" };
+  }
+  const claimed = await store.claimStaleWorkflowRun({
+    id: run.id,
+    businessId,
+    cutoff: new Date(Date.now() - 90 * 1000).toISOString(),
+    now,
+  });
+  if (!claimed) return { status: "running", recovered: false, reason: "not_stale" };
+  if (typeof executeBusinessAi !== "function") {
+    await store.finishWorkflowRun({
+      id: run.id,
+      businessId,
+      status: "failed",
+      output: run.output_text || null,
+      error: "The workflow could not resume because the AI runtime is unavailable.",
+      now,
+    });
+    return { status: "failed", recovered: false, reason: "ai_unavailable" };
+  }
+  const context = { user: { id: user.id, name: user.name, email: user.email } };
+  await store.addActivity({
+    businessId,
+    actorUserId: null,
+    kind: "automation",
+    detail: `Recovered an interrupted workflow from step ${steps.length + 1}.`,
+    now,
+  });
+  try {
+    const result = await executeSteps({
+      store,
+      context,
+      membership,
+      workflow,
+      run: await store.getWorkflowRun(businessId, run.id),
+      startIndex: steps.length,
+      options: { env, executeBusinessAi },
+      inputText: run.input_text,
+      priorOutputs: steps
+        .filter((step) => step.status === "completed" && step.output)
+        .map((step) => `### ${step.title}\n${step.output}`),
+    });
+    return { status: result?.status || "unknown", recovered: true };
+  } catch (error) {
+    await store.finishWorkflowRun({
+      id: run.id,
+      businessId,
+      status: "failed",
+      output: null,
+      error: String(error?.message || "Recovered workflow failed.").slice(0, 300),
+      now: new Date().toISOString(),
+    });
+    return { status: "failed", recovered: true };
+  }
 }
 
 export async function resumeWorkflowAfterDecision({

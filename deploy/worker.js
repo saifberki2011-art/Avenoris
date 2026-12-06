@@ -11,6 +11,7 @@ import { createProviderRuntime, resolveProviderChain } from "./tenant/providers.
 import { PlatformStore } from "./tenant/platform-store.js";
 import { runDueJobs } from "./tenant/jobs.js";
 import { AGENT_TOOL_DEFAULTS } from "./tenant/tools.js";
+import { UsageLimitError, assertUsageAllowed } from "./tenant/limits.js";
 
 const DEFAULT_PROVIDER = "cloudflare-workers-ai";
 const DEFAULT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -1331,7 +1332,21 @@ async function executeBusinessAi(input, env) {
       if (configRow && typeof configRow.instructions === "string") {
         tenantInstructions = configRow.instructions.trim().slice(0, 2000);
       }
-    } catch {
+      await assertUsageAllowed({ platformStore, businessId: input.business.id });
+    } catch (error) {
+      if (error instanceof UsageLimitError) {
+        return {
+          ok: false,
+          httpStatus: error.status,
+          code: error.code,
+          message: error.message,
+          retryable: false,
+          provider: requestedProvider,
+          model: requestedModel,
+          latencyMs: 0,
+          limit: error.detail,
+        };
+      }
       // Fail closed. A configuration read failure must never let a paused or
       // disabled agent execute, and must not silently drop owner instructions.
       return {
@@ -1616,7 +1631,12 @@ export default {
   async scheduled(_event, env, ctx) {
     if (!env?.DB) return;
     const platformStore = new PlatformStore(env.DB);
-    const task = runDueJobs({ platformStore, env, limit: 10 }).catch(() => {});
+    const task = runDueJobs({
+      platformStore,
+      env,
+      limit: 10,
+      executeBusinessAi: (input) => executeBusinessAi(input, env),
+    }).catch(() => {});
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
     else await task;
   },
