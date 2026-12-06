@@ -243,6 +243,22 @@ const runRows = await d1
   .all();
 assert(runRows.results.length === 1, "one workflow run is stored");
 
+const staleRunId = crypto.randomUUID();
+await d1
+  .prepare(
+    `INSERT INTO workflow_runs
+      (id, business_id, workflow_id, status, input_text, created_at, updated_at)
+     VALUES (?, ?, ?, 'running', '', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')`,
+  )
+  .bind(staleRunId, a.businessId, templateWorkflowId)
+  .run();
+const swept = await request("/api/business/workflows", { cookie: a.cookie });
+const staleRun = swept.payload.runs.find((run) => run.id === staleRunId);
+assert(
+  staleRun?.status === "failed" && /interrupted/.test(staleRun?.error || ""),
+  "a run left running by an interrupted Worker is closed honestly",
+);
+
 const crossList = await request("/api/business/workflows", { cookie: b.cookie });
 assert(
   crossList.payload.workflows.length === 0 && crossList.payload.runs.length === 0,
@@ -426,6 +442,7 @@ await d1
   .prepare("UPDATE users SET platform_role = 'platform_owner' WHERE id = ?")
   .bind(a.userId)
   .run();
+const platformCallsBefore = providerCalls;
 const platformWorkflow = await request("/api/business/workflows", {
   method: "POST",
   cookie: a.cookie,
@@ -435,6 +452,7 @@ const platformWorkflow = await request("/api/business/workflows", {
     steps: [
       { agentKey: "research", title: "Gather context", instruction: "Gather the verified context for this internal note." },
       { agentKey: "support", title: "Send the note", instruction: "Send the approved note to the customer and confirm it." },
+      { agentKey: "operations", title: "Final internal step", instruction: "Record the internal follow-up after the customer note." },
     ],
   },
 });
@@ -443,14 +461,40 @@ const platformRun = await request(
   { method: "POST", cookie: a.cookie, csrf: a.csrf, body: {} },
 );
 const platformPause = platformRun.payload.run.steps.find((step) => step.status === "needs_approval");
-const platformDecision = await request(
-  `/api/owner/businesses/${a.businessId}/tasks/${platformPause.taskId}/decision`,
-  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: { decision: "approve" } },
-);
-assert(platformDecision.response.status === 200, "platform owner can decide a workflow task");
+const decisionBody = { decision: "approve" };
+const [platformDecision, platformDuplicate] = await Promise.all([
+  request(`/api/owner/businesses/${a.businessId}/tasks/${platformPause.taskId}/decision`, {
+    method: "POST",
+    cookie: a.cookie,
+    csrf: a.csrf,
+    body: decisionBody,
+  }),
+  request(`/api/owner/businesses/${a.businessId}/tasks/${platformPause.taskId}/decision`, {
+    method: "POST",
+    cookie: a.cookie,
+    csrf: a.csrf,
+    body: decisionBody,
+  }),
+]);
 assert(
-  platformDecision.payload.workflow?.status === "completed",
+  [platformDecision.response.status, platformDuplicate.response.status].sort().join(",") === "200,409",
+  "concurrent approvals allow exactly one decision",
+);
+const platformWinner = platformDecision.response.status === 200 ? platformDecision : platformDuplicate;
+assert(
+  platformWinner.payload.workflow?.status === "completed",
   "platform approval resumes and completes the workflow run",
+);
+assert(
+  providerCalls - platformCallsBefore === 3,
+  "a double approval executes the remaining step only once",
+);
+const platformRuns = await request("/api/business/workflows", { cookie: a.cookie });
+const platformRunView = platformRuns.payload.runs.find((run) => run.id === platformRun.payload.run.id);
+assert(
+  platformRunView?.output?.includes("### Final internal step") &&
+    platformRunView.steps.every((step) => step.status === "completed"),
+  "the step after a platform approval really executes",
 );
 
 const usageRows = await d1
@@ -458,16 +502,23 @@ const usageRows = await d1
   .bind(a.businessId)
   .first();
 assert(
-  usageRows.count === 10,
+  usageRows.count === 11,
   `every provider call, including approval pauses, writes AI usage (${usageRows.count} rows for ${providerCalls} provider calls)`,
 );
 
-// The workflow client key is shared per business, so calls from separate runs
-// consume the same 20/minute tenant bucket.
-const longWorkflow = await request("/api/business/workflows", {
+// A fresh tenant starts with an empty bucket. The key is shared per business, so
+// three six-step runs consume 18 of the 20/minute allowance and the fourth fails
+// after two calls, proving the limit is shared across runs rather than per run.
+const rateTenant = await seedTenant({
+  email: "workflow-rate@avenoris.test",
+  name: "Rate Owner",
+  businessName: "Rate Studio",
+  industry: "Professional Services",
+});
+const rateWorkflow = await request("/api/business/workflows", {
   method: "POST",
-  cookie: a.cookie,
-  csrf: a.csrf,
+  cookie: rateTenant.cookie,
+  csrf: rateTenant.csrf,
   body: {
     name: "Six step limit check",
     steps: Array.from({ length: 6 }, (_, index) => ({
@@ -477,18 +528,37 @@ const longWorkflow = await request("/api/business/workflows", {
     })),
   },
 });
-const longRunOne = await request(
-  `/api/business/workflows/${longWorkflow.payload.workflow.id}/run`,
-  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: {} },
-);
-const longRunTwo = await request(
-  `/api/business/workflows/${longWorkflow.payload.workflow.id}/run`,
-  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: {} },
-);
-assert(longRunOne.payload.run?.status === "completed", "the first long run is within the tenant AI limit");
+const rateCallsBefore = providerCalls;
+const rateRuns = [];
+for (let index = 0; index < 4; index += 1) {
+  rateRuns.push(
+    await request(`/api/business/workflows/${rateWorkflow.payload.workflow.id}/run`, {
+      method: "POST",
+      cookie: rateTenant.cookie,
+      csrf: rateTenant.csrf,
+      body: {},
+    }),
+  );
+}
 assert(
-  longRunTwo.payload.run?.status === "failed" && /Too many AI requests/.test(longRunTwo.payload.run?.error || ""),
+  rateRuns.slice(0, 3).every((run) => run.payload.run?.status === "completed"),
+  "three six-step runs stay within the tenant AI limit",
+);
+assert(
+  rateRuns[3].payload.run?.status === "failed" &&
+    /Too many AI requests/.test(rateRuns[3].payload.run?.error || "") &&
+    providerCalls - rateCallsBefore === 20,
   "separate runs share the tenant AI rate limit",
+);
+const failedAudit = await d1
+  .prepare(
+    "SELECT actor_user_id FROM audit_log WHERE action = 'workflow.run_failed' AND business_id = ? ORDER BY created_at DESC LIMIT 1",
+  )
+  .bind(rateTenant.businessId)
+  .first();
+assert(
+  failedAudit?.actor_user_id === rateTenant.userId,
+  "a failed workflow audit is attributed to the run starter",
 );
 
 const unauthorized = await request("/api/business/workflows");

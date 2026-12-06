@@ -1339,7 +1339,9 @@ Returns `{ ok, run }` with the durable run and every step.
 Run statuses: `running`, `needs_approval`, `completed`, `failed`, `cancelled`.
 A sensitive step pauses the run and its task. Approving that task through
 `POST /api/business/tasks/:id/decision` resumes at the next step; rejecting it
-closes the run as `failed`. The decision response includes
+closes the run as `failed`. The decision is claimed atomically, so a double
+click or two operators get one `200` and one `409 TASK_ALREADY_DECIDED`; the
+next step is executed once. The decision response includes
 `workflow: { id, status }`.
 
 A provider failure closes the step, task and run as `failed` with a stored error.
@@ -1428,8 +1430,8 @@ workspace's Sites list, so publication from here is not possible. See
 - AI telemetry is isolate-local; durable usage is stored per business in D1.
 - Integrations have a schema table but no API endpoints yet.
 - Workflow execution is synchronous: a run makes up to six provider calls in
-  one request. Runs and steps are durable, but a Worker termination mid-run can
-  leave a `running` row that needs manual cleanup.
+  one request. Runs that stay `running` for more than 15 minutes are closed as
+  failed when the workflow list is next loaded; there is no background queue.
 - There is no agent enable/disable or configuration endpoint yet; `agents.manage`
   is reserved and Bot City is read-only.
 - There is no generic manual task-creation endpoint and no task-detail endpoint.

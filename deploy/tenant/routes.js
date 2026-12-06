@@ -34,8 +34,8 @@ import { memoryContext } from "./context.js";
 import {
   WORKFLOW_TEMPLATES,
   WorkflowValidationError,
-  getWorkflowRunDetail,
   resumeWorkflowAfterDecision,
+  workflowRunView,
   startWorkflow,
   templateById,
   validateWorkflowSteps,
@@ -794,18 +794,35 @@ async function handleBusinessWorkflows(request, store, context, options) {
   if (request.method === "GET") {
     requirePermission(membership, "workflows.read");
     const workflows = await store.listBusinessWorkflows(membership.business_id);
+    await store.failStaleWorkflowRuns({
+      businessId: membership.business_id,
+      cutoff: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+      now: nowIso(),
+    });
     const workflowNames = new Map(workflows.map((workflow) => [workflow.id, workflow.name]));
     const runs = await store.listWorkflowRuns(membership.business_id, "", 20);
-    const detailedRuns = [];
-    for (const run of runs) {
-      const runDetail = await getWorkflowRunDetail(store, membership.business_id, run.id);
-      if (!runDetail) continue;
-      detailedRuns.push({
-        ...runDetail,
-        workflowName: workflowNames.get(runDetail.workflowId) || runDetail.workflowName || "Workflow",
-      });
+    const allSteps = await store.listWorkflowRunStepsForRuns(
+      membership.business_id,
+      runs.map((run) => run.id),
+    );
+    const stepsByRun = new Map();
+    for (const step of allSteps) {
+      const group = stepsByRun.get(step.run_id) || [];
+      group.push(step);
+      stepsByRun.set(step.run_id, group);
     }
-    return json({ ok: true, workflows, runs: detailedRuns, templates: WORKFLOW_TEMPLATES });
+    return json({
+      ok: true,
+      workflows,
+      runs: runs.map((run) =>
+        workflowRunView(
+          run,
+          stepsByRun.get(run.id) || [],
+          workflowNames.get(run.workflow_id) || "Workflow",
+        ),
+      ),
+      templates: WORKFLOW_TEMPLATES,
+    });
   }
 
   assertOwner(membership);
@@ -1027,37 +1044,39 @@ async function handleBusinessTasks(request, store, context) {
   });
 }
 
-async function handleBusinessTaskDecision(request, store, context, taskId, options) {
-  const membership = await activeMembership(context, store);
-  assertOwner(membership);
-  requireCsrf(request, context.session);
-  const task = await store.getTask(membership.business_id, taskId);
-  if (!task) throw new TenantError("TASK_NOT_FOUND", "Task not found in this business.", 404);
-  if (task.status !== "needs_approval") {
-    throw new TenantError("TASK_NOT_AWAITING_APPROVAL", "This task is not awaiting approval.", 409);
-  }
+async function decideTask({ request, store, context, membership, task, options, scope }) {
   const body = await readJson(request);
   const decision = body.decision === "approve" || body.decision === "reject" ? body.decision : "";
   if (!decision) throw new TenantError("INVALID_DECISION", "Choose approve or reject.", 400);
   const now = nowIso();
   const status = decision === "approve" ? "completed" : "failed";
-  await store.finishTask({
+  const approval = {
+    required: true,
+    decision,
+    decidedBy: context.user.id,
+    decidedAt: now,
+    ...(scope === "platform" ? { scope: "platform_admin" } : {}),
+  };
+  const claimed = await store.claimTaskDecision({
     id: task.id,
     businessId: membership.business_id,
     status,
     output: task.output,
-    approval: {
-      required: true,
-      decision,
-      decidedBy: context.user.id,
-      decidedAt: now,
-    },
+    approval,
     now,
   });
+  if (!claimed) {
+    throw new TenantError(
+      "TASK_ALREADY_DECIDED",
+      "This task was already decided by another operator.",
+      409,
+    );
+  }
+  const prefix = scope === "platform" ? "platform.task_approval" : "task.approval";
   await store.audit({
     actorUserId: context.user.id,
     businessId: membership.business_id,
-    action: decision === "approve" ? "task.approval_approved" : "task.approval_rejected",
+    action: `${prefix}_${decision === "approve" ? "approved" : "rejected"}`,
     targetType: "task",
     targetId: task.id,
     now,
@@ -1066,7 +1085,10 @@ async function handleBusinessTaskDecision(request, store, context, taskId, optio
     businessId: membership.business_id,
     actorUserId: context.user.id,
     kind: decision === "approve" ? "completed" : "error",
-    detail: `${task.title} · ${decision === "approve" ? "approved" : "rejected"}`,
+    detail:
+      scope === "platform"
+        ? `${task.title} · ${decision} by Avenoris platform admin`
+        : `${task.title} · ${decision === "approve" ? "approved" : "rejected"}`,
     now,
   });
 
@@ -1092,6 +1114,27 @@ async function handleBusinessTaskDecision(request, store, context, taskId, optio
       }
     }
   }
+  return { status, workflowRun };
+}
+
+async function handleBusinessTaskDecision(request, store, context, taskId, options) {
+  const membership = await activeMembership(context, store);
+  assertOwner(membership);
+  requireCsrf(request, context.session);
+  const task = await store.getTask(membership.business_id, taskId);
+  if (!task) throw new TenantError("TASK_NOT_FOUND", "Task not found in this business.", 404);
+  if (task.status !== "needs_approval") {
+    throw new TenantError("TASK_NOT_AWAITING_APPROVAL", "This task is not awaiting approval.", 409);
+  }
+  const { status, workflowRun } = await decideTask({
+    request,
+    store,
+    context,
+    membership,
+    task,
+    options,
+    scope: "business",
+  });
   return json({
     ok: true,
     task: { id: task.id, status },
@@ -1236,76 +1279,24 @@ async function handleOwnerTaskDecision(request, store, context, businessId, task
   if (task.status !== "needs_approval") {
     throw new TenantError("TASK_NOT_AWAITING_APPROVAL", "This task is not awaiting approval.", 409);
   }
-  const body = await readJson(request);
-  const decision =
-    body.decision === "approve" || body.decision === "reject" ? body.decision : "";
-  if (!decision) throw new TenantError("INVALID_DECISION", "Choose approve or reject.", 400);
-  const now = nowIso();
-  const status = decision === "approve" ? "completed" : "failed";
-  await store.finishTask({
-    id: task.id,
-    businessId,
-    status,
-    output: task.output,
-    approval: {
-      required: true,
-      decision,
-      decidedBy: context.user.id,
-      decidedAt: now,
-      scope: "platform_admin",
-    },
-    now,
+  const business = await store.getBusiness(businessId);
+  const membership = {
+    business_id: businessId,
+    name: business?.name || "Business",
+    industry: business?.industry || "Other",
+    role: "owner",
+    status: "active",
+    permissions_json: JSON.stringify(permissionsForRole("owner")),
+  };
+  const { status, workflowRun } = await decideTask({
+    request,
+    store,
+    context,
+    membership,
+    task,
+    options,
+    scope: "platform",
   });
-  await store.audit({
-    actorUserId: context.user.id,
-    businessId,
-    action:
-      decision === "approve"
-        ? "platform.task_approval_approved"
-        : "platform.task_approval_rejected",
-    targetType: "task",
-    targetId: task.id,
-    now,
-  });
-  await store.addActivity({
-    businessId,
-    actorUserId: context.user.id,
-    kind: decision === "approve" ? "completed" : "error",
-    detail: `${task.title} · ${decision} by Avenoris platform admin`,
-    now,
-  });
-
-  // A platform-owner decision on a workflow task must resume or close the run,
-  // exactly like the business-owner route. Otherwise the run stays paused.
-  let workflowRun = null;
-  const workflowStep = await store.getWorkflowStepByTask(businessId, task.id);
-  if (workflowStep) {
-    const business = await store.getBusiness(businessId);
-    const membership = {
-      business_id: businessId,
-      name: business?.name || "Business",
-      industry: business?.industry || "Other",
-      role: "owner",
-      status: "active",
-      permissions_json: JSON.stringify(permissionsForRole("owner")),
-    };
-    try {
-      workflowRun = await resumeWorkflowAfterDecision({
-        store,
-        context,
-        membership,
-        step: workflowStep,
-        decision,
-        options,
-      });
-    } catch (error) {
-      if (error instanceof WorkflowValidationError) {
-        workflowRun = { error: error.message };
-      } else {
-        throw error;
-      }
-    }
-  }
   return json({
     ok: true,
     task: { id: task.id, status },

@@ -136,17 +136,11 @@ function parsePermissions(membership) {
   }
 }
 
-async function detail(store, businessId, runId) {
-  const run = await store.getWorkflowRun(businessId, runId);
-  if (!run) return null;
-  const [steps, workflow] = await Promise.all([
-    store.listWorkflowRunSteps(businessId, runId),
-    store.getBusinessWorkflow(businessId, run.workflow_id),
-  ]);
+export function workflowRunView(run, steps = [], workflowName = "Workflow") {
   return {
     id: run.id,
     workflowId: run.workflow_id,
-    workflowName: workflow?.name || "Workflow",
+    workflowName,
     status: run.status,
     input: run.input_text,
     output: run.output_text,
@@ -171,6 +165,16 @@ async function detail(store, businessId, runId) {
   };
 }
 
+async function detail(store, businessId, runId) {
+  const run = await store.getWorkflowRun(businessId, runId);
+  if (!run) return null;
+  const [steps, workflow] = await Promise.all([
+    store.listWorkflowRunSteps(businessId, runId),
+    store.getBusinessWorkflow(businessId, run.workflow_id),
+  ]);
+  return workflowRunView(run, steps, workflow?.name || "Workflow");
+}
+
 async function failRun({ store, run, businessId, error, completedSteps, options }) {
   const now = new Date().toISOString();
   await store.finishWorkflowRun({
@@ -181,8 +185,9 @@ async function failRun({ store, run, businessId, error, completedSteps, options 
     error,
     now,
   });
+  const actorUserId = options.actorUserId || run.started_by;
   await store.audit({
-    actorUserId: options.actorUserId,
+    actorUserId,
     businessId,
     action: "workflow.run_failed",
     targetType: "workflow_run",
@@ -192,7 +197,7 @@ async function failRun({ store, run, businessId, error, completedSteps, options 
   });
   await store.addActivity({
     businessId,
-    actorUserId: options.actorUserId,
+    actorUserId,
     kind: "error",
     detail: `Workflow run failed: ${error}`,
     now,

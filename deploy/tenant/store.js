@@ -624,6 +624,70 @@ export class TenantStore {
     return rows;
   }
 
+  // Synchronous runs cannot survive a Worker eviction. Close any run that has
+  // been `running` beyond the execution window so the UI never shows a zombie.
+  async failStaleWorkflowRuns({ businessId, cutoff, now }) {
+    const rows = await this.db
+      .prepare(
+        `SELECT id FROM workflow_runs
+         WHERE business_id = ? AND status = 'running' AND updated_at < ?`,
+      )
+      .bind(businessId, cutoff)
+      .all();
+    const ids = (rows.results || []).map((row) => row.id);
+    if (!ids.length) return 0;
+    const error = "The run was interrupted before it finished. Start it again.";
+    const statements = [];
+    for (const id of ids) {
+      statements.push(
+        this.stmt(
+          `UPDATE workflow_run_steps
+           SET status = 'failed', error = ?, updated_at = ?
+           WHERE business_id = ? AND run_id = ? AND status IN ('queued', 'running')`,
+          error,
+          now,
+          businessId,
+          id,
+        ),
+        this.stmt(
+          `UPDATE tasks SET status = 'failed', updated_at = ?
+           WHERE business_id = ? AND status IN ('queued', 'running')
+             AND id IN (SELECT task_id FROM workflow_run_steps WHERE business_id = ? AND run_id = ?)`,
+          now,
+          businessId,
+          businessId,
+          id,
+        ),
+        this.stmt(
+          `UPDATE workflow_runs
+           SET status = 'failed', error = ?, updated_at = ?, completed_at = ?
+           WHERE business_id = ? AND id = ? AND status = 'running'`,
+          error,
+          now,
+          now,
+          businessId,
+          id,
+        ),
+      );
+    }
+    await this.db.batch(statements);
+    return ids.length;
+  }
+
+  async listWorkflowRunStepsForRuns(businessId, runIds) {
+    if (!Array.isArray(runIds) || !runIds.length) return [];
+    const placeholders = runIds.map(() => "?").join(", ");
+    const rows = await this.db
+      .prepare(
+        `SELECT * FROM workflow_run_steps
+         WHERE business_id = ? AND run_id IN (${placeholders})
+         ORDER BY run_id, step_index`,
+      )
+      .bind(businessId, ...runIds)
+      .all();
+    return rows.results || [];
+  }
+
   async listWorkflowRunSteps(businessId, runId) {
     return this.all(
       `SELECT * FROM workflow_run_steps WHERE business_id = ? AND run_id = ?
@@ -817,6 +881,23 @@ export class TenantStore {
       id,
       businessId,
     );
+  }
+
+  // Claim a decision exactly once. The status guard is the concurrency boundary:
+  // a double click or two operators can never both resume a paid workflow step.
+  async claimTaskDecision({ id, businessId, status, output, approval, now }) {
+    const result = await this.run(
+      `UPDATE tasks
+       SET status = ?, output = ?, approval_json = ?, updated_at = ?
+       WHERE id = ? AND business_id = ? AND status = 'needs_approval'`,
+      status,
+      output ?? null,
+      approval ? JSON.stringify(approval) : null,
+      now,
+      id,
+      businessId,
+    );
+    return Number(result?.meta?.changes ?? 0) === 1;
   }
 
   async addActivity({ businessId, actorUserId, kind, detail, now }) {

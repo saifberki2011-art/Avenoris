@@ -94,8 +94,9 @@ and failure-closed behavior without a D1 binding.
 - The platform owner has aggregate business visibility and status management,
   but not account administration or tenant impersonation.
 - Workflows are tenant-scoped, owner-managed and execute real AI steps with
-  durable runs and approval pauses. Execution is synchronous, not a background
-  queue. Integrations remain schema-only; external connectors are not implemented.
+  durable runs, atomic approval decisions and stale-run closure. Execution is
+  synchronous, not a background queue. Integrations remain schema-only; external
+  connectors are not implemented.
 - Tasks have no priority/progress columns and activities have no `agent_id`.
 - There is no durable realtime transport; Bot City clients should poll the
   read-only projection conservatively.
