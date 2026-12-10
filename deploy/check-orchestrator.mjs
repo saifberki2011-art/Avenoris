@@ -20,7 +20,8 @@ for (const file of [
   "0005_legacy_knowledge_permissions.sql",
   "0006_orchestrator.sql",
   "0007_platform.sql",
-  "0008_agent_policy.sql", "0009_execution.sql",
+  "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql",
+  "0011_agent_daily_usage.sql",
 ]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }
@@ -35,6 +36,7 @@ const env = {
   CLOUDFLARE_ACCOUNT_ID: "fake-account",
   CLOUDFLARE_AI_TOKEN: "fake-provider-token",
   INTEGRATION_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
+  AI_DISABLED_AGENTS: "",
 };
 
 let pass = 0;

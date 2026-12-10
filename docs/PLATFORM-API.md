@@ -118,6 +118,35 @@ The watcher leaves `needs_approval`, `needs_review` and terminal runs alone.
 | `GET` | `/api/business/n8n/executions` | execution history |
 | `POST` | `/api/webhooks/n8n/:connectionId` | public signed webhook |
 
+### Remote n8n public API
+
+These routes use the n8n public API v1 with the stored connection key. Reads
+run immediately. Every mutation needs owner approval and runs once.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/business/n8n/api/status` | reachability and workflow count |
+| `GET` | `/api/business/n8n/api/workflows` | remote workflows |
+| `POST` | `/api/business/n8n/api/workflows` | request workflow creation |
+| `GET` | `/api/business/n8n/api/workflows/:id` | remote workflow definition |
+| `PATCH` | `/api/business/n8n/api/workflows/:id` | request a workflow update |
+| `DELETE` | `/api/business/n8n/api/workflows/:id` | request deletion; body needs the exact live name |
+| `POST` | `/api/business/n8n/api/workflows/:id/activate` | request publication |
+| `POST` | `/api/business/n8n/api/workflows/:id/deactivate` | request unpublication |
+| `POST` | `/api/business/n8n/api/workflows/:id/execute` | request a manual workflow run |
+| `GET` | `/api/business/n8n/api/executions` | remote execution history |
+| `GET` | `/api/business/n8n/api/executions/:id` | remote execution detail |
+| `POST` | `/api/business/n8n/api/executions/:id/retry` | request an execution retry |
+| `POST` | `/api/business/n8n/api/executions/:id/stop` | request an execution stop |
+| `GET` | `/api/business/n8n/operations` | local operation and approval history |
+| `GET` | `/api/business/n8n/operations/:id` | one operation |
+
+The request routes answer `202` with an operation in `pending_approval` and an
+`approvalTaskId`. Approve or reject that task through
+`POST /api/business/tasks/:id/decision`. A rejected operation never reaches n8n.
+A repeated idempotency key returns the stored operation. `execute` calls
+`POST /workflows/:id/run` and needs a recent n8n release.
+
 ## Operations and account
 
 | Method | Path | Purpose |

@@ -14,6 +14,8 @@ import { assertPublicHttpsUrl } from "./net.js";
 
 const TIMEOUT_MS = 15000;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
+const MAX_REDIRECTS = 3;
+const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const encoder = new TextEncoder();
 
 export class N8nError extends Error {
@@ -99,6 +101,7 @@ function view(row, env) {
   return {
     id: row.id,
     baseUrl: row.base_url,
+    source: "stored",
     status: row.status,
     lastCheckedAt: row.last_checked_at,
     health: parseJson(row.health_json, {}),
@@ -157,24 +160,194 @@ function timingSafeEqual(left, right) {
   return difference === 0;
 }
 
-async function request(url, options) {
+/* Turn the runtime's network failure into a short, honest reason the owner can
+   act on. The old message hid the cause, which made a wrong key and a blocked
+   port look identical. */
+export function networkReason(error) {
+  const code = String(error?.cause?.code || error?.cause?.errno || "").toUpperCase();
+  const text = `${code} ${String(error?.cause?.message || error?.message || "")}`;
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN" || /getaddrinfo|dns/i.test(text)) {
+    return "the hostname did not resolve";
+  }
+  if (code === "ECONNREFUSED") return "the host refused the connection";
+  if (code === "ECONNRESET" || code === "UND_ERR_SOCKET" || /socket hang up|other side closed/i.test(text)) {
+    return "the connection was reset";
+  }
+  if (/certificate|tls|ssl|self.signed/i.test(text)) return "the TLS certificate was rejected";
+  if (code === "ETIMEDOUT" || /timed out|timeout/i.test(text)) return "the connection timed out";
+  return code ? code.toLowerCase().replaceAll("_", " ") : "no network detail was reported";
+}
+
+/* An API key is a single opaque token. Paste often adds whitespace or an
+   invisible character, and a non-ASCII byte makes the runtime reject the whole
+   request as unreachable. Strip what is harmless and refuse the rest with a
+   clear message. */
+export function cleanN8nCredential(value) {
+  const raw = typeof value === "string" ? value : "";
+  /* Edge whitespace and invisible paste artefacts only. A secret may contain a
+     space or a dot; changing its inside would silently break it. */
+  const cleaned = raw.replace(/^[\s\u200b-\u200f\u2060\ufeff]+|[\s\u200b-\u200f\u2060\ufeff]+$/g, "");
+  if (cleaned && !/^[\x21-\x7e]+$/.test(cleaned)) {
+    throw new N8nError(
+      "N8N_KEY_INVALID",
+      "The API key contains characters that are not allowed. Paste it again without spaces.",
+      400,
+    );
+  }
+  return cleaned;
+}
+
+/* Same-origin redirects are followed manually so a 301 from a proxy does not
+   look like an outage. A redirect to another host is refused: the request
+   carries the API key and it must not travel to a different origin. */
+async function request(url, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const { redirect: _ignored, ...init } = options;
+  let current = url;
   try {
-    const response = await fetch(url, { ...options, signal: controller.signal, redirect: "error" });
-    const text = await response.text();
-    let data = null;
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = { raw: text.slice(0, 500) };
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      const response = await fetch(current, {
+        ...init,
+        signal: controller.signal,
+        redirect: "manual",
+      });
+      if (REDIRECT_STATUS.has(response.status)) {
+        const method = String(init.method || "GET").toUpperCase();
+        /* A 301/302/303 turns a POST into a GET. For a webhook trigger that
+           would drop the payload, so refuse it and name the final URL. 307 and
+           308 keep the method and body, so they can be followed. */
+        if (method !== "GET" && method !== "HEAD" && response.status !== 307 && response.status !== 308) {
+          throw new N8nError(
+            "N8N_REDIRECT_REFUSED",
+            `n8n answered HTTP ${response.status} with a redirect. Use the final HTTPS base URL.`,
+            502,
+          );
+        }
+        const location = response.headers.get("location");
+        const target = location ? new URL(location, current) : null;
+        if (!target) {
+          throw new N8nError("N8N_REDIRECT_INVALID", "n8n redirected without a target.", 502);
+        }
+        if (target.origin !== new URL(current).origin) {
+          throw new N8nError(
+            "N8N_REDIRECT_REFUSED",
+            `n8n redirected to another host (${target.origin}). Use the final HTTPS base URL.`,
+            502,
+            { redirectTo: target.origin },
+          );
+        }
+        current = target.toString();
+        continue;
+      }
+      const text = await response.text();
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = { raw: text.slice(0, 500) };
+      }
+      return { status: response.status, ok: response.ok, data };
     }
-    return { status: response.status, ok: response.ok, data };
+    throw new N8nError("N8N_REDIRECT_LOOP", "n8n redirected too many times.", 502);
   } catch (error) {
+    if (error instanceof N8nError) throw error;
     if (error?.name === "AbortError") {
       throw new N8nError("N8N_TIMEOUT", "n8n did not respond in time.", 504);
     }
-    throw new N8nError("N8N_UNREACHABLE", "n8n could not be reached.", 502);
+    const reason = networkReason(error);
+    throw new N8nError(
+      "N8N_UNREACHABLE",
+      `n8n could not be reached (${reason}).`,
+      502,
+      { reason, code: String(error?.cause?.code || error?.name || "").slice(0, 60) },
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* A key the owner delivered through the deploy secrets instead of the panel.
+   It is never returned to the browser. */
+export function serverN8nCredentials(env) {
+  const apiKey = cleanN8nCredential(env?.N8N_API_KEY || "");
+  const baseUrl = typeof env?.N8N_BASE_URL === "string" ? env.N8N_BASE_URL.trim() : "";
+  return { apiKey, baseUrl };
+}
+
+/* A tiny, non-identifying summary for the public health route: whether any n8n
+   connection is stored and whether one reports connected. No ids, no key. */
+export async function n8nRuntimeStatus(env) {
+  const server = serverN8nCredentials(env);
+  if (!env?.DB || typeof env.DB.prepare !== "function") {
+    return { checked: false, serverKey: Boolean(server.apiKey), connections: 0, connected: false };
+  }
+  let row = null;
+  try {
+    row = await env.DB
+      .prepare(
+        "SELECT COUNT(*) AS rows, SUM(CASE WHEN status = 'connected' THEN 1 ELSE 0 END) AS connected, MAX(last_checked_at) AS last FROM n8n_connections",
+      )
+      .first();
+  } catch {
+    row = null;
+  }
+  return {
+    checked: true,
+    serverKey: Boolean(server.apiKey),
+    connections: Number(row?.rows || 0),
+    connected: Number(row?.connected || 0) > 0,
+    lastCheckedAt: row?.last || null,
+  };
+}
+
+/* Keyless reachability probe. It proves the Worker can open a TLS connection
+   to the host without sending any credential. */
+export async function probeN8nHost({ env, baseUrl, timeoutMs = 8000 }) {
+  let base = "";
+  try {
+    const server = serverN8nCredentials(env);
+    base = normalizeN8nBaseUrl(baseUrl || server.baseUrl || "https://n8n.avenoris.tech");
+  } catch (error) {
+    return {
+      reachable: false,
+      ready: false,
+      baseUrl: null,
+      status: 0,
+      cause: error?.message || "Invalid base URL.",
+    };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const started = Date.now();
+  try {
+    const response = await fetch(`${base}/api/v1/workflows?limit=1`, {
+      headers: { accept: "application/json" },
+      signal: controller.signal,
+      redirect: "manual",
+    });
+    await response.text().catch(() => "");
+    const status = response.status;
+    return {
+      /* Reachable means the Worker got an HTTP answer. Ready means the answer
+         came from the n8n API: a 2xx, or the 401/403 auth boundary. A 404 or a
+         5xx means the host is up but the base URL or the instance is wrong. */
+      reachable: true,
+      ready: (status >= 200 && status < 300) || status === 401 || status === 403,
+      baseUrl: base,
+      status,
+      ms: Date.now() - started,
+      cause: null,
+    };
+  } catch (error) {
+    return {
+      reachable: false,
+      ready: false,
+      baseUrl: base,
+      status: 0,
+      ms: Date.now() - started,
+      cause: error?.name === "AbortError" ? "the connection timed out" : networkReason(error),
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -186,9 +359,26 @@ export function connectionView(row, env) {
 
 export async function testN8nConnection({ env, baseUrl, apiKey }) {
   const url = `${baseUrl}/api/v1/workflows?limit=1`;
-  const result = await request(url, {
-    headers: { "X-N8N-API-KEY": apiKey, accept: "application/json" },
-  });
+  let result;
+  try {
+    result = await request(url, {
+      headers: { "X-N8N-API-KEY": apiKey, accept: "application/json" },
+    });
+  } catch (error) {
+    /* A network failure is a health result, not a reason to throw away the key
+       the owner just pasted. The save stores the credential and reports why the
+       check failed; a later test can succeed without retyping. */
+    if (error instanceof N8nError) {
+      return {
+        verified: false,
+        checkedAt: new Date().toISOString(),
+        status: 0,
+        note: error.message,
+        cause: error.detail || null,
+      };
+    }
+    throw error;
+  }
   if (result.ok) {
     return {
       verified: true,
@@ -232,17 +422,19 @@ export async function saveN8nConnection({
       503,
     );
   }
-  const normalized = normalizeN8nBaseUrl(baseUrl);
-  if (typeof apiKey === "string" && apiKey.trim().length > 512) {
+  /* A key can arrive from the panel or from the deploy secrets. The server key
+     is used only when the panel sends none, so a typed key always wins. */
+  const server = serverN8nCredentials(env);
+  const normalized = normalizeN8nBaseUrl(String(baseUrl || "").trim() || server.baseUrl);
+  const cleanKey = cleanN8nCredential(apiKey) || server.apiKey;
+  if (cleanKey.length > 512) {
     throw new N8nError("N8N_KEY_INVALID", "The API key is too long.", 400);
   }
-  if (typeof webhookSecret === "string" && webhookSecret.trim().length > 512) {
+  const suppliedSecret = cleanN8nCredential(webhookSecret);
+  if (suppliedSecret.length > 512) {
     throw new N8nError("N8N_SECRET_INVALID", "The webhook secret is too long.", 400);
   }
   const existing = await platformStore.getN8nConnection(businessId).catch(() => null);
-  const cleanKey = typeof apiKey === "string" ? apiKey.trim() : "";
-  const suppliedSecret =
-    typeof webhookSecret === "string" && webhookSecret.trim() ? webhookSecret.trim() : "";
   /* Never rotate the webhook secret or discard the API key on a plain update.
      The secret is generated once, when the connection is first created. */
   const secret = suppliedSecret || base64url(crypto.getRandomValues(new Uint8Array(32)));
@@ -296,16 +488,59 @@ export async function recheckN8nConnection({
   platformStore,
   env,
   businessId,
+  userId = null,
   now = new Date().toISOString(),
 }) {
   const row = await platformStore.getN8nConnection(businessId);
+  /* A server key that the owner has not opened yet is adopted here, so one
+     click on "Test n8n" finishes the connection without retyping. */
   if (!row) {
-    throw new N8nError("N8N_NOT_CONNECTED", "No n8n connection is configured.", 404);
+    const server = serverN8nCredentials(env);
+    if (!server.baseUrl || !server.apiKey) {
+      throw new N8nError("N8N_NOT_CONNECTED", "No n8n connection is configured.", 404);
+    }
+    const adopted = await saveN8nConnection({
+      platformStore,
+      env,
+      businessId,
+      userId,
+      baseUrl: server.baseUrl,
+      apiKey: server.apiKey,
+      now,
+    });
+    return {
+      connection: adopted.connection,
+      health: adopted.connection.health,
+      adopted: true,
+      webhookSecret: adopted.webhookSecret,
+    };
   }
-  if (!row.api_key_enc) {
+  const server = serverN8nCredentials(env);
+  const storedKey = row.api_key_enc ? (await openJson(env, row.api_key_enc)).apiKey : "";
+  if (!server.apiKey && !storedKey) {
     throw new N8nError("N8N_KEY_MISSING", "No API key is stored for this connection.", 409);
   }
-  const { apiKey } = await openJson(env, row.api_key_enc);
+  /* The deploy secret is the latest deliberate change. Re-seal it over the
+     stored row so a corrected key file takes effect on the next test instead
+     of leaving the owner stuck with the old, rejected key. */
+  if (server.apiKey) {
+    const saved = await saveN8nConnection({
+      platformStore,
+      env,
+      businessId,
+      userId,
+      baseUrl: row.base_url,
+      apiKey: "",
+      now,
+    });
+    return {
+      connection: saved.connection,
+      health: saved.connection.health,
+      rotated: true,
+      webhookSecret: saved.webhookSecret,
+    };
+  }
+  const apiKey = storedKey;
   const health = await testN8nConnection({ env, baseUrl: row.base_url, apiKey });
   await platformStore.updateN8nConnection({
     businessId,
@@ -335,15 +570,18 @@ export async function disconnectN8n({
 
 export async function listN8nRemoteWorkflows({ platformStore, env, businessId }) {
   const row = await platformStore.getN8nConnection(businessId);
-  if (!row?.api_key_enc) {
+  const server = serverN8nCredentials(env);
+  const storedKey = row?.api_key_enc ? (await openJson(env, row.api_key_enc)).apiKey : "";
+  const apiKey = server.apiKey || storedKey;
+  const baseUrl = row?.base_url || server.baseUrl;
+  if (!apiKey || !baseUrl) {
     throw new N8nError(
       "N8N_NOT_CONNECTED",
       "Connect n8n with an API key before listing remote workflows.",
       409,
     );
   }
-  const { apiKey } = await openJson(env, row.api_key_enc);
-  const result = await request(`${row.base_url}/api/v1/workflows?limit=100`, {
+  const result = await request(`${baseUrl}/api/v1/workflows?limit=100`, {
     headers: { "X-N8N-API-KEY": apiKey, accept: "application/json" },
   });
   if (!result.ok) {
@@ -779,9 +1017,9 @@ export async function n8nDiagnostics({ platformStore, env, businessId }) {
   return {
     live: connection?.status === "connected",
     mode: "webhook",
-    apiRunAvailable: false,
-    apiRunNote:
-      "Avenoris triggers n8n through signed webhooks. Running arbitrary workflows by n8n API is intentionally unavailable.",
+    remoteApiAvailable: true,
+    remoteApiNote:
+      "Remote workflow execution is available only through the approval-gated n8n API operations. The signed webhook path does not run arbitrary workflows.",
     connection: connection ? view(connection, env) : null,
     webhookReady: Boolean(connection?.webhook_secret_enc),
     signing: {

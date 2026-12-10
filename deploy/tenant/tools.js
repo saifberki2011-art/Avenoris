@@ -178,10 +178,46 @@ export function toolCatalogView() {
   }));
 }
 
-export function effectiveTools({ agentKey, configRow }) {
-  const platformAllowed = AGENT_TOOL_DEFAULTS[agentKey];
-  if (!platformAllowed) return [];
-  if (!configRow) return [...platformAllowed];
+/* A custom agent's platform ceiling comes from its reviewed permission level.
+   Keeping the map here means the planner, the executor and the approval
+   boundary read the same policy. */
+export const PERMISSION_LEVEL_TOOLS = Object.freeze({
+  read_only: ["business.search", "business.profile"],
+  drafting: ["business.search", "business.profile"],
+  workflow_operator: [
+    "business.search",
+    "business.profile",
+    "n8n.trigger",
+    "webhook.send",
+  ],
+  external_actions: [
+    "business.search",
+    "business.profile",
+    "webhook.send",
+    "email.send",
+    "calendar.create_event",
+    "crm.upsert_contact",
+    "whatsapp.send_template",
+    "n8n.trigger",
+  ],
+  developer: [
+    "business.search",
+    "business.profile",
+    "http.request",
+    "computer.observe",
+    "computer.act",
+    "n8n.trigger",
+  ],
+});
+
+export function effectiveTools({ agentKey, configRow, platformAllowed }) {
+  const ceiling = Array.isArray(platformAllowed)
+    ? platformAllowed
+    : AGENT_TOOL_DEFAULTS[agentKey];
+  if (!ceiling) return [];
+  const platformAllowedTools = ceiling.filter((tool) => Boolean(TOOL_CATALOG[tool]));
+  if (!platformAllowedTools.length) return [];
+  if (!configRow) return [...platformAllowedTools];
   let selected;
   try {
     selected = JSON.parse(configRow.allowed_tools_json ?? "[]");
@@ -189,7 +225,7 @@ export function effectiveTools({ agentKey, configRow }) {
     selected = [];
   }
   if (!Array.isArray(selected)) selected = [];
-  return platformAllowed.filter((tool) => selected.includes(tool));
+  return platformAllowedTools.filter((tool) => selected.includes(tool));
 }
 
 function text(value, max) {
@@ -316,9 +352,10 @@ async function loadAgentConfig(platformStore, businessId, agentKey) {
 async function assertToolAllowed({ platformStore, businessId, agentKey, toolName }) {
   const tool = TOOL_CATALOG[toolName];
   if (!tool) throw new ToolError("TOOL_UNKNOWN", "Unknown tool.", 404);
-  const [config, agentRow] = await Promise.all([
+  const [config, agentRow, profile] = await Promise.all([
     loadAgentConfig(platformStore, businessId, agentKey),
     platformStore.getAgentByKey(businessId, agentKey).catch(() => null),
+    platformStore.getAgentProfile(businessId, agentKey).catch(() => null),
   ]);
   if (!agentRow) {
     throw new ToolError("AGENT_NOT_FOUND", "This agent is not provisioned for the workspace.", 404);
@@ -326,7 +363,13 @@ async function assertToolAllowed({ platformStore, businessId, agentKey, toolName
   if (Number(agentRow.platform_disabled) === 1 || Number(agentRow.enabled) === 0) {
     throw new ToolError("AGENT_DISABLED", "This agent is paused.", 409);
   }
-  const allowed = effectiveTools({ agentKey, configRow: config });
+  const allowed = effectiveTools({
+    agentKey,
+    configRow: config,
+    platformAllowed:
+      AGENT_TOOL_DEFAULTS[agentKey] ||
+      (profile ? PERMISSION_LEVEL_TOOLS[profile.permission_level] : null),
+  });
   if (!allowed.includes(toolName)) {
     throw new ToolError(
       "TOOL_NOT_PERMITTED",

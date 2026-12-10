@@ -60,7 +60,12 @@ const ICONS = {
   hubspot: '<circle cx="12" cy="12" r="4"/><path d="M12 2v6M12 16v6M2 12h6M16 12h6M5 5l4 4M15 15l4 4M19 5l-4 4M9 15l-4 4"/>',
   webhook: '<circle cx="6" cy="17" r="2"/><circle cx="18" cy="17" r="2"/><circle cx="12" cy="6" r="2"/><path d="m7.5 15.2 3-7.2M13.5 8l3 7.2M8 17h8"/>',
   inbox: '<path d="M4 4h16v16H4z"/><path d="M4 13h4l2 3h4l2-3h4"/>',
-  arrowUp: '<path d="M12 19V5M6 11l6-6 6 6"/>'
+  arrowUp: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  pause: '<path d="M9 5v14M15 5v14"/>',
+  play: '<path d="m8 5 11 7-11 7V5Z"/>',
+  send: '<path d="m22 2-7 20-4-9-9-4 20-7Z"/><path d="M22 2 11 13"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>'
 };
 
 function icon(name, className = '') {
@@ -96,7 +101,7 @@ const NAV_GROUPS = [
     items: [
       { id: 'command', label: 'Mission control', icon: 'command' },
       { id: 'agents', label: 'Agent center', icon: 'agents' },
-      { id: 'bot-city', label: 'Bot City', icon: 'city' },
+      { id: 'bot-city', label: 'Agent City', icon: 'city' },
       { id: 'departments', label: 'Departments', icon: 'departments' }
     ]
   },
@@ -105,6 +110,7 @@ const NAV_GROUPS = [
     items: [
       { id: 'tasks', label: 'Tasks', icon: 'tasks', count: 'tasks' },
       { id: 'approvals', label: 'Approvals', icon: 'approvals', count: 'approvals' },
+      { id: 'automations', label: 'Automations', icon: 'workflows' },
       { id: 'workflows', label: 'Workflows', icon: 'workflows' },
       { id: 'orchestrator', label: 'Orchestrator', icon: 'orchestra' }
     ]
@@ -150,9 +156,10 @@ const AGENCY_NAV_GROUPS = [
     label: 'Workforce',
     items: [
       { id: 'agents', label: 'Agents', icon: 'agents' },
-      { id: 'bot-city', label: 'Bot City', icon: 'city' },
+      { id: 'bot-city', label: 'Agent City', icon: 'city' },
       { id: 'tasks', label: 'Tasks', icon: 'tasks', count: 'tasks' },
       { id: 'approvals', label: 'Approvals', icon: 'approvals', count: 'approvals' },
+      { id: 'automations', label: 'Automations', icon: 'workflows' },
       { id: 'workflows', label: 'Workflows', icon: 'workflows' },
       { id: 'orchestrator', label: 'Orchestrator', icon: 'orchestra' }
     ]
@@ -211,7 +218,20 @@ const state = {
   hasRendered: false,
   counted: new Set(),
   lastSync: null,
-  inspectorTimer: 0
+  inspectorTimer: 0,
+  agentFeedCursor: null,
+  agentPollTimer: 0,
+  pointerHeld: false,
+  pointerReleasedAt: 0,
+  lastN8nSecret: null,
+  n8nWorkflowPayload: null,
+  n8nExecutionPayload: null,
+  automationDetail: null,
+  n8nCenterDetail: null,
+  n8nExecutionDetail: null,
+  metricsSecret: null,
+  schedulerSecret: null,
+  pushBusy: false
 };
 let lastFocus = null;
 
@@ -224,11 +244,16 @@ class ApiError extends Error {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    credentials: 'include',
-    ...options,
-    headers: { ...(options.headers || {}) }
-  });
+  let response;
+  try {
+    response = await fetch(path, {
+      credentials: 'include',
+      ...options,
+      headers: { ...(options.headers || {}) }
+    });
+  } catch (error) {
+    throw new ApiError('Cannot reach the Avenoris API. Check your connection, reload the page and try again.', 0, 'NETWORK_ERROR');
+  }
   const type = response.headers.get('content-type') || '';
   const payload = type.includes('application/json') ? await response.json().catch(() => null) : null;
   if (!response.ok) {
@@ -237,7 +262,7 @@ async function api(path, options = {}) {
       state.data = null;
       showAuth();
     }
-    throw new ApiError(payload?.error?.message || `Request failed (${response.status})`, response.status, payload?.error?.code);
+    throw new ApiError(payload?.error?.message || payload?.message || `Request failed (${response.status})`, response.status, payload?.error?.code || payload?.code);
   }
   return payload;
 }
@@ -334,7 +359,7 @@ function departmentFor(key) {
   return DEPARTMENTS.find((department) => department.keys.includes(key)) || { id: 'unassigned', name: 'Unassigned', remit: 'No department mapping' };
 }
 function agentById(id) {
-  return state.data?.botCity?.agents?.find((agent) => agent.id === id) || null;
+  return centerAgentById(id) || state.data?.botCity?.agents?.find((agent) => agent.id === id) || null;
 }
 function taskAgentName(task) {
   return agentById(task.agent_id)?.name || 'Unassigned';
@@ -357,6 +382,9 @@ function providerLabel(provider) {
     'cloudflare-workers-ai': 'Cloudflare Workers AI',
     groq: 'Groq Cloud',
     gemini: 'Google Gemini',
+    anthropic: 'Claude (Anthropic-compatible)',
+    claude: 'Claude',
+    omniroute: 'OmniRoute',
     openai: 'OpenAI-compatible'
   };
   return known[value] || value || 'Not configured';
@@ -477,12 +505,18 @@ function showBootError(message) {
 
 function showAuth() {
   clearTimeout(state.inspectorTimer);
-  $('#inspector').hidden = true;
-  $('#inspector-backdrop').hidden = true;
+  const inspector = $('#inspector');
+  const backdrop = $('#inspector-backdrop');
+  inspector.classList.remove('open');
+  backdrop.classList.remove('open');
+  inspector.hidden = true;
+  backdrop.hidden = true;
+  $('#inspector-body').innerHTML = '';
   closeNav({ restoreFocus: false });
   $('#boot').hidden = true;
   $('#app').hidden = true;
   $('#invite-view').hidden = true;
+  $('#setup-view').hidden = true;
   $('#no-workspace-view').hidden = true;
   $('#auth-view').hidden = false;
   state.authMode = 'login';
@@ -507,6 +541,7 @@ function showNoWorkspace() {
   $('#boot').hidden = true;
   $('#auth-view').hidden = true;
   $('#invite-view').hidden = true;
+  $('#setup-view').hidden = true;
   $('#app').hidden = true;
   $('#no-workspace-view').hidden = false;
   document.title = 'No workspace · Avenoris';
@@ -516,6 +551,7 @@ function showNoWorkspace() {
 function showInvite(preview, token) {
   $('#boot').hidden = true;
   $('#auth-view').hidden = true;
+  $('#setup-view').hidden = true;
   $('#no-workspace-view').hidden = true;
   $('#app').hidden = true;
   $('#invite-view').hidden = false;
@@ -531,8 +567,13 @@ function showInvite(preview, token) {
 
 async function openInvitation(token) {
   clearTimeout(state.inspectorTimer);
-  $('#inspector').hidden = true;
-  $('#inspector-backdrop').hidden = true;
+  const inspector = $('#inspector');
+  const backdrop = $('#inspector-backdrop');
+  inspector.classList.remove('open');
+  backdrop.classList.remove('open');
+  inspector.hidden = true;
+  backdrop.hidden = true;
+  $('#inspector-body').innerHTML = '';
   closeNav({ restoreFocus: false });
   state.inviteToken = token;
   $('#boot').hidden = false;
@@ -570,8 +611,56 @@ async function bootstrap() {
     }
     await loadWorkspace();
   } catch (error) {
-    if (error.status === 401) showAuth();
-    else showBootError(error.message);
+    if (error.status === 401) {
+      const setup = await optional('/api/setup/status').catch(() => null);
+      if (setup?.needsOwner) showSetup();
+      else showAuth();
+    } else showBootError(error.message);
+  }
+}
+
+function showSetup() {
+  $('#boot').hidden = true;
+  $('#auth-view').hidden = true;
+  $('#invite-view').hidden = true;
+  $('#no-workspace-view').hidden = true;
+  $('#app').hidden = true;
+  $('#setup-view').hidden = false;
+  document.title = 'First owner setup · Avenoris';
+  setTimeout(() => $('#setup-name')?.focus(), 80);
+}
+
+async function submitSetup(event) {
+  event.preventDefault();
+  const form = event.target;
+  const errorBox = $('#setup-error');
+  const button = $('#setup-submit');
+  errorBox.hidden = true;
+  const payload = {
+    name: form.elements.name?.value.trim() || '',
+    email: form.elements.email?.value.trim() || '',
+    businessName: form.elements.businessName?.value.trim() || 'Avenoris',
+    password: form.elements.password?.value || '',
+    setupToken: form.elements.setupToken?.value.trim() || ''
+  };
+  if (payload.password.length < 12) {
+    errorBox.textContent = 'Use a password of at least 12 characters.';
+    errorBox.hidden = false;
+    return;
+  }
+  button.disabled = true;
+  try {
+    state.me = await api('/api/setup/owner', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    form.reset();
+    await loadWorkspace();
+  } catch (error) {
+    errorBox.textContent = error.message;
+    errorBox.hidden = false;
+    button.disabled = false;
   }
 }
 
@@ -581,16 +670,18 @@ async function loadWorkspace() {
     return showNoWorkspace();
   }
   try {
-    const [overview, botCity, agentsRaw, tasks, activity, ai, health] = await Promise.all([
+    const [overview, botCity, agentsRaw, tasks, activity, ai, health, agentCenter, assistantHistory] = await Promise.all([
       api('/api/business/overview'),
       api('/api/business/bot-city'),
       api('/api/business/agents'),
       api('/api/business/tasks'),
       api('/api/business/activity'),
       api('/api/business/ai/status'),
-      optional('/api/health')
+      optional('/api/health'),
+      optional('/api/business/agent-center'),
+      optional('/api/business/assistant/history')
     ]);
-    const [usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, errors, owner, ownerAudit, ownerRequests] = await Promise.all([
+    const [usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerAudit, ownerRequests] = await Promise.all([
       optional('/api/business/ai-usage'),
       optional('/api/business/usage-limits'),
       optional('/api/business/team'),
@@ -605,13 +696,16 @@ async function loadWorkspace() {
       optional('/api/business/computer-sessions'),
       optional('/api/business/n8n'),
       optional('/api/business/n8n/diagnostics'),
+      optional('/api/business/automations'),
+      optional('/api/business/n8n/overview'),
+      optional('/api/business/vps/metrics'),
       optional('/api/business/errors'),
       isPlatformOwner() ? optional('/api/owner/overview') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/audit') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/requests') : Promise.resolve(null)
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, errors, owner, ownerRequests };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, agentCenter, assistantHistory, usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerRequests };
     state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
@@ -641,8 +735,11 @@ function showApp() {
   $('#boot').hidden = true;
   $('#auth-view').hidden = true;
   $('#invite-view').hidden = true;
+  $('#setup-view').hidden = true;
   $('#no-workspace-view').hidden = true;
   $('#app').hidden = false;
+  const keysButton = $('#keys-button');
+  if (keysButton) keysButton.hidden = !(isPlatformOwner() || isOwner());
   const user = state.me.user;
   $('#account-name').textContent = user.name || 'Operator';
   $('#account-avatar').textContent = initials(user.name);
@@ -658,17 +755,19 @@ function showApp() {
 }
 
 async function loadPlatformWorkspace() {
-  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, usage: null, usageLimits: null, team: null, owner: null, ownerRequests: null, agents: null };
+  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, agentCenter: null, assistantHistory: null, usage: null, usageLimits: null, team: null, owner: null, ownerRequests: null, agents: null, automations: null };
   showApp();
   renderNav();
   try {
-    const [owner, audit, requests, health] = await Promise.all([
+    const [owner, audit, requests, health, automations] = await Promise.all([
       optional('/api/owner/overview'),
       optional('/api/owner/audit'),
       optional('/api/owner/requests'),
-      optional('/api/health')
+      optional('/api/health'),
+      state.me?.activeBusiness ? optional('/api/business/automations') : Promise.resolve(null)
     ]);
     state.data.owner = owner;
+    state.data.automations = automations;
     state.data.ownerRequests = requests;
     state.data.health = health;
     if (owner && !owner.__unavailable && audit && !audit.__unavailable) owner.audit = audit.audit || [];
@@ -779,6 +878,7 @@ function renderPage() {
     departments: renderDepartmentsPage,
     tasks: renderTasksPage,
     approvals: renderApprovalsPage,
+    automations: renderAutomationsPage,
     workflows: renderWorkflowsPage,
     orchestrator: renderOrchestratorPage,
     integrations: renderIntegrationsPage,
@@ -798,6 +898,10 @@ function renderPage() {
 
   const paint = (transitioning) => {
     const view = $('#view');
+    if (state.city) {
+      state.city.destroy();
+      state.city = null;
+    }
     view.innerHTML = '';
     view.className = transitioning ? 'view vt' : 'view';
     (pages[route] || renderFallback)();
@@ -811,6 +915,8 @@ function renderPage() {
   }
   state.hasRendered = true;
   window.scrollTo(0, 0);
+  if (route === 'agents' || route === 'bot-city') startAgentPolling();
+  else stopAgentPolling();
 }
 
 function afterRender() {
@@ -819,7 +925,9 @@ function afterRender() {
   if (state.route === 'agents') {
     layoutNetwork();
     bindNetwork();
+    startAgentPolling();
   }
+  if (state.route === 'bot-city') mountCity();
 }
 
 function updateSyncState() {
@@ -860,6 +968,117 @@ function animateCounters(root) {
 }
 
 /* — Mission control — */
+function walletMoney(value) {
+  return `$${Number(value || 0).toFixed(2)}`;
+}
+
+function walletPanel() {
+  return `<section class="panel wallet-panel" aria-live="polite">
+    <div class="panel-head"><h2>Claude credit</h2><span class="panel-meta">Kunavo</span></div>
+    <div class="panel-body" id="wallet-body"><p class="section-note">Reading the Kunavo balance…</p></div>
+  </section>`;
+}
+
+function walletAlert(data) {
+  if (!data?.ok || !data.low) return '';
+  return `<div class="wallet-alert">${notice(`Claude needs credit: ${walletMoney(data.availableUsd)} USD left. New requests can fail when it reaches $0.`, 'warning', 'lock')}<a class="text-link" href="https://kunavo.com/app/billing" target="_blank" rel="noopener">Add credit in Kunavo ${icon('arrow')}</a></div>`;
+}
+
+function renderWallet() {
+  const body = document.getElementById('wallet-body');
+  if (!body) return;
+  const data = state.wallet;
+  if (!data) {
+    body.innerHTML = '<p class="section-note">Reading the Kunavo balance…</p>';
+    return;
+  }
+  const alertBox = document.getElementById('wallet-alert');
+  /* A failed refresh must never leave an old low-credit warning on screen. */
+  if (alertBox) alertBox.innerHTML = '';
+  if (!data.ok) {
+    body.innerHTML = `${notice(data.reason || 'The Kunavo balance is unavailable.', 'warning')}<button class="button secondary wide" style="margin-top:10px" type="button" data-wallet-refresh>Try again</button>`;
+    return;
+  }
+  const spent = Number(data.usage?.monthCostUsd || 0);
+  const available = Number(data.availableUsd || 0);
+  const total = spent + available;
+  const spentPct = total > 0 ? Math.min(100, Math.max(0, (spent / total) * 100)) : 0;
+  body.innerHTML = `<div class="wallet-figure"><strong>${walletMoney(available)}</strong><span>available · ${esc(data.currency || 'USD')}</span></div>
+    <div class="wallet-meter" role="img" aria-label="${walletMoney(spent)} spent this month and ${walletMoney(available)} available"><span style="width:${spentPct.toFixed(1)}%"></span></div>
+    <div class="wallet-legend"><span>Spent this month <strong>${walletMoney(spent)}</strong></span><span>Alert at ${walletMoney(data.thresholdUsd)}</span></div>
+    <div class="fact-list" style="margin-top:12px">
+      ${data.usage?.usageAvailable === false
+        ? `<div class="fact-row"><span>Usage</span><strong>Unavailable from Kunavo</strong></div>`
+        : `<div class="fact-row"><span>Today</span><strong>${number(data.usage?.todayTokens || 0)} tokens · ${walletMoney(data.usage?.todayCostUsd)}</strong></div>
+           <div class="fact-row"><span>This month</span><strong>${number(data.usage?.monthTokens || 0)} tokens · ${number(data.usage?.monthRequests || 0)} calls</strong></div>`}
+      <div class="fact-row"><span>Auto-recharge</span><strong>${esc(data.autoRecharge || 'off')}</strong></div>
+    </div>
+    <p class="section-note" style="margin-top:10px">Read from Kunavo for this key, in USD. Updated ${esc(relative(data.fetchedAt))}.</p>
+    <button class="button secondary wide" style="margin-top:10px" type="button" data-wallet-refresh>Refresh balance</button>`;
+  if (alertBox) alertBox.innerHTML = walletAlert(data);
+}
+
+let walletRequest = null;
+async function loadWallet(force = false) {
+  if (walletRequest) return walletRequest;
+  walletRequest = api(`/api/business/claude-wallet${force ? '?refresh=1' : ''}`)
+    .then((data) => {
+      state.wallet = data;
+      renderWallet();
+      return data;
+    })
+    .catch((error) => {
+      state.wallet = { ok: false, reason: error.message };
+      renderWallet();
+      return state.wallet;
+    })
+    .finally(() => {
+      walletRequest = null;
+    });
+  return walletRequest;
+}
+
+async function runFreeAgentCheck(agentId) {
+  const button = document.querySelector(`[data-agent-free-check="${CSS.escape(agentId)}"]`);
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'Checking…';
+  }
+  try {
+    const result = await api('/api/business/agents/free-check', {
+      method: 'POST',
+      headers: csrfJson(),
+      body: JSON.stringify({ agentId }),
+    });
+    openInspector(`<p class="detail-kicker">Free check · no AI tokens</p>
+      <div class="detail-head"><h2 id="inspector-title">${esc(result.agent?.name || 'Agent')}</h2></div>
+      <p class="detail-copy">Stored state and workspace data were read. No provider was called and no tokens were used.</p>
+      <section class="detail-section"><h3>Checks</h3><div class="detail-list">${(result.checks || []).map((check) => `<div class="detail-list-row"><span>${esc(check.label)}<small>${esc(check.detail)}</small></span><b>${check.ok ? 'OK' : 'Fix'}</b></div>`).join('')}</div></section>
+      <p class="panel-meta">Checked ${esc(relative(result.checkedAt))} · 0 tokens</p>`);
+    toast('Free check done. No Claude tokens used.');
+    await refreshAgentCenter({ render: false });
+  } catch (error) {
+    toast(error.message);
+    if (button?.isConnected) {
+      button.disabled = false;
+      button.textContent = 'Run free check';
+    }
+  }
+}
+
+function assistantComposer({ label, placeholder, button, note }) {
+  return `<form id="assistant-form" class="command-form">
+    <div class="command-attachments" id="command-attachments" hidden></div>
+    <label class="field"><span>${esc(label)}</span><textarea name="instruction" maxlength="2000" rows="2" placeholder="${esc(placeholder)}" required></textarea></label>
+    <div class="form-actions command-actions">
+      <button class="button secondary command-attach" id="assistant-attach" type="button">${icon('plus')} Add photo or file</button>
+      <input id="assistant-files" type="file" multiple hidden accept="image/png,image/jpeg,image/webp,application/pdf,text/plain,text/markdown,text/csv,application/json">
+      <button class="button primary" type="submit">${icon('send')} ${esc(button)}</button>
+      <span class="panel-meta">${esc(note)}</span>
+    </div>
+  </form>`;
+}
+
 function renderCommand() {
   const { overview, botCity, tasks, activity, ai: aiEnvelope, usage } = state.data;
   const ai = aiEnvelope?.ai || {};
@@ -880,11 +1099,45 @@ function renderCommand() {
       : !enabled.length
         ? 'No specialist is enabled by server policy.'
         : 'Sensitive external actions are held for a human decision. The model itself has no tools; approved tool calls run at a separate boundary.';
+  const showWallet = state.me?.user?.platformRole === 'platform_owner';
+  const chatMessages = assistantMessages().slice(-40);
+  const chatUnavailable = state.data?.assistantHistory?.__unavailable;
+  /* The assistant route needs the owner role, not only ai.execute. Use the
+     same predicate as the agents page so a member never gets a dead form. */
+  const chatReady = assistantAvailable();
+  const chatPanel = panel(
+    'Avenoris chat',
+    chatReady ? `Claude · ${esc(ai.model || 'answer, delegate or plan')}` : 'inactive',
+    `<div class="panel-body">
+      <div class="command-thread" id="command-thread">
+        ${chatUnavailable
+          ? notice(state.data.assistantHistory.message || 'Conversation history is unavailable.', 'warning')
+          : chatMessages.length
+            ? chatMessages.map(assistantMessageRow).join('')
+            : `<div class="small-empty">${esc(ai.configured
+                ? 'Ask what the agents are doing, or give one instruction. Claude answers from the stored workspace data and can hand the work to an agent.'
+                : 'The AI engine is not connected yet. Add the Claude key in Keys, then reload.')}</div>`}
+      </div>
+      ${chatReady
+        ? assistantComposer({
+            label: 'Message',
+            placeholder: 'Ask what the agents do, tell one agent what to do, or add a photo.',
+            button: 'Send',
+            note: 'One model request per message. Up to 3 photos or files. No tool runs without your approval.',
+          })
+        : notice(!ai.configured
+            ? 'Claude is not connected. Add the key in Keys. Nothing is sent to a provider.'
+            : !can('ai.execute')
+              ? 'This role cannot send instructions.'
+              : 'No agent is available by server policy.', 'warning', 'lock')}
+    </div>`
+  );
 
   $('#view').innerHTML = `
     ${pageHead(`Workspace / ${business.name}`, 'Mission control', `${business.industry} · ${overview.membership?.role || 'member'} workspace · ${business.slug}`, `
       <button class="button secondary" type="button" data-route="agents">${icon('agents')} Agent center ${icon('arrow', 'arrow')}</button>
     `)}
+    ${showWallet ? '<div id="wallet-alert"></div>' : ''}
     ${metrics([
       { label: 'Agents available', count: enabled.length, suffix: `/${agents.length}`, note: `${activeAgents.length} active or awaiting a decision` },
       { label: 'Open tasks', count: openTasks.length, note: `${number(counts.tasks || 0)} recorded · ${number(counts.tasksFailed || 0)} failed` },
@@ -893,6 +1146,7 @@ function renderCommand() {
     ])}
     <div class="grid-main">
       <div class="stack">
+        ${chatPanel}
         <section class="deck" aria-labelledby="directive-title">
           <div class="deck-head">
             <div><h2 id="directive-title">Issue a directive</h2><p>Send work to one specialist. The operator chooses the agent; the runtime does not auto-route.</p></div>
@@ -932,6 +1186,7 @@ function renderCommand() {
       </div>
 
       <div class="stack">
+        ${showWallet ? walletPanel() : ''}
         ${panel('AI engine', statePill(ai.configured ? 'configured' : 'available'), `<div class="panel-body">
           <div class="fact-list">
             <div class="fact-row"><span>Provider</span><strong>${esc(providerLabel(ai.provider))}</strong></div>
@@ -952,6 +1207,10 @@ function renderCommand() {
         </div>`)}
       </div>
     </div>`;
+  if (showWallet) {
+    renderWallet();
+    loadWallet();
+  }
 }
 
 function connectedIntegrationCount() {
@@ -959,72 +1218,297 @@ function connectedIntegrationCount() {
 }
 
 /* — Agent center — */
-function renderAgentCenter() {
-  const agents = state.data.botCity?.agents || [];
-  const active = agents.filter((agent) => ['working', 'attention'].includes(agent.status));
-  const options = ['working', 'attention', 'idle', 'paused'];
-  $('#view').innerHTML = `
-    ${pageHead('Workspace / AI agents', 'Agent center', 'The seven specialists provisioned for this tenant. Status comes from stored tasks and server policy. Progress, movement and per-agent events are not measured.', `
-      <span class="head-meta">${agents.filter((agent) => agent.enabled).length} of ${agents.length} available${active.length ? ` · ${active.length} active` : ''}</span>
-    `)}
-    <section class="network-panel" aria-labelledby="network-title">
-      <div class="network-head">
-        <div><h2 id="network-title">Agent network</h2><p>Every path joins the command layer to a specialist. A path moves only while a stored task is running or awaiting approval.</p></div>
-        <div class="network-legend">
-          <span><span class="status-dot live" aria-hidden="true"></span>Running</span>
-          <span><span class="status-dot attention" aria-hidden="true"></span>Needs approval</span>
-          <span>${statusDot('idle')}Idle</span>
-          <span>${statusDot('paused')}Paused</span>
-        </div>
-      </div>
-      <div class="network-stage" id="network-stage">
-        <svg class="network-links" id="network-links" aria-hidden="true"></svg>
-        <div class="network-core">
-          <span class="brand-mark" aria-hidden="true">A</span>
-          <strong>Command layer</strong>
-          <span>${agents.length} specialists · manual routing</span>
-        </div>
-        ${agents.map((agent) => {
-          const meta = statusMeta(agent.status);
-          return `<button class="network-node" type="button" data-agent="${esc(agent.id)}" data-tone="${meta.tone}" style="left:50%;top:50%;opacity:0">
-            <span class="node-top">${agentIcon(agent.key)}<strong>${esc(agent.name)}</strong><span class="status-dot ${meta.tone}${meta.pulse ? ' pulse' : ''}" aria-hidden="true" style="margin-left:auto"></span></span>
-            <span class="node-state">${esc(meta.label)}</span>
-            <span class="node-task">${esc(agent.currentTask?.title || 'No active task')}</span>
-          </button>`;
-        }).join('')}
-      </div>
-      <p class="network-mobile-note">The network needs a wider canvas. The agent cards below carry the same stored status and current task.</p>
-      <div class="network-foot"><span>Status from stored tasks and server policy</span><span>${active.length ? `${active.length} active` : 'No active execution'}</span></div>
-    </section>
+function agentCenterData() {
+  const center = state.data?.agentCenter;
+  return center && !center.__unavailable ? center : null;
+}
 
-    <div class="toolbar" style="margin-top:18px">
-      <div class="field grow"><label for="agent-search">Search</label><input id="agent-search" type="search" placeholder="Name or role" value="${esc(state.agentQuery)}"></div>
-      <div class="field"><label for="agent-status">Status</label><select id="agent-status">
-        <option value="all">All statuses</option>
-        ${options.map((value) => `<option value="${value}"${state.agentStatus === value ? ' selected' : ''}>${esc(statusMeta(value).label)}</option>`).join('')}
-      </select></div>
-      <div class="field"><label for="agent-dept">Department</label><select id="agent-dept">
-        <option value="all">All departments</option>
-        ${DEPARTMENTS.map((department) => `<option value="${department.id}"${state.agentDept === department.id ? ' selected' : ''}>${esc(department.name)}</option>`).join('')}
-      </select></div>
-      <span class="spacer"></span>
-      <span class="toolbar-count" id="agent-count">${agents.length} specialists</span>
-    </div>
-    <div class="agent-grid" id="agent-grid">
-      ${agents.map((agent) => {
-        const department = departmentFor(agent.key);
-        return `<button class="agent-card" type="button" data-agent="${esc(agent.id)}" data-name="${esc(`${agent.name} ${agent.role || ''} ${agent.key} ${department.name}`.toLowerCase())}" data-status="${esc(agent.status)}" data-department="${esc(department.id)}">
-          <span class="agent-card-top">
-            <span class="agent-identity">${agentGlyph(agent)}<span class="agent-copy"><span class="agent-name">${esc(agent.name)}</span><span class="agent-role">${esc(agent.role || 'Specialist')}</span></span></span>
-            ${statePill(agent.status)}
-          </span>
-          <span class="agent-card-task"><span>${agent.currentTask ? 'Current task' : 'Current work'}</span><span>${esc(agent.currentTask?.title || 'No active task')}</span></span>
-          <span class="agent-card-foot"><span>${esc(department.name)} · ${number(agent.taskCountInWindow)} tasks · ${number(agent.recentFailedExecutions)} failed</span><span class="open">Inspect ${icon('chevron')}</span></span>
-        </button>`;
-      }).join('')}
-    </div>
-    <div id="agent-empty" hidden>${empty('No specialist matches', 'Change the search, status or department filter.', 'search')}</div>
-    <p class="section-note" style="margin-top:12px">Open a specialist to edit tenant instructions, narrow its tool permissions or pause it. A platform pause always wins over a tenant enable.</p>`;
+function agentCenterAgents() {
+  return agentCenterData()?.agents || [];
+}
+
+function centerAgentById(id) {
+  return agentCenterAgents().find((agent) => agent.id === id) || null;
+}
+
+function centerAgentByKey(key) {
+  return agentCenterAgents().find((agent) => agent.key === key) || null;
+}
+
+function assistantMessages() {
+  const envelope = state.data?.assistantHistory;
+  return envelope && !envelope.__unavailable ? envelope.messages || [] : [];
+}
+
+function assistantAvailable() {
+  const ai = state.data?.ai?.ai || {};
+  /* The chat can answer and plan without a single enabled specialist. Requiring
+     an enabled agent hid the chat whenever the Agent Center was unavailable or
+     every agent was paused. Delegation to a paused agent still fails honestly. */
+  return Boolean(ai.configured) && isOwner() && can('ai.execute');
+}
+
+function stageLabel(stage) {
+  return String(stage || 'event').replaceAll('.', ' · ').replaceAll('_', ' ');
+}
+
+function feedRow(event) {
+  const agent = centerAgentByKey(event.agentKey);
+  const meta = statusMeta(event.status === 'waiting' ? 'queued' : event.status);
+  return `<div class="feed-row">
+    <span class="feed-time mono">${esc(timeFormat.format(new Date(event.createdAt)))}</span>
+    <span class="feed-mark"><span class="status-dot ${meta.tone}" aria-hidden="true"></span></span>
+    <span class="feed-main">
+      <span class="feed-head"><strong>${esc(agent?.name || event.agentKey || 'Agent')}</strong><span class="feed-stage">${esc(stageLabel(event.stage))}</span></span>
+      <span class="feed-detail">${esc(event.detail || 'No detail recorded.')}</span>
+    </span>
+    ${event.taskId ? `<button class="text-link feed-task" type="button" data-task="${esc(event.taskId)}">Task ${icon('chevron')}</button>` : ''}
+  </div>`;
+}
+
+function agentRosterRow(agent) {
+  const meta = statusMeta(agent.status);
+  const model = agent.model?.name || 'Platform default';
+  const today = agent.maxDailyTasks ? `${number(agent.dailyTaskCount)} / ${number(agent.maxDailyTasks)}` : number(agent.dailyTaskCount);
+  return `<button class="agent-row" type="button" data-agent="${esc(agent.id)}" data-name="${esc(`${agent.name} ${agent.role || ''} ${agent.key} ${agent.permissionLabel || ''}`.toLowerCase())}" data-status="${esc(agent.status)}">
+    <span class="agent-row-identity">${agentGlyph(agent)}<span class="agent-row-copy"><strong>${esc(agent.name)}</strong><span>${esc(agent.role || 'Specialist')}${agent.custom ? ' · custom' : ' · platform'}</span></span></span>
+    <span class="agent-row-state"><span class="status-line">${statusDot(agent.status)}${esc(meta.label)}</span><span>${esc(agent.currentTask?.stage ? stageLabel(agent.currentTask.stage) : agent.enabled ? 'Ready for work' : 'Not available')}</span></span>
+    <span class="agent-row-task">${esc(agent.currentTask?.title || 'No active task')}</span>
+    <span class="agent-row-meta">${esc(agent.permissionLabel)}</span>
+    <span class="agent-row-meta mono" title="${esc(agent.model?.name || 'Provider default')}">${esc(short(model, 24))}</span>
+    <span class="agent-row-today mono">${esc(today)}</span>
+    <span class="list-chevron">${icon('chevron')}</span>
+  </button>`;
+}
+
+function assistantMessageRow(message) {
+  const isUser = message.role === 'user';
+  const raw = String(message.content || '');
+  const match = /\n\nAttachments: ([^\n]+)$/.exec(raw);
+  const content = match ? raw.slice(0, match.index) : raw;
+  const files = match ? match[1].split(', ').slice(0, 3) : [];
+  return `<div class="command-message ${isUser ? 'user' : 'assistant'}${message.pending ? ' is-pending' : ''}">
+    <span class="command-role">${esc(isUser ? 'Operator' : 'Avenoris')}${message.mode && !isUser ? ` · ${esc(message.mode)}` : ''}${message.status === 'failed' ? ' · failed' : ''}</span>
+    <p>${esc(content)}</p>
+    ${files.length ? `<span class="command-attachment-list">${files.map((name) => `<span class="command-attachment-chip">${esc(name)}</span>`).join('')}</span>` : ''}
+    <span class="command-meta">${esc(relative(message.createdAt))}${message.agentKey ? ` · ${esc(message.agentKey)}` : ''}${message.taskId ? ' · task created' : ''}</span>
+    ${message.taskId ? `<button class="text-link" type="button" data-task="${esc(message.taskId)}">Inspect task ${icon('chevron')}</button>` : ''}
+  </div>`;
+}
+
+function chatFiles() {
+  if (!Array.isArray(state.chatFiles)) state.chatFiles = [];
+  return state.chatFiles;
+}
+
+function fileSizeLabel(bytes) {
+  const size = Number(bytes) || 0;
+  return size >= 1048576 ? `${(size / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
+}
+
+function renderChatFiles() {
+  const box = document.getElementById('command-attachments');
+  if (!box) return;
+  const files = chatFiles();
+  box.hidden = files.length === 0;
+  box.innerHTML = files
+    .map((file, index) => `<span class="command-attachment">
+      ${file.preview && file.preview.startsWith('data:image/jpeg;base64,') ? `<img src="${esc(file.preview)}" alt="">` : ''}
+      <span class="command-attachment-copy"><strong>${esc(file.name)}</strong><span>${esc(fileSizeLabel(file.bytes))}${file.kind === 'image' ? ' · photo' : ''}</span></span>
+      <button class="command-attachment-remove" type="button" data-remove-attachment="${index}" aria-label="Remove ${esc(file.name)}">×</button>
+    </span>`)
+    .join('');
+}
+
+function readChatFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`${file.name} could not be read.`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function compressChatImage(file) {
+  if (file.size > 15 * 1024 * 1024) throw new Error('This photo is larger than 15 MB.');
+  const bitmap = await createImageBitmap(file).catch(() => null);
+  if (!bitmap) throw new Error(`${file.name} is not a readable photo.`);
+  const max = 1200;
+  const scale = Math.min(1, max / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  if (typeof bitmap.close === 'function') bitmap.close();
+  let dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+  if (dataUrl.length > 760000) dataUrl = canvas.toDataURL('image/jpeg', 0.6);
+  return dataUrl;
+}
+
+async function prepareChatFile(file) {
+  const name = String(file.name || 'attachment').slice(0, 120);
+  const mime = String(file.type || '').toLowerCase();
+  if (['image/png', 'image/jpeg', 'image/webp'].includes(mime)) {
+    const dataUrl = await compressChatImage(file);
+    const data = dataUrl.split(',')[1] || '';
+    if (data.length > 820000) throw new Error(`${name} is too large after compression.`);
+    return { name, mimeType: 'image/jpeg', kind: 'image', bytes: Math.round(data.length * 0.75), data, preview: dataUrl };
+  }
+  const extension = (/\.([a-z0-9]+)$/i.exec(name) || [])[1]?.toLowerCase() || '';
+  const mimeByExtension = { pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', json: 'application/json' };
+  const mimeType = mimeByExtension[extension] || mime;
+  if (!Object.values(mimeByExtension).includes(mimeType)) {
+    throw new Error(`${name}: add a photo, PDF, TXT, MD, CSV or JSON file.`);
+  }
+  if (file.size > 1.2 * 1024 * 1024) throw new Error(`${name} is larger than 1.2 MB.`);
+  const dataUrl = await readChatFile(file);
+  return { name, mimeType, kind: mimeType === 'application/pdf' ? 'file' : 'text', bytes: file.size, data: dataUrl.split(',')[1] || '', preview: '' };
+}
+
+async function addChatFiles(list) {
+  const selected = Array.from(list || []);
+  if (!selected.length) return;
+  const files = chatFiles();
+  if (files.length + selected.length > 3) return toast('Add at most 3 photos or files to one message.');
+  for (const file of selected) {
+    try {
+      const prepared = await prepareChatFile(file);
+      if (prepared.kind === 'image' && files.filter((entry) => entry.kind === 'image').length >= 2) {
+        toast('Add at most 2 photos to one message.');
+        continue;
+      }
+      files.push(prepared);
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+  renderChatFiles();
+}
+
+function appendChatMessage(message) {
+  const thread = document.getElementById('command-thread');
+  if (!thread) return null;
+  thread.querySelector('.small-empty')?.remove();
+  const holder = document.createElement('div');
+  holder.innerHTML = assistantMessageRow(message);
+  const node = holder.firstElementChild;
+  thread.append(node);
+  thread.scrollTop = thread.scrollHeight;
+  return node;
+}
+
+function rememberChatMessage(message) {
+  const envelope = state.data?.assistantHistory;
+  if (!envelope || envelope.__unavailable) return;
+  envelope.messages = Array.isArray(envelope.messages) ? envelope.messages : [];
+  envelope.messages.push(message);
+  if (envelope.messages.length > 60) envelope.messages = envelope.messages.slice(-60);
+}
+
+async function uploadChatFiles() {
+  const files = chatFiles();
+  const results = await Promise.all(
+    files.map((file) =>
+      api('/api/business/assistant/attachments', {
+        method: 'POST',
+        headers: csrfJson(),
+        body: JSON.stringify({ name: file.name, mimeType: file.mimeType, data: file.data }),
+      }),
+    ),
+  );
+  const ids = results.map((result) => result?.attachment?.id).filter(Boolean);
+  if (ids.length !== files.length) throw new Error('An attachment was not stored. Add it again.');
+  return ids;
+}
+
+function renderAgentCenter() {
+  const center = agentCenterData();
+  if (!center) {
+    const envelope = state.data?.agentCenter;
+    $('#view').innerHTML = `${pageHead('Workspace / AI agents', 'Agent center', 'Stored agent profiles, execution events and task controls.')}
+      ${notice(envelope?.message || 'The Agent Center API is unavailable for this workspace. Apply migration 0010 and reload.', 'warning')}`;
+    return;
+  }
+  const agents = center.agents || [];
+  const active = agents.filter((agent) => agent.status === 'working');
+  const waiting = agents.filter((agent) => agent.status === 'attention');
+  const enabled = agents.filter((agent) => agent.enabled);
+  const paused = agents.filter((agent) => !agent.enabled);
+  const custom = agents.filter((agent) => agent.custom);
+  const tasksToday = agents.reduce((sum, agent) => sum + Number(agent.dailyTaskCount || 0), 0);
+  const ai = state.data?.ai?.ai || {};
+  const canManage = isOwner();
+  const ready = assistantAvailable();
+  const recentEvents = center.recentEvents || [];
+  if (!state.agentFeedCursor && recentEvents.length) state.agentFeedCursor = recentEvents[0].cursor || recentEvents[0].createdAt;
+  const historyUnavailable = state.data?.assistantHistory?.__unavailable;
+  const messages = assistantMessages().slice(-8);
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / AI agents', 'Agent center', 'Create, configure and run the tenant workforce. Every status, event and result below comes from a stored row; no activity is simulated.', `
+      ${canManage ? `<button class="button secondary" type="button" data-agent-new>${icon('plus')} New agent</button>` : ''}
+      <span class="head-meta">${enabled.length} of ${agents.length} available</span>
+    `)}
+    ${workforceSwitch(center)}
+    ${metrics([
+      { label: 'On duty', count: enabled.length, suffix: `/${agents.length}`, note: `${custom.length} custom · ${paused.length} paused` },
+      { label: 'Running now', count: active.length, note: active.length ? active.map((agent) => agent.name).join(', ') : 'No stored task is running', signal: active.length > 0 },
+      { label: 'Awaiting a decision', count: waiting.length, note: waiting.length ? 'Approval or platform policy' : 'No approval waiting', signal: waiting.length > 0 },
+      { label: 'Tasks today', count: tasksToday, note: 'Across every agent in this tenant' }
+    ])}
+    <div class="grid-main">
+      <div class="stack">
+        ${panel('Avenoris command', ready ? 'one instruction, one classified plan' : 'inactive', `<div class="panel-body">
+          <div class="command-thread" id="command-thread">
+            ${historyUnavailable ? notice(state.data.assistantHistory.message || 'Conversation history is unavailable.', 'warning') : messages.length ? messages.map(assistantMessageRow).join('') : `<div class="small-empty">${esc(ai.configured ? 'No instruction has been stored yet. The command layer can answer, delegate to one specialist or ask the orchestrator for a plan.' : 'The AI engine is not connected. No instruction can be classified and no work will start.')}</div>`}
+          </div>
+          ${ready ? assistantComposer({
+            label: 'Instruction',
+            placeholder: 'Describe the outcome, or add a photo or file for context.',
+            button: 'Send instruction',
+            note: 'One classified request. Up to 3 photos or files. No external action runs without approval.',
+          }) : `<div class="command-disabled">${notice(!ai.configured ? 'The AI engine is not connected. Nothing will be sent to a provider.' : !isOwner() ? 'Only the business owner can give instructions.' : !can('ai.execute') ? 'This role cannot execute AI work.' : 'The command layer is unavailable.', 'warning', 'lock')}</div>`}
+          ${active.length || waiting.length ? `<p class="section-note">${active.length ? `${plural(active.length, 'agent')} working.` : ''} ${waiting.length ? `${plural(waiting.length, 'agent')} waiting for a human decision.` : ''}</p>` : ''}
+        </div>`) }
+        <section class="panel">
+          <div class="panel-head"><h2>Agent roster</h2><span class="panel-meta">${agents.length} agents · stored profiles</span></div>
+          <div class="agent-toolbar">
+            <label class="agent-search">${icon('search')}<input id="agent-search" type="search" placeholder="Search agents" value="${esc(state.agentQuery)}" aria-label="Search agents"></label>
+            <select id="agent-status" class="agent-status-select" aria-label="Filter agents by status">
+              <option value="all">All statuses</option>
+              ${['working', 'attention', 'idle', 'paused'].map((value) => `<option value="${value}"${state.agentStatus === value ? ' selected' : ''}>${esc(statusMeta(value).label)}</option>`).join('')}
+            </select>
+            <span class="toolbar-count" id="agent-count">${agents.length} agents</span>
+          </div>
+          <div class="agent-table-head" aria-hidden="true"><span>Agent</span><span>State</span><span>Current task</span><span>Permission</span><span>Model</span><span>Today</span><span></span></div>
+          <div class="agent-table" id="agent-grid">${agents.map(agentRosterRow).join('')}</div>
+          <div id="agent-empty" hidden>${empty('No agent matches', 'Change the search or status filter.', 'search')}</div>
+          <div class="panel-foot"><span class="panel-meta">Open an agent for instructions, tools, limits and task history</span><span class="panel-meta">Platform policy always wins</span></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Execution feed</h2><span class="panel-meta" id="agent-feed-state">polling stored events</span></div>
+          <div class="feed" id="agent-feed">${recentEvents.length ? recentEvents.slice(0, 20).map(feedRow).join('') : `<div class="panel-body">${empty('No execution event yet', 'Events appear only when an agent receives or runs a real task.', 'activity')}</div>`}</div>
+        </section>
+      </div>
+      <div class="stack">
+        ${panel('Workforce', 'server policy', `<div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>Provisioned</span><strong>${number(agents.length)} / ${number(center.limits?.maxAgents || 24)}</strong></div>
+          <div class="fact-row"><span>Custom agents</span><strong>${number(custom.length)} / ${number(center.limits?.maxCustomAgents || 12)}</strong></div>
+          <div class="fact-row"><span>Available</span><strong>${number(enabled.length)}</strong></div>
+          <div class="fact-row"><span>Paused</span><strong>${number(paused.length)}</strong></div>
+          <div class="fact-row"><span>Events stored</span><strong>${number(recentEvents.length)}</strong></div>
+        </div></div>`)}
+        ${panel('Runtime', ai.configured ? 'configured' : 'not connected', `<div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>Provider</span><strong>${esc(providerLabel(ai.provider))}</strong></div>
+          <div class="fact-row"><span>Model</span><strong title="${esc(ai.model || '')}">${esc(short(ai.model || '—', 28))}</strong></div>
+          <div class="fact-row"><span>Execution</span><strong>${esc(ai.executionMode || 'disabled')}</strong></div>
+          <div class="fact-row"><span>Credential</span><strong>${esc(ai.credentialSource || 'absent')}</strong></div>
+        </div>${notice(ai.configured ? 'An agent task uses this server-side provider. Per-agent model overrides apply only when allowlisted.' : 'No provider credential is present. Assigning a task is disabled, so no credits can be spent.', ai.configured ? '' : 'warning')}</div>`)}
+        ${panel('Execution boundary', 'enforced server-side', `<div class="panel-body"><p class="section-note" style="margin:0">Agents work inside a permission ceiling and a fixed tool catalog. Write actions park for owner approval. Cancellation of a running provider call takes effect at the next execution boundary; the interface never claims an immediate stop.</p></div>`)}
+      </div>
+    </div>`;
   applyAgentFilters();
 }
 
@@ -1099,36 +1583,247 @@ function bindNetwork() {
 function applyAgentFilters() {
   const query = $('#agent-search')?.value.toLowerCase().trim() || '';
   const status = $('#agent-status')?.value || 'all';
-  const department = $('#agent-dept')?.value || 'all';
   state.agentQuery = query;
   state.agentStatus = status;
-  state.agentDept = department;
   let visible = 0;
-  $$('#agent-grid .agent-card').forEach((card) => {
-    const matches = (!query || card.dataset.name.includes(query)) && (status === 'all' || card.dataset.status === status) && (department === 'all' || card.dataset.department === department);
-    card.hidden = !matches;
+  $$('#agent-grid .agent-row').forEach((row) => {
+    const matches = (!query || row.dataset.name.includes(query)) && (status === 'all' || row.dataset.status === status);
+    row.hidden = !matches;
     if (matches) visible += 1;
   });
-  const total = $$('#agent-grid .agent-card').length;
+  const total = $$('#agent-grid .agent-row').length;
   const count = $('#agent-count');
-  if (count) count.textContent = `${visible} of ${total} specialists`;
+  if (count) count.textContent = `${visible} of ${total} agents`;
   const emptyState = $('#agent-empty');
   if (emptyState) emptyState.hidden = visible > 0;
 }
 
-/* — Bot City — */
+/* — Agent City — */
+const CITY_TONES = {
+  command: { top: '#c9895c', left: '#966141', right: '#825236' },
+  intelligence: { top: '#7fa293', left: '#59776b', right: '#4a655a' },
+  growth: { top: '#c2a074', left: '#93764e', right: '#7e6443' },
+  operations: { top: '#9c9b8d', left: '#727269', right: '#62625a' },
+  customer: { top: '#8ba1b5', left: '#647c90', right: '#556b7e' },
+  technology: { top: '#a091b2', left: '#746a85', right: '#645b73' },
+  custom: { top: '#ab9f8d', left: '#7b7162', right: '#6a6154' }
+};
+
+function cityDepartment(agent) {
+  return DEPARTMENTS.find((department) => department.keys.includes(agent.key)) || null;
+}
+
+function cityTone(agent) {
+  return CITY_TONES[cityDepartment(agent)?.id || 'custom'] || CITY_TONES.custom;
+}
+
+/* Isometric projection. A stored agent gets a fixed plot; nothing moves on its
+   own. The lamp is the only animated part and it is lit only by a real status. */
+function cityPoint(u, v) {
+  return [(u - v) * 30, (u + v) * 15];
+}
+
+function cityPolygon(points) {
+  return points.map(([x, y]) => `${Math.round(x)},${Math.round(y)}`).join(' ');
+}
+
+function cityWindows(cx, baseY, hw, hd, height, lit) {
+  const windows = [];
+  const fill = lit ? '#f0c18c' : '#2b2620';
+  for (let row = 0; row < 3; row += 1) {
+    const lift = height * (0.14 + row * 0.2);
+    const tall = Math.max(4, height * 0.09);
+    for (let column = 0; column < 3; column += 1) {
+      const t0 = 0.16 + column * 0.25;
+      const t1 = t0 + 0.12;
+      const x0 = cx + hw * t1;
+      const y0 = baseY + hd * (1 - t1) - lift;
+      const x1 = cx + hw * t0;
+      const y1 = baseY + hd * (1 - t0) - lift;
+      windows.push(`<polygon points="${cityPolygon([[x1, y1], [x0, y0], [x0, y0 - tall], [x1, y1 - tall]])}" fill="${fill}" opacity="${lit ? 0.92 : 0.8}"/>`);
+    }
+    for (let column = 0; column < 2; column += 1) {
+      const t0 = 0.18 + column * 0.34;
+      const t1 = t0 + 0.16;
+      const x0 = cx - hw + hw * t0;
+      const y0 = baseY + hd * t0 - lift;
+      const x1 = cx - hw + hw * t1;
+      const y1 = baseY + hd * t1 - lift;
+      windows.push(`<polygon points="${cityPolygon([[x0, y0], [x1, y1], [x1, y1 - tall], [x0, y0 - tall]])}" fill="${fill}" opacity="${lit ? 0.8 : 0.7}"/>`);
+    }
+  }
+  return windows.join('');
+}
+
+function cityHeight(agent, slot) {
+  return 50 + ((slot * 13) % 34) + (agent.key === 'assistant' ? 26 : 0);
+}
+
+function cityBuilding(agent, slot) {
+  const columns = 4;
+  const column = slot % columns;
+  const row = Math.floor(slot / columns);
+  const [cx, baseY] = cityPoint(column * 3, row * 3);
+  const tone = cityTone(agent);
+  const hw = 26;
+  const hd = 13;
+  const height = cityHeight(agent, slot);
+  const top = baseY - height;
+  const running = agent.status === 'working';
+  const attention = agent.status === 'attention';
+  const lit = running || attention;
+  const paused = !agent.enabled;
+  const name = esc(agent.name || agent.key || 'Agent');
+  const status = esc(statusMeta(agent.status).label);
+  const task = agent.currentTask?.title ? esc(short(agent.currentTask.title, 22)) : '';
+  const caption = task ? `${status} · ${task}` : status;
+  const lamp = running ? ' live' : attention ? ' attention' : '';
+  return `<g class="city-building${paused ? ' is-paused' : ''}${running ? ' is-running' : ''}" tabindex="0" role="button" data-agent="${esc(agent.id)}" aria-label="${name}, ${status}">
+    <ellipse cx="${cx}" cy="${baseY + hd + 2}" rx="${hw + 6}" ry="${hd + 3}" fill="rgba(0,0,0,.3)"/>
+    <polygon points="${cityPolygon([[cx - hw, baseY], [cx, baseY + hd], [cx, top + hd], [cx - hw, top]])}" fill="${tone.left}" stroke="rgba(0,0,0,.22)" stroke-width="1"/>
+    <polygon points="${cityPolygon([[cx, baseY + hd], [cx + hw, baseY], [cx + hw, top], [cx, top + hd]])}" fill="${tone.right}" stroke="rgba(0,0,0,.22)" stroke-width="1"/>
+    <polygon class="city-roof" points="${cityPolygon([[cx, top - hd], [cx + hw, top], [cx, top + hd], [cx - hw, top]])}" fill="${tone.top}" stroke="rgba(0,0,0,.22)" stroke-width="1"/>
+    ${cityWindows(cx, baseY, hw, hd, height, lit)}
+    <circle class="city-lamp${lamp}" cx="${cx}" cy="${top - 1}" r="4.5"/>
+    ${lit ? `<circle class="city-lamp-glow" cx="${cx}" cy="${top - 1}" r="10"/>` : ''}
+    ${agent.key === 'assistant' ? `<line x1="${cx}" y1="${top - hd}" x2="${cx}" y2="${top - hd - 16}" stroke="#b7a894" stroke-width="1.5"/><text class="city-mark" x="${cx}" y="${top - hd - 20}" text-anchor="middle">A</text>` : ''}
+  </g>`;
+}
+
+/* Every label is drawn after every building, on a plate, so a front building
+   can never cover the name of the agent behind it. */
+function cityLabel(agent, slot) {
+  const columns = 4;
+  const column = slot % columns;
+  const row = Math.floor(slot / columns);
+  const [cx, baseY] = cityPoint(column * 3, row * 3);
+  const name = agent.name || agent.key || 'Agent';
+  const status = statusMeta(agent.status).label;
+  const task = agent.currentTask?.title ? short(agent.currentTask.title, 20) : '';
+  const caption = task ? `${status} · ${task}` : status;
+  const top = baseY - cityHeight(agent, slot);
+  const plateY = top - 13 - 46 - (agent.key === 'assistant' ? 24 : 0);
+  const width = Math.max(74, Math.min(170, Math.max(name.length, caption.length) * 5.8 + 18));
+  return `<g class="city-labels" aria-hidden="true">
+    <rect x="${Math.round(cx - width / 2)}" y="${plateY}" width="${Math.round(width)}" height="30" rx="5" fill="#141210" fill-opacity=".86" stroke="#2f2a24"/>
+    <text class="city-label" x="${cx}" y="${plateY + 14}" text-anchor="middle">${esc(name)}</text>
+    <text class="city-sub" x="${cx}" y="${plateY + 26}" text-anchor="middle">${esc(caption)}</text>
+  </g>`;
+}
+
+function cityTree(u, v, scale = 1) {
+  const [x, y] = cityPoint(u, v);
+  return `<g class="city-tree" aria-hidden="true">
+    <ellipse cx="${x}" cy="${y + 2}" rx="${9 * scale}" ry="${4 * scale}" fill="rgba(0,0,0,.28)"/>
+    <rect x="${x - 1}" y="${y - 12 * scale}" width="2" height="${12 * scale}" fill="#5b5044"/>
+    <circle cx="${x}" cy="${y - 17 * scale}" r="${7 * scale}" fill="#5d7a62"/>
+    <circle cx="${x - 4 * scale}" cy="${y - 13 * scale}" r="${4 * scale}" fill="#6f8d73"/>
+  </g>`;
+}
+
+function cityScene(agents) {
+  const columns = 4;
+  const rows = Math.max(1, Math.ceil(Math.max(agents.length, 1) / columns));
+  const minU = -1.1;
+  const minV = -1.1;
+  const maxU = (columns - 1) * 3 + 3.2;
+  const maxV = (rows - 1) * 3 + 3.2;
+  const corners = [cityPoint(minU, minV), cityPoint(maxU, minV), cityPoint(maxU, maxV), cityPoint(minU, maxV)];
+  const xs = corners.map((point) => point[0]);
+  const ys = corners.map((point) => point[1]);
+  let minX = Math.min(...xs) - 16;
+  let maxX = Math.max(...xs) + 16;
+  let minY = Math.min(...ys) - 16;
+  let maxY = Math.max(...ys) + 16;
+  agents.forEach((agent, index) => {
+    const column = index % columns;
+    const row = Math.floor(index / columns);
+    const [cx, baseY] = cityPoint(column * 3, row * 3);
+    const top = baseY - cityHeight(agent, index);
+    minX = Math.min(minX, cx - 34);
+    maxX = Math.max(maxX, cx + 34);
+    minY = Math.min(minY, top - (agent.key === 'assistant' ? 92 : 68));
+    maxY = Math.max(maxY, baseY + 22);
+  });
+  const roadAcross = [cityPoint(minU, 1.45), cityPoint(maxU, 1.45)];
+  const roadDown = [cityPoint(1.45, minV), cityPoint(1.45, maxV)];
+  return `<svg class="city-map" viewBox="${Math.round(minX)} ${Math.round(minY)} ${Math.round(maxX - minX)} ${Math.round(maxY - minY)}" role="group" aria-label="Isometric Agent City. Each building is one agent. Open a building to inspect that agent.">
+    <polygon points="${cityPolygon(corners)}" fill="#181512" stroke="#2b2620" stroke-width="1.5"/>
+    <line x1="${roadAcross[0][0]}" y1="${roadAcross[0][1]}" x2="${roadAcross[1][0]}" y2="${roadAcross[1][1]}" stroke="#332d26" stroke-width="7" stroke-linecap="round"/>
+    <line x1="${roadDown[0][0]}" y1="${roadDown[0][1]}" x2="${roadDown[1][0]}" y2="${roadDown[1][1]}" stroke="#332d26" stroke-width="7" stroke-linecap="round"/>
+    <line x1="${roadAcross[0][0]}" y1="${roadAcross[0][1]}" x2="${roadAcross[1][0]}" y2="${roadAcross[1][1]}" stroke="#4a4036" stroke-width="1.2" stroke-dasharray="7 9"/>
+    <line x1="${roadDown[0][0]}" y1="${roadDown[0][1]}" x2="${roadDown[1][0]}" y2="${roadDown[1][1]}" stroke="#4a4036" stroke-width="1.2" stroke-dasharray="7 9"/>
+    ${cityTree(minU + 0.35, maxV - 0.2, 0.9)}
+    ${cityTree(maxU - 0.25, minV + 0.35, 1.05)}
+    ${cityTree(maxU - 0.45, maxV - 0.25, 0.95)}
+    ${agents.map((agent, index) => cityBuilding(agent, index)).join('')}
+    ${agents.map((agent, index) => cityLabel(agent, index)).join('')}
+  </svg>`;
+}
+
+function workforceSwitch(center) {
+  const workspace = center?.workspace;
+  const canManage = isOwner();
+  if (!workspace) {
+    return `<section class="workforce-switch" aria-label="Agent workforce switch">
+      <div class="workforce-copy">
+        <span class="workforce-title">${icon('agents')} Agent workforce</span>
+        <p>The Agent Center API is unavailable, so the switch cannot report or change the stored agents.</p>
+      </div>
+    </section>`;
+  }
+  const on = workspace.state === 'on';
+  const switchable = Number(workspace.agentsSwitchable || 0);
+  const onCount = Number(workspace.agentsOn || 0);
+  return `<section class="workforce-switch${on ? ' is-on' : ''}" aria-label="Agent workforce switch">
+    <div class="workforce-copy">
+      <span class="workforce-title">${icon('agents')} Agent workforce</span>
+      <p>${workspace.state === 'unavailable'
+        ? 'No agent can be switched on. Every stored agent is paused by platform policy.'
+        : on
+          ? `${number(onCount)} of ${number(switchable)} agents can take work. Runs already in flight keep their own snapshot.`
+          : 'No agent can take work while the switch is off. The chat still answers questions.'}</p>
+    </div>
+    <button class="power-switch" type="button" role="switch" aria-checked="${on}" data-workforce-toggle data-enabled="${on ? 'false' : 'true'}" ${canManage && switchable ? '' : 'disabled'} ${canManage ? '' : 'title="Only the business owner can switch the workforce"'}>
+      <span class="power-track" aria-hidden="true"><span class="power-thumb"></span></span>
+      <span class="power-text">${on ? 'Turn all off' : 'Turn all on'}</span>
+    </button>
+  </section>`;
+}
+
+function citySignature(agents) {
+  return (agents || []).map((agent) => `${agent.key}:${agent.status}:${agent.enabled ? 1 : 0}:${agent.currentTask?.id || ''}`).join('|');
+}
+
+function cityRosterRow(agent) {
+  const meta = statusMeta(agent.status);
+  return `<div class="city-roster-row">
+    <span class="city-roster-name">${agentGlyph(agent)}<span><strong>${esc(agent.name)}</strong><span>${esc(agent.role || cityDepartment(agent)?.name || 'Specialist')}</span></span></span>
+    <span class="city-roster-task">${esc(agent.currentTask?.title || (agent.enabled ? 'Ready for work' : 'Not available'))}</span>
+    <span class="status-line">${statusDot(agent.status)}${esc(meta.label)}</span>
+    <button class="switch-mini${agent.enabled ? ' is-on' : ''}" type="button" role="switch" aria-checked="${agent.enabled}" data-agent-toggle="${esc(agent.key)}" data-agent-action="${agent.enabled ? 'pause' : 'resume'}" ${agent.platformPaused || !isOwner() ? 'disabled' : ''} aria-label="Switch ${esc(agent.name)} ${agent.enabled ? 'off' : 'on'}">
+      <span class="switch-mini-track" aria-hidden="true"><span class="switch-mini-thumb"></span></span>
+      <span class="switch-mini-text">${agent.enabled ? 'On' : 'Off'}</span>
+    </button>
+    <button class="text-link" type="button" data-agent="${esc(agent.id)}" aria-label="Open ${esc(agent.name)}">Open ${icon('chevron')}</button>
+  </div>`;
+}
+
 function renderCityPage() {
-  const { botCity, activity } = state.data;
-  const agents = botCity?.agents || [];
+  const { activity, botCity } = state.data;
+  const center = agentCenterData();
+  const agents = agentCenterAgents().length ? agentCenterAgents() : (botCity?.agents || []);
   const enabled = agents.filter((agent) => agent.enabled);
-  const commandAgent = agents.find((agent) => agent.key === 'assistant');
+  const running = agents.filter((agent) => agent.status === 'working');
+  state.citySignature = citySignature(agents);
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Bot City', 'Bot City', 'A floor plan of the stored workforce. Departments are a presentation grouping of server-side agent roles; no movement or conversation is simulated.', `
-      <span class="head-meta">${enabled.length} of ${agents.length} available</span>
+    ${pageHead('Workspace / Agent City', 'Agent City', 'Every building is one stored agent. A lamp shows a stored working or needs-approval status. Select a building to configure the agent or give it work.', `
+      <span class="head-meta">${enabled.length} of ${agents.length} on</span>
     `)}
+    ${workforceSwitch(center)}
     <section class="city-panel" aria-labelledby="city-title">
       <div class="city-head">
-        <div><h2 id="city-title">Workforce floor</h2><p>Status reflects enabled state, server policy and stored task status.</p></div>
+        <div><h2 id="city-title">The city</h2><p>${running.length ? `${plural(running.length, 'agent')} working right now` : 'No agent has a running task'} · Drag to orbit · pinch to zoom</p></div>
         <div class="network-legend">
           <span><span class="status-dot live" aria-hidden="true"></span>Running</span>
           <span><span class="status-dot attention" aria-hidden="true"></span>Needs approval</span>
@@ -1136,43 +1831,179 @@ function renderCityPage() {
           <span>${statusDot('paused')}Paused</span>
         </div>
       </div>
-      <div class="city-body">
-        ${commandAgent ? `<button class="city-core" type="button" data-agent="${esc(commandAgent.id)}" aria-label="Inspect ${esc(commandAgent.name)} — ${esc(statusMeta(commandAgent.status).label)}">
-          <span class="brand-mark" aria-hidden="true">A</span>
-          <div><strong>${esc(commandAgent.name)}</strong><span>${esc(statusMeta(commandAgent.status).label)} · ${esc(commandAgent.currentTask?.title || 'No active task')} · command layer</span></div>
-          <span class="state">${botCity?.historyWindow || 100}-task window</span>
-        </button>` : `<div class="city-core">
-          <span class="brand-mark" aria-hidden="true">A</span>
-          <div><strong>Avenoris core</strong><span>${agents.length} specialists · manual routing</span></div>
-        </div>`}
-        <div class="city-spine"></div>
-        <div class="city-sectors">
-          ${DEPARTMENTS.filter((department) => department.id !== 'command').map((department) => {
-            const members = agents.filter((agent) => department.keys.includes(agent.key));
-            return `<section class="sector">
-              <div class="sector-head"><strong>${esc(department.name)}</strong><span>${members.length}</span></div>
-              ${members.length ?             members.map((agent) => `<button class="city-agent" type="button" data-agent="${esc(agent.id)}" aria-label="Inspect ${esc(agent.name)} — ${esc(statusMeta(agent.status).label)}">
-                ${agentIcon(agent.key)}<span>${esc(agent.name)}</span>${statusDot(agent.status)}
-              </button>`).join('') : '<p class="sector-empty">No specialist assigned</p>'}
-            </section>`;
-          }).join('')}
-        </div>
+      <div class="city-stage">
+        ${agents.length ? `<div class="city3d">
+          <canvas class="city3d-canvas" tabindex="0" role="group" aria-label="Three-dimensional Agent City with ${agents.length} buildings. Drag to orbit, scroll or pinch to zoom. The agent list below opens an agent from the keyboard." data-city-canvas></canvas>
+          <div class="city3d-toolbar">
+            <div class="city3d-group">
+              <button class="city3d-button" type="button" data-city-action="in" aria-label="Zoom in">+</button>
+              <button class="city3d-button" type="button" data-city-action="out" aria-label="Zoom out">−</button>
+              <button class="city3d-button wide" type="button" data-city-action="reset">Reset view</button>
+            </div>
+            <div class="city3d-group">
+              <button class="city3d-button wide" type="button" data-city-action="quality" aria-pressed="false">Quality: High</button>
+              <button class="city3d-button wide" type="button" data-city-action="motion" aria-pressed="false">Motion: On</button>
+            </div>
+          </div>
+          <p class="city3d-live" data-city-live>Drag to orbit · pinch or scroll to zoom</p>
+        </div>` : empty('The city is empty', 'Add an agent in the Agent center, then switch it on here.', 'agents')}
       </div>
-      <div class="city-note"><span>Statuses are derived from stored tasks and server policy</span><span>Task progress and per-agent activity are not measured</span></div>
+      <div class="city-note"><span>Plots and heights are fixed; they are not activity</span><span>Status and current task come from stored rows</span></div>
     </section>
-
+    <section class="panel" style="margin-top:16px">
+      <div class="panel-head"><h2>Workforce control</h2><span class="panel-meta">${agents.length} agents · ${enabled.length} on</span></div>
+      <div class="city-roster">${agents.length ? agents.map(cityRosterRow).join('') : empty('No agent stored', 'Provision an agent in the Agent center first.', 'agents')}</div>
+      <p class="city-roster-note">Switching the whole workforce on resumes every agent that platform policy allows, including agents you paused one by one. A platform pause always stays.</p>
+    </section>
     <div class="grid-even" style="margin-top:16px">
       ${panel('Recent activity', plural((activity?.activity || []).length, 'event'), `<div class="panel-body tight">${activityList(activity?.activity || [], 5)}</div>`)}
-      ${panel('Projection limits', 'read-only', `<div class="panel-body">
+      ${panel('What the switch does', 'enforced server-side', `<div class="panel-body">
         <div class="fact-list">
-          <div class="fact-row"><span>Task progress</span><strong>not measured</strong></div>
-          <div class="fact-row"><span>Agent activity events</span><strong>not stored</strong></div>
-          <div class="fact-row"><span>Movement and conversations</span><strong>not exposed</strong></div>
-          <div class="fact-row"><span>Agent configuration</span><strong>tenant inspector</strong></div>
+          <div class="fact-row"><span>Switch on</span><strong>Agents accept tasks</strong></div>
+          <div class="fact-row"><span>Switch off</span><strong>Every agent pauses</strong></div>
+          <div class="fact-row"><span>Platform pause</span><strong>Cannot be overridden</strong></div>
+          <div class="fact-row"><span>Task progress</span><strong>Not measured</strong></div>
         </div>
-        <p class="section-note" style="margin-top:12px">Bot City is a read-only projection of stored agent and task state. The floor plan is information design, not a live simulation.</p>
+        <p class="section-note" style="margin-top:12px">The switch writes the same enable flag the executor reads, so a switched-off agent cannot run work even when a task is posted directly. Each change is audited and stored in the agent timeline.</p>
       </div>`)}
     </div>`;
+}
+
+/* Mount the 3D city after the page is in the document. The scene is destroyed
+   on the next render, so no animation frame runs on another page. */
+function mountCity() {
+  const canvas = $('[data-city-canvas]');
+  if (!canvas || !window.AvenorisCity) return;
+  if (state.city) {
+    state.city.destroy();
+    state.city = null;
+  }
+  const source = agentCenterAgents().length ? agentCenterAgents() : (state.data?.botCity?.agents || []);
+  const agents = source.map((agent) => ({ ...agent, tone: cityTone(agent) }));
+  state.city = window.AvenorisCity.mount({
+    canvas,
+    stage: canvas.closest('.city3d'),
+    agents,
+    onOpenAgent: openAgent
+  });
+}
+
+/* — Installable app — */
+function isStandalone() {
+  return window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+}
+
+function passwordPanel() {
+  return panel('Change password', 'owner session', `<form id="password-form" class="panel-body settings-form">
+    <p class="section-note" style="margin-top:0">Change the password you signed in with. The server verifies the current password, hashes the new one and ends every other session.</p>
+    <div class="form-row">
+      <div class="field"><label for="password-current">Current password</label><input id="password-current" name="currentPassword" type="password" autocomplete="current-password" required></div>
+      <div class="field"><label for="password-next">New password</label><input id="password-next" name="newPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></div>
+    </div>
+    <div class="field"><label for="password-confirm">Confirm new password</label><input id="password-confirm" name="confirmPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></div>
+    <div class="form-actions"><button class="button primary" type="submit">Update password</button><span class="panel-meta">12 to 128 characters · other sessions end</span></div>
+  </form>`);
+}
+
+async function changePassword(form) {
+  const currentPassword = form.elements.currentPassword?.value || '';
+  const newPassword = form.elements.newPassword?.value || '';
+  const confirmPassword = form.elements.confirmPassword?.value || '';
+  if (newPassword !== confirmPassword) return toast('The new passwords do not match.');
+  if (newPassword.length < 12) return toast('Use at least 12 characters for the new password.');
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    const result = await api('/api/auth/password', {
+      method: 'POST',
+      headers: csrfJson(),
+      body: JSON.stringify({ currentPassword, newPassword })
+    });
+    form.reset();
+    toast(`Password updated. ${number(result.otherSessionsRevoked || 0)} other session${Number(result.otherSessionsRevoked || 0) === 1 ? '' : 's'} revoked.`);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    if (button?.isConnected) button.disabled = false;
+  }
+}
+
+function installPanel() {
+  if (isStandalone()) {
+    return panel('Install Avenoris', 'running as an app', `<div class="panel-body">
+      <div class="fact-list">
+        <div class="fact-row"><span>Mode</span><strong>standalone window</strong></div>
+        <div class="fact-row"><span>Shell</span><strong>cached for offline opening</strong></div>
+        <div class="fact-row"><span>Private data</span><strong>never cached</strong></div>
+      </div>
+      <p class="section-note" style="margin-top:12px">This is the same authenticated application in its own window. It is a web app, not an App Store or Microsoft Store package.</p>
+    </div>`);
+  }
+  const promptReady = Boolean(state.installPrompt);
+  return panel('Install Avenoris', 'phone and Windows', `<div class="panel-body">
+    <div class="install-steps">
+      <div>
+        <span class="eyebrow">iPhone · Safari</span>
+        <ol>
+          <li>Open this address in Safari.</li>
+          <li>Tap Share, then Add to Home Screen.</li>
+          <li>Tap Add. Avenoris opens without browser bars.</li>
+        </ol>
+      </div>
+      <div>
+        <span class="eyebrow">Windows · Edge or Chrome</span>
+        <ol>
+          <li>Open this address in Edge or Chrome.</li>
+          <li>Select Install in the address bar or the browser menu.</li>
+          <li>Start Avenoris from the Start menu.</li>
+        </ol>
+      </div>
+    </div>
+    <div class="form-actions" style="margin-top:14px">
+      <button class="button secondary" type="button" data-install-app ${promptReady ? '' : 'disabled'}>Install on this device</button>
+      <span class="panel-meta">${promptReady ? 'The browser asks for confirmation.' : 'Use the browser menu when this button is unavailable.'}</span>
+    </div>
+    <p class="section-note" style="margin-top:10px">The installed app caches only the interface. API answers, credentials and business data stay network-only. There is no native Windows installer: this build has no Rust toolchain and no code-signing certificate.</p>
+  </div>`);
+}
+
+function registerPwa() {
+  window.addEventListener('beforeinstallprompt', (event) => {
+    event.preventDefault();
+    state.installPrompt = event;
+    const button = $('[data-install-app]');
+    if (button) button.disabled = false;
+  });
+  window.addEventListener('appinstalled', () => {
+    state.installPrompt = null;
+    toast('Avenoris is installed. Open it from the home screen or Start menu.');
+    renderPage();
+  });
+  window.addEventListener('offline', () => {
+    toast('You are offline. The app shell stays available; API calls will fail until the connection returns.');
+  });
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker
+        .register('/os/sw.js', { scope: '/os/' })
+        .then((registration) => registration.update().catch(() => undefined))
+        .catch(() => {
+          /* An unregistered worker only removes the offline shell. */
+        });
+    });
+  }
+}
+
+async function installApp() {
+  if (!state.installPrompt) {
+    toast('Use the browser menu: Install Avenoris, or Add to Home Screen on iPhone.');
+    return;
+  }
+  state.installPrompt.prompt();
+  const choice = await state.installPrompt.userChoice.catch(() => null);
+  state.installPrompt = null;
+  toast(choice?.outcome === 'accepted' ? 'Avenoris is installing.' : 'Installation was dismissed. You can install it later from this page.');
+  renderPage();
 }
 
 /* — Departments — */
@@ -1759,8 +2590,8 @@ function renderN8nPage() {
     <section class="section">
       <div class="section-head"><div><h2 class="section-title">Execution contract</h2><p class="section-note">What the server will actually do. A saved connection is not a live connection until n8n answers a health check.</p></div><span class="head-meta">${diagnostics?.live ? 'live' : diagnostics?.webhookReady ? 'webhook ready' : 'not ready'}</span></div>
       ${diagnostics ? `<div class="panel"><div class="panel-body"><div class="fact-list">
-        <div class="fact-row"><span>Mode</span><strong>signed webhook</strong></div>
-        <div class="fact-row"><span>API-run mode</span><strong>unavailable by design</strong></div>
+        <div class="fact-row"><span>Webhook trigger mode</span><strong>signed webhook</strong></div>
+        <div class="fact-row"><span>Remote API writes</span><strong>owner approval</strong></div>
         <div class="fact-row"><span>Signature</span><strong><code>${esc(diagnostics.signing?.header || 'x-avenoris-signature')}</code></strong></div>
         <div class="fact-row"><span>Replay window</span><strong>${number(diagnostics.signing?.replayWindowSeconds || 0)} seconds</strong></div>
         <div class="fact-row"><span>Duplicate callbacks</span><strong>${diagnostics.signing?.duplicateProtection ? 'deduplicated' : 'not recorded'}</strong></div>
@@ -1772,6 +2603,22 @@ function renderN8nPage() {
       ${(diagnostics.templates || []).some((template) => !template.mapped) ? notice('Some templates are not registered in this workspace yet. Registering maps the workflow to this tenant only.', 'warning') : ''}
       ${diagnostics.live ? '' : notice('No live n8n API check has passed. Triggers may still be queued and will show their real failure until n8n answers.', 'warning')}
       </div></div>` : notice('n8n diagnostics are unavailable for this session.', 'warning')}
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Remote n8n API</h2><p class="section-note">Live reads from the connected instance. Every workflow write, activation and execution is parked for owner approval before it reaches n8n.</p></div><span class="head-meta" id="n8n-api-head">not checked</span></div>
+      <div class="panel"><div class="panel-body stack" style="gap:14px">
+        <div class="form-actions"><button class="button secondary" type="button" data-n8n-api-refresh>Refresh remote state</button><span class="panel-meta">Reads are immediate. Writes and executions require approval.</span></div>
+        <div id="n8n-api-status" class="fact-list"><div class="small-empty">Open this panel to check the connected instance.</div></div>
+        <div id="n8n-api-workflows"></div>
+        <div id="n8n-api-executions"></div>
+        <div id="n8n-api-operations"></div>
+        <form id="n8n-api-create-form" class="stack" style="gap:10px">
+          <div class="section-head" style="margin:0"><div><h2 class="section-title" style="font-size:13px">Draft a remote workflow</h2><p class="section-note">Saved as an approval request first. Avenoris sends it to n8n only after the owner approves.</p></div></div>
+          <label class="field"><span>Name</span><input name="name" type="text" maxlength="120" required placeholder="Account follow-up"></label>
+          <label class="field"><span>Workflow definition (JSON)</span><textarea name="definition" rows="7" spellcheck="false">{\n  "nodes": [\n    {\n      "parameters": {},\n      "name": "Manual trigger",\n      "type": "n8n-nodes-base.manualTrigger",\n      "typeVersion": 1,\n      "position": [0, 0]\n    }\n  ],\n  "connections": {},\n  "settings": {}\n}</textarea></label>
+          <div class="form-actions"><button class="button primary" type="submit">Request workflow creation</button><span class="panel-meta">The request is validated server-side and appears in Approvals.</span></div>
+        </form>
+      </div></div>
     </section>
     <section class="section">
       <div class="section-head"><div><h2 class="section-title">Register a workflow</h2><p class="section-note">Start from a prepared template. The n8n workflow itself is imported in n8n.</p></div><span class="head-meta">${templates.length} templates</span></div>
@@ -1797,6 +2644,714 @@ function renderN8nPage() {
         ${executions.map((execution) => `<tr><td>${statusPill(execution.status)}</td><td>${esc(execution.trigger)}</td><td>${number(execution.attempts)}</td><td>${esc(short(execution.remoteExecutionId || '—', 22))}</td><td>${esc(timeFormat.format(new Date(execution.createdAt)))}</td><td>${esc(short(execution.error || '—', 60))}</td></tr>`).join('') || '<tr><td colspan="6"><div class="small-empty">No executions yet.</div></td></tr>'}
       </tbody></table></div>
     </section>`;
+  loadN8nApiSurface();
+}
+
+/* — Automation Center — */
+const AUTOMATION_ACTIONS = {
+  inbox_calendar_brief: 'Gmail + Calendar morning brief (read only)',
+  gmail_digest: 'Important Gmail messages (read only)',
+  calendar_agenda: "Today's Calendar events (read only)",
+  n8n_workflow: 'Mapped n8n workflow'
+};
+
+const AUTOMATION_STATUS = {
+  healthy: { label: 'Working', tone: 'live' },
+  running: { label: 'Running', tone: 'live' },
+  failing: { label: 'Failing', tone: 'failed' },
+  paused: { label: 'Paused', tone: 'paused' },
+  untested: { label: 'Not run yet', tone: 'attention' },
+  misconfigured: { label: 'Needs attention', tone: 'attention' },
+  needs_connection: { label: 'Needs connection', tone: 'attention' }
+};
+
+function schedulerLabel(state) {
+  return state === 'active' ? 'Live' : state === 'stale' ? 'Stale' : state === 'manual' ? 'Manual' : 'None';
+}
+
+function schedulerBadge(state) {
+  const meta = state === 'active'
+    ? { label: 'Cron verified', tone: 'live' }
+    : state === 'stale'
+      ? { label: 'Stale', tone: 'failed' }
+      : state === 'manual'
+        ? { label: 'Manual only', tone: 'attention' }
+        : { label: 'Not connected', tone: 'attention' };
+  return `<span class="state ${meta.tone}"><span class="status-dot ${meta.tone === 'live' ? 'live' : meta.tone}" aria-hidden="true"></span>${esc(meta.label)}</span>`;
+}
+
+function automationState(status) {
+  const meta = AUTOMATION_STATUS[status] || { label: status, tone: 'idle' };
+  return `<span class="state ${meta.tone}"><span class="status-dot ${meta.tone === 'live' ? 'live' : meta.tone}" aria-hidden="true"></span>${esc(meta.label)}</span>`;
+}
+
+function scheduleLabel(automation) {
+  if (automation.triggerKind !== 'schedule') return 'Manual only';
+  if (automation.schedule?.type === 'interval') return `Every ${automation.schedule.minutes} min (UTC)`;
+  if (automation.schedule?.type === 'daily') {
+    const days = automation.schedule.days?.length
+      ? ` · ${automation.schedule.days.map((day) => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][day]).join(', ')}`
+      : ' · every day';
+    return `Daily ${automation.schedule.time} UTC${days}`;
+  }
+  return 'Schedule stored';
+}
+
+function automationCard(automation) {
+  const failure = automation.lastRun?.status === 'failed' || automation.consecutiveFailures > 0;
+  return `<article class="automation-card${failure || automation.connectionMissing ? ' has-failure' : ''}" aria-labelledby="automation-${esc(automation.id)}">
+    <p class="automation-company">${esc(automation.companyName || 'This workspace')}</p>
+    <div class="automation-head">
+      <div>
+        <h3 id="automation-${esc(automation.id)}" class="automation-name">${esc(automation.name)}</h3>
+        <p class="automation-what">${esc(automation.description || AUTOMATION_ACTIONS[automation.actionKind] || automation.actionKind)}</p>
+      </div>
+      <div class="automation-controls">
+        ${automationState(automation.status)}
+        <button class="switch" type="button" role="switch" aria-checked="${automation.enabled}" aria-label="${automation.enabled ? 'Turn off' : 'Turn on'} ${esc(automation.name)}" data-automation-toggle="${esc(automation.id)}" data-enabled="${automation.enabled ? 'false' : 'true'}"><span></span></button>
+      </div>
+    </div>
+    <dl class="automation-facts">
+      <div><dt>Service</dt><dd>${esc(automation.integrationLabel)}</dd></div>
+      <div><dt>Schedule</dt><dd>${esc(scheduleLabel(automation))}</dd></div>
+      <div><dt>Last run</dt><dd>${automation.lastRunAt ? esc(date(automation.lastRunAt)) : 'Never'}</dd></div>
+      <div><dt>Next run</dt><dd>${automation.nextRunAt ? esc(date(automation.nextRunAt)) : 'Not scheduled'}</dd></div>
+      <div><dt>Last success</dt><dd>${automation.lastSuccessAt ? esc(date(automation.lastSuccessAt)) : 'None yet'}</dd></div>
+      <div><dt>Operational</dt><dd>${automation.operational ? 'Yes, last run succeeded' : automation.status === 'paused' ? 'No, switched off' : automation.connectionMissing ? 'No, connection missing' : 'Not proven'}</dd></div>
+    </dl>
+    ${failure ? `<div class="automation-error" role="alert">
+      <strong>${esc(automation.lastRun?.errorCode || automation.lastErrorCode || 'AUTOMATION_FAILED')}</strong>
+      <p>${esc(automation.lastRun?.errorMessage || automation.lastError || 'The last run failed.')}</p>
+      <span>${automation.consecutiveFailures} failed in a row · ${automation.retry?.pending ? automation.retry.overdue ? `retry overdue since ${esc(date(automation.retry.at))} (attempt ${automation.retry.attempt} of ${automation.retry.maxAttempts})` : `retry ${esc(date(automation.retry.at))} (attempt ${automation.retry.attempt} of ${automation.retry.maxAttempts})` : 'no automatic retry left'}</span>
+    </div>` : ''}
+    ${automation.connectionMissing && automation.connectionNote ? notice(automation.connectionNote, 'warning') : ''}
+    ${automation.scheduleGap ? notice(automation.scheduleGap, 'warning') : ''}
+    <div class="automation-actions">
+      <button class="button secondary small" type="button" data-automation-open="${esc(automation.id)}">Open details</button>
+      <button class="button ghost small" type="button" data-automation-run="${esc(automation.id)}">Run now</button>
+      <button class="text-link danger" type="button" data-automation-delete="${esc(automation.id)}">Delete</button>
+    </div>
+  </article>`;
+}
+
+function renderAutomationDetail(detail) {
+  if (!detail?.automation) return '';
+  const automation = detail.automation;
+  const runs = detail.runs || [];
+  return `<section class="section automation-detail" id="automation-detail">
+    <div class="section-head"><div>
+      <p class="eyebrow">${esc(automation.companyName)}</p>
+      <h2 class="section-title">${esc(automation.name)}</h2>
+      <p class="section-note">${esc(AUTOMATION_ACTIONS[automation.actionKind] || automation.actionKind)} · ${esc(scheduleLabel(automation))}</p>
+    </div><button class="button ghost small" type="button" data-automation-close>Close</button></div>
+    ${automation.connectionMissing && automation.connectionNote ? notice(automation.connectionNote, 'warning') : ''}
+    <div class="grid-main">
+      <section class="panel"><div class="panel-head"><h2>Execution history</h2><span class="panel-meta">${number(runs.length)} stored runs</span></div>
+        <div class="table-wrap"><table><thead><tr><th>Status</th><th>Trigger</th><th>Attempt</th><th>Started</th><th>Result</th></tr></thead><tbody>
+          ${runs.map((run) => `<tr><td>${statusPill(run.status)}</td><td>${esc(run.trigger)}</td><td>${number(run.attempt)}</td><td>${esc(date(run.startedAt))}</td><td>${esc(short(run.errorMessage || run.summary || '—', 140))}</td></tr>`).join('') || '<tr><td colspan="5"><div class="small-empty">No runs stored yet.</div></td></tr>'}
+        </tbody></table></div>
+      </section>
+      <div class="stack">
+        ${panel('Latest result', automation.lastRun?.status || 'never', `<div class="panel-body"><pre class="automation-output">${esc(automation.lastRun?.summary || automation.lastRun?.errorMessage || 'This automation has not run yet.')}</pre></div>`)}
+        ${panel('Retry policy', 'server-side', `<div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>Maximum attempts</span><strong>${number(automation.maxAttempts)}</strong></div>
+          <div class="fact-row"><span>Failures in a row</span><strong>${number(automation.consecutiveFailures)}</strong></div>
+          <div class="fact-row"><span>Next attempt</span><strong>${automation.retry?.pending ? `${esc(date(automation.retry.at))}${automation.retry.overdue ? ' (overdue, waiting for the scheduler)' : ` · attempt ${automation.retry.attempt} of ${automation.retry.maxAttempts}`}` : 'No retry left'}</strong></div>
+          <div class="fact-row"><span>Next scheduled run</span><strong>${automation.nextRunAt ? esc(date(automation.nextRunAt)) : 'Not scheduled'}</strong></div>
+        </div></div>`)}
+        ${panel('Scheduler', schedulerLabel(detail.scheduler?.state), `<div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>Last heartbeat</span><strong>${detail.scheduler?.lastTickAt ? esc(date(detail.scheduler.lastTickAt)) : 'Never'}</strong></div>
+          <div class="fact-row"><span>Last tick source</span><strong>${detail.scheduler?.lastTickSource === 'cron' ? 'external cron or Worker scheduled handler' : detail.scheduler?.lastTickSource === 'manual' ? 'manual Run due now' : 'unknown'}</strong></div>
+          <div class="fact-row"><span>Ticks recorded</span><strong>${number(detail.scheduler?.tickCount || 0)}</strong></div>
+        </div><p class="section-note" style="margin-top:10px">${esc(detail.scheduler?.message || '')}</p></div>`)}
+      </div>
+    </div>
+  </section>`;
+}
+
+/* — n8n Automation Center — */
+const N8N_RUN_STATE = {
+  success: { label: 'Success', tone: 'live' },
+  error: { label: 'Failed', tone: 'failed' },
+  crashed: { label: 'Crashed', tone: 'failed' },
+  running: { label: 'Running', tone: 'live' },
+  waiting: { label: 'Waiting', tone: 'attention' },
+  canceled: { label: 'Canceled', tone: 'paused' },
+  unknown: { label: 'Unknown', tone: 'idle' }
+};
+
+function n8nRunPill(status) {
+  const meta = N8N_RUN_STATE[status] || { label: status || 'No run', tone: 'idle' };
+  return `<span class="state ${meta.tone}"><span class="status-dot ${meta.tone === 'live' ? 'live' : meta.tone}" aria-hidden="true"></span>${esc(meta.label)}</span>`;
+}
+
+function durationLabel(ms) {
+  if (ms === null || ms === undefined) return 'unknown';
+  if (ms < 1000) return `${number(ms)} ms`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`;
+  return `${Math.round(ms / 60000)} min`;
+}
+
+function n8nWorkflowCard(workflow) {
+  const failing = workflow.status === 'failing';
+  return `<article class="automation-card${failing ? ' has-failure' : ''}" aria-labelledby="n8n-workflow-${esc(workflow.id)}">
+    <p class="automation-company">${esc(workflow.companyName || 'This workspace')}</p>
+    <div class="automation-head">
+      <div>
+        <h3 id="n8n-workflow-${esc(workflow.id)}" class="automation-name">${esc(workflow.name)}</h3>
+        <p class="automation-what"><code>n8n · ${esc(workflow.id)}</code> · ${esc(workflow.triggerLabel)}</p>
+      </div>
+      <div class="automation-controls">
+        ${workflow.missing ? '<span class="state attention">Removed in n8n</span>' : n8nRunPill(workflow.lastExecutionStatus)}
+        <button class="switch" type="button" role="switch" aria-checked="${workflow.active}" aria-label="${workflow.active ? 'Deactivate' : 'Activate'} ${esc(workflow.name)} in n8n" data-n8n-center-toggle="${esc(workflow.id)}" data-active="${workflow.active ? 'false' : 'true'}" ${workflow.missing ? 'disabled' : ''}><span></span></button>
+      </div>
+    </div>
+    <dl class="automation-facts">
+      <div><dt>n8n workflow</dt><dd><code>${esc(workflow.id)}</code></dd></div>
+      <div><dt>State in n8n</dt><dd>${workflow.active ? 'Active' : 'Inactive'}</dd></div>
+      <div><dt>Trigger</dt><dd>${esc(workflow.triggerLabel)}</dd></div>
+      <div><dt>Last execution</dt><dd>${workflow.lastExecutionAt ? esc(date(workflow.lastExecutionAt)) : 'No run returned'}</dd></div>
+      <div><dt>Last success</dt><dd>${workflow.lastSuccessAt ? esc(date(workflow.lastSuccessAt)) : 'None returned'}</dd></div>
+      <div><dt>Nodes</dt><dd>${workflow.nodeCount === null ? 'unknown' : number(workflow.nodeCount)}</dd></div>
+    </dl>
+    ${workflow.missing ? notice('n8n no longer returns this workflow. Its stored history is kept; the switch is disabled so Avenoris does not call a deleted id.', 'warning') : ''}
+    ${workflow.lastError ? `<div class="automation-error" role="alert"><strong>Last n8n error</strong><p>${esc(short(workflow.lastError, 220))}</p><span>${workflow.lastErrorAt ? esc(date(workflow.lastErrorAt)) : 'time not reported'}</span></div>` : ''}
+    <div class="automation-actions">
+      <button class="button secondary small" type="button" data-n8n-center-open="${esc(workflow.id)}">Read configuration and history</button>
+      <span class="panel-meta">Synced ${workflow.syncedAt ? esc(date(workflow.syncedAt)) : 'never'}</span>
+    </div>
+  </article>`;
+}
+
+function renderN8nWorkflows(center) {
+  if (!center || center.__unavailable) {
+    return `<section class="section"><div class="section-head"><div><h2 class="section-title">n8n workflows</h2><p class="section-note">The n8n mirror is unavailable for this session.</p></div></div>${notice('The n8n overview did not load. Reload the page or check the connection.', 'warning')}</section>`;
+  }
+  if (!center.connection) {
+    return `<section class="section"><div class="section-head"><div><h2 class="section-title">n8n workflows</h2><p class="section-note">Company name, workflow id, trigger type, real state and execution history from the connected instance.</p></div><span class="head-meta">not connected</span></div>
+      ${notice('n8n is not connected. Save the base URL and an API key in Integrations; nothing is shown from another workspace.', 'warning')}
+      <div class="form-actions"><a class="button primary small" href="#integrations">Open Integrations</a></div></section>`;
+  }
+  const workflows = center.workflows || [];
+  const executions = center.executions || [];
+  return `<section class="section" id="n8n-workflows">
+    <div class="section-head"><div><h2 class="section-title">n8n workflows</h2><p class="section-note">Read from n8n with the server-side API key. The switch calls n8n and reports its answer; a failed call never flips the stored state.</p></div><span class="head-meta">${number(center.counts?.total || 0)} workflows · ${center.connection.status}</span></div>
+    ${center.sync?.lastError ? notice(`The last n8n read failed: ${center.sync.lastError}`, 'bad') : ''}
+    ${center.sync?.stale ? notice(`The stored list is from ${center.sync?.lastSyncAt ? date(center.sync.lastSyncAt) : 'never'}. Press Sync to read n8n again.`, 'warning') : ''}
+    <div class="form-actions" style="margin-bottom:14px">
+      <button class="button secondary small" type="button" data-n8n-center-refresh>Sync with n8n</button>
+      <span class="panel-meta">Last read ${center.sync?.lastSyncAt ? esc(date(center.sync.lastSyncAt)) : 'never'} · ${center.sync?.cached ? 'cached for 60 s' : 'fresh'} · ${number(center.counts?.active || 0)} active, ${number(center.counts?.failing || 0)} failing${center.counts?.missing ? `, ${number(center.counts.missing)} removed` : ''}</span>
+    </div>
+    ${center.reporter?.url ? `<div class="panel" style="margin-bottom:14px"><div class="panel-body">
+      <p class="eyebrow">Execution reporter</p>
+      <div class="fact-list">
+        <div class="fact-row"><span>n8n posts failures to</span><strong><code>${esc(center.reporter.url)}</code></strong></div>
+        <div class="fact-row"><span>Authentication</span><strong><code>x-avenoris-token</code> or the HMAC headers</strong></div>
+        <div class="fact-row"><span>Template</span><strong><code>deploy/integrations/reporters/avenoris-execution-report.json</code></strong></div>
+      </div>
+      <p class="section-note" style="margin-top:10px">Import the template as an n8n error workflow, then replace its URL and token. The token is the connection webhook secret; set a new one in the n8n connection form to rotate it. A success is stored on the next read, or add the same HTTP node at the end of a workflow.</p>
+    </div></div>` : ''}
+    ${workflows.length ? `<div class="automation-list">${workflows.map(n8nWorkflowCard).join('')}</div>` : empty('No n8n workflows returned', 'The API answered but this workspace has no workflow yet. Create one with the Assistant or in n8n.', 'workflows')}
+    <div class="section-head" style="margin-top:22px"><div><h2 class="section-title" style="font-size:14px">Recent n8n executions</h2><p class="section-note">Stored from reads and from the signed execution reporter. A refresh does not erase history.</p></div><span class="head-meta">${number(executions.length)} recent</span></div>
+    <div class="table-wrap"><table><thead><tr><th>Status</th><th>Workflow</th><th>Execution</th><th>Started</th><th>Duration</th><th>Error</th></tr></thead><tbody>
+      ${executions.map((execution) => `<tr><td>${n8nRunPill(execution.status)}</td><td>${esc(execution.workflowName || execution.workflowId || '—')}</td><td><button class="text-link" type="button" data-n8n-exec-open="${esc(execution.id)}">#${esc(execution.id)}</button></td><td>${execution.startedAt ? esc(date(execution.startedAt)) : '—'}</td><td>${esc(durationLabel(execution.durationMs))}</td><td>${esc(short(execution.error || '—', 70))}</td></tr>`).join('') || '<tr><td colspan="6"><div class="small-empty">No execution stored yet. A run appears after a sync or a reporter event.</div></td></tr>'}
+    </tbody></table></div>
+    ${state.n8nExecutionDetail ? renderN8nExecutionDetail(state.n8nExecutionDetail) : ''}
+    ${state.n8nCenterDetail ? renderN8nWorkflowDetail(state.n8nCenterDetail) : ''}
+  </section>`;
+}
+
+function renderN8nWorkflowDetail(detail) {
+  if (!detail?.workflow) return '';
+  const workflow = detail.workflow;
+  return `    <div class="panel" id="n8n-workflow-detail" style="margin-top:16px"><div class="panel-head"><h2>${esc(workflow.name)}</h2><div class="form-actions" style="padding:0"><button class="button secondary small" type="button" data-n8n-run-request="${esc(workflow.id)}" data-n8n-run-name="${esc(workflow.name)}">Request run</button><button class="button ghost small" type="button" data-n8n-center-close>Close</button></div></div>
+    <div class="panel-body">
+      <div class="fact-list">
+        <div class="fact-row"><span>Workflow id</span><strong><code>${esc(workflow.id)}</code></strong></div>
+        <div class="fact-row"><span>State in n8n</span><strong>${workflow.active ? 'Active' : 'Inactive'}</strong></div>
+        <div class="fact-row"><span>Primary trigger</span><strong>${esc(workflow.trigger?.label || 'unknown')}</strong></div>
+        <div class="fact-row"><span>Nodes</span><strong>${number(workflow.nodes?.length || 0)}</strong></div>
+        <div class="fact-row"><span>Updated in n8n</span><strong>${workflow.updatedAt ? esc(date(workflow.updatedAt)) : 'not reported'}</strong></div>
+        <div class="fact-row"><span>Read at</span><strong>${esc(date(detail.fetchedAt))}</strong></div>
+      </div>
+      <p class="eyebrow" style="margin-top:16px">Nodes</p>
+      <div class="table-wrap"><table><thead><tr><th>Node</th><th>Type</th><th>Credential</th><th>State</th></tr></thead><tbody>
+        ${(workflow.nodes || []).map((node) => `<tr><td>${esc(node.name)}</td><td><code>${esc(short(node.type, 52))}</code></td><td>${node.hasCredentials ? 'attached in n8n' : 'none'}</td><td>${node.disabled ? 'disabled' : 'enabled'}</td></tr>`).join('') || '<tr><td colspan="4"><div class="small-empty">n8n returned no nodes.</div></td></tr>'}
+      </tbody></table></div>
+      <p class="eyebrow" style="margin-top:16px">Execution history</p>
+      <div class="table-wrap"><table><thead><tr><th>Status</th><th>Execution</th><th>Started</th><th>Duration</th><th>Error</th></tr></thead><tbody>
+        ${(detail.executions || []).map((execution) => `<tr><td>${n8nRunPill(execution.status)}</td><td>#${esc(execution.id)}</td><td>${execution.startedAt ? esc(date(execution.startedAt)) : '—'}</td><td>${esc(durationLabel(execution.durationMs))}</td><td>${esc(short(execution.error || '—', 80))}</td></tr>`).join('') || '<tr><td colspan="5"><div class="small-empty">No execution stored for this workflow.</div></td></tr>'}
+      </tbody></table></div>
+    </div></div>`;
+}
+
+function renderN8nExecutionDetail(detail) {
+  const execution = detail?.execution;
+  if (!execution) return '';
+  return `    <div class="panel" id="n8n-execution-detail" style="margin-top:16px"><div class="panel-head"><h2>Execution #${esc(execution.id)}</h2><span class="panel-meta">${esc(execution.status)}</span><div class="form-actions" style="padding:0">${['error', 'crashed'].includes(execution.status) ? `<button class="button secondary small" type="button" data-n8n-retry-request="${esc(execution.id)}">Request retry</button>` : ''}<button class="button ghost small" type="button" data-n8n-center-close>Close</button></div></div>
+    <div class="panel-body">
+      ${execution.error?.message ? notice(execution.error.message, 'bad') : ''}
+      <div class="fact-list">
+        <div class="fact-row"><span>Started</span><strong>${execution.startedAt ? esc(date(execution.startedAt)) : '—'}</strong></div>
+        <div class="fact-row"><span>Stopped</span><strong>${execution.stoppedAt ? esc(date(execution.stoppedAt)) : '—'}</strong></div>
+        <div class="fact-row"><span>Last node</span><strong>${esc(execution.lastNodeExecuted || 'not reported')}</strong></div>
+        <div class="fact-row"><span>Failing node</span><strong>${esc(execution.error?.node || '—')}</strong></div>
+      </div>
+      ${(execution.nodeErrors || []).length ? `<p class="eyebrow" style="margin-top:14px">Node errors</p><ul class="plain-list">${execution.nodeErrors.map((entry) => `<li><strong>${esc(entry.node)}</strong>: ${esc(entry.message)}</li>`).join('')}</ul>` : ''}
+      <p class="section-note" style="margin-top:12px">Read from n8n with includeData=true. Only error fields are shown; node output and payloads stay in n8n.</p>
+    </div></div>`;
+}
+
+function renderVpsResources(metrics) {
+  const snapshot = metrics?.snapshot || null;
+  const stateLabel = metrics?.state === 'live' ? 'Live' : metrics?.state === 'stale' ? 'Stale' : metrics?.state === 'offline' ? 'Offline' : 'No data';
+  const tone = metrics?.state === 'live' ? 'live' : metrics?.state === 'never' ? 'attention' : 'failed';
+  const secret = state.metricsSecret;
+  return `<section class="section" id="vps-resources">
+    <div class="section-head"><div><h2 class="section-title">Server resources</h2><p class="section-note">Real numbers from the Hetzner VPS. They come from a read-only snapshot script, not from an estimate in the browser.</p></div><span class="state ${tone}"><span class="status-dot ${tone === 'live' ? 'live' : tone}" aria-hidden="true"></span>${esc(stateLabel)}</span></div>
+    ${!snapshot ? notice('No resource snapshot has arrived. Create a metrics key, then run the read-only script from cron on the VPS every five minutes.', 'warning') : `
+      <div class="panel"><div class="panel-body">
+        <div class="fact-list">
+          <div class="fact-row"><span>RAM used</span><strong>${number(snapshot.ram.usedMb)} MB of ${number(snapshot.ram.totalMb)} MB (${snapshot.ram.percent === null ? 'unknown' : `${snapshot.ram.percent}%`})</strong></div>
+          <div class="fact-row"><span>RAM available</span><strong>${number(snapshot.ram.availableMb)} MB</strong></div>
+          <div class="fact-row"><span>Swap used</span><strong>${number(snapshot.swap.usedMb)} MB of ${number(snapshot.swap.totalMb)} MB</strong></div>
+          <div class="fact-row"><span>CPU</span><strong>${snapshot.cpu.percent === null ? 'unknown' : `${snapshot.cpu.percent}%`} of ${number(snapshot.cpu.cores)} cores</strong></div>
+          <div class="fact-row"><span>Load average</span><strong>${snapshot.cpu.load1 === null ? 'unknown' : number(snapshot.cpu.load1)} · ${snapshot.cpu.load5 === null ? 'unknown' : number(snapshot.cpu.load5)} · ${snapshot.cpu.load15 === null ? 'unknown' : number(snapshot.cpu.load15)}</strong></div>
+          <div class="fact-row"><span>Disk (${esc(snapshot.disk.mount)})</span><strong>${number(snapshot.disk.usedMb)} MB of ${number(snapshot.disk.totalMb)} MB (${snapshot.disk.percent === null ? 'unknown' : `${snapshot.disk.percent}%`})</strong></div>
+          <div class="fact-row"><span>n8n service</span><strong>${esc(snapshot.n8n.service)}</strong></div>
+          <div class="fact-row"><span>n8n memory</span><strong>${snapshot.n8n.rssMb === null ? 'not reported' : `${number(snapshot.n8n.rssMb)} MB`}</strong></div>
+          <div class="fact-row"><span>Snapshot</span><strong>${esc(date(snapshot.receivedAt))} · ${esc(snapshot.host)}</strong></div>
+        </div>
+        ${(metrics.warnings || []).map((warning) => notice(warning.message, warning.level === 'critical' ? 'bad' : 'warning')).join('')}
+        <p class="section-note" style="margin-top:12px">n8n ${number(metrics.n8n?.activeWorkflows || 0)} active / ${number(metrics.n8n?.inactiveWorkflows || 0)} inactive. ${number(metrics.n8n?.runningExecutions || 0)} running at the last read. ${esc(metrics.n8n?.runningNote || '')} Queue: ${esc(metrics.n8n?.queue || 'not exposed')}.</p>
+      </div></div>`}
+    <div class="form-actions" style="margin-top:12px">
+      <button class="button secondary small" type="button" data-metrics-token>${metrics?.token?.hint ? 'Rotate metrics key' : 'Create metrics key'}</button>
+      <span class="panel-meta">${metrics?.token?.hint ? `Key ends ${esc(metrics.token.hint)} · last push ${metrics.token.lastReceivedAt ? esc(date(metrics.token.lastReceivedAt)) : 'never'}` : 'No key issued'}</span>
+    </div>
+    ${secret ? notice(`Metrics key (shown once): ${secret.token}`, 'warning', 'lock') : ''}
+    ${secret ? `<pre class="automation-output">curl -fsS -X POST '${esc(secret.url)}' -H 'content-type: application/json' -H 'x-avenoris-metrics-key: ${esc(secret.token)}' --data @/tmp/avenoris-metrics.json</pre>` : ''}
+    <p class="section-note" style="margin-top:8px">The script <code>deploy/vps/avenoris-metrics.sh</code> reads /proc and df on the VPS, writes that JSON, and exits. It runs for a second and needs no daemon, database or extra service.</p>
+  </section>`;
+}
+
+function renderAutomationsPage() {
+  const envelope = state.data?.automations;
+  const unavailable = !envelope || envelope.__unavailable;
+  const automations = envelope?.automations || [];
+  const scheduler = envelope?.scheduler || { state: 'never' };
+  const notifications = envelope?.notifications || null;
+  const enabled = automations.filter((row) => row.enabled).length;
+  const failing = automations.filter((row) => row.status === 'failing').length;
+  const next = automations
+    .filter((row) => row.nextRunAt)
+    .sort((a, b) => Date.parse(a.nextRunAt) - Date.parse(b.nextRunAt))[0];
+  const n8nWorkflows = state.data?.n8n?.workflows || [];
+  const secret = state.schedulerSecret;
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Automation', 'Automation Center', 'Every automation with its company, service, live state, schedule and real run history. A definition is not called healthy until a real run succeeded.', `<span class="head-meta">${number(automations.length)} automations</span>`)}
+    ${unavailable ? notice('The automation API is unavailable for this session.', 'bad') : ''}
+    <section class="section">${metrics([
+      { label: 'Automations', count: automations.length, note: 'stored definitions' },
+      { label: 'Enabled', count: enabled, note: 'can be triggered' },
+      { label: 'Failing', count: failing, note: 'last run failed', signal: failing > 0 },
+      { label: 'Scheduler', value: esc(schedulerLabel(scheduler.state)), note: scheduler.lastTickAt ? `last ${date(scheduler.lastTickAt)}` : 'no heartbeat yet' }
+    ])}</section>
+
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Scheduler heartbeat</h2><p class="section-note">Scheduled work runs on the server. It needs a cron to call the tick endpoint, or a host that invokes the Worker scheduled handler.</p></div>${schedulerBadge(scheduler.state)}</div>
+      <div class="panel"><div class="panel-body">
+        <div class="fact-list">
+          <div class="fact-row"><span>Last heartbeat</span><strong>${scheduler.lastTickAt ? esc(date(scheduler.lastTickAt)) : 'Never'}</strong></div>
+          <div class="fact-row"><span>Last tick source</span><strong>${scheduler.lastTickSource === 'cron' ? 'external cron or Worker scheduled handler' : scheduler.lastTickSource === 'manual' ? 'manual Run due now' : 'unknown'}</strong></div>
+          <div class="fact-row"><span>Ticks recorded</span><strong>${number(scheduler.tickCount || 0)}</strong></div>
+          <div class="fact-row"><span>Key</span><strong>${scheduler.tokenHint ? `issued, ends ${esc(scheduler.tokenHint)}` : 'not issued'}</strong></div>
+        </div>
+        ${scheduler.state === 'manual' ? notice('The last heartbeat came from the manual Run due now button. That does not prove cron runs while this browser is closed. Add the external cron below.', 'warning') : scheduler.state !== 'active' ? notice('While the heartbeat is missing or stale, scheduled automations do not run. Set the cron URL below or press Run due now while the app is open.', 'warning') : notice(scheduler.message, '')}
+        ${secret ? notice(`Scheduler key (shown once): ${secret.token}`, 'warning', 'lock') : ''}
+        <p class="section-note" style="margin:12px 0 6px">External cron: send <code>POST</code> to <code>${esc((notifications?.scheduler?.tickUrl || `${location.origin}/api/automations/tick`))}?workspace=${esc(state.me?.activeBusiness?.id || '')}</code> with header <code>x-avenoris-scheduler-key</code>. The server stores only a hash.</p>
+        <div class="form-actions">
+          <button class="button secondary small" type="button" data-scheduler-issue>${scheduler.tokenHint ? 'Rotate scheduler key' : 'Create scheduler key'}</button>
+          <button class="button primary small" type="button" data-automation-tick>Run due now</button>
+        </div>
+      </div></div>
+    </section>
+
+    ${state.automationDetail ? renderAutomationDetail(state.automationDetail) : ''}
+
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Automations</h2><p class="section-note">Company first, then the automation. ON and OFF change the stored state that the scheduler reads.</p></div><span class="head-meta">${next ? `next ${esc(date(next.nextRunAt))}` : 'nothing scheduled'}</span></div>
+      ${automations.length ? `<div class="automation-list">${automations.map(automationCard).join('')}</div>` : empty('No automations yet', 'Create a read-only Gmail and Calendar brief or map an existing n8n workflow. Nothing is created until you save it.', 'workflows')}
+    </section>
+
+    ${renderN8nWorkflows(state.data?.n8nCenter)}
+
+    ${renderVpsResources(state.data?.vpsMetrics)}
+
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">New automation</h2><p class="section-note">Read-only Google work uses no AI and costs no tokens. An n8n automation uses the signed webhook path that is already configured.</p></div></div>
+      <form id="automation-create-form" class="panel"><div class="panel-body stack" style="gap:12px">
+        <div class="form-row">
+          <label class="field grow"><span>Name</span><input name="name" type="text" maxlength="120" required placeholder="Morning inbox and agenda"></label>
+          <label class="field grow"><span>What it does</span><select name="actionKind" id="automation-action">${Object.entries(AUTOMATION_ACTIONS).map(([key, label]) => `<option value="${key}">${esc(label)}</option>`).join('')}</select></label>
+        </div>
+        <label class="field"><span>Description (optional)</span><input name="description" type="text" maxlength="500" placeholder="Reads important unread mail and today's calendar events."></label>
+        <div class="form-row" id="automation-workflow-row" hidden>
+          <label class="field grow"><span>Mapped n8n workflow</span><select name="workflowId"><option value="">Choose a stored workflow</option>${n8nWorkflows.map((workflow) => `<option value="${esc(workflow.id)}">${esc(workflow.name)}${workflow.active ? '' : ' (paused)'}</option>`).join('')}</select></label>
+        </div>
+        <div class="form-row">
+          <label class="field grow"><span>Schedule</span><select name="scheduleType" id="automation-schedule-type"><option value="manual">Manual only</option><option value="daily">Every day</option><option value="interval">Every few minutes</option></select></label>
+          <label class="field grow" hidden><span>Time (UTC)</span><input name="time" type="time" value="07:00"></label>
+          <label class="field grow" hidden><span>Interval (minutes)</span><input name="minutes" type="number" min="5" max="1440" value="60"></label>
+        </div>
+        <label class="memory-check"><input name="enabled" type="checkbox" checked> Switch on after saving</label>
+        <div class="form-actions"><button class="button primary" type="submit">Create real automation</button><span class="panel-meta">No AI call is made for the Google briefs.</span></div>
+      </div></form>
+    </section>`;
+}
+
+async function refreshAutomations() {
+  try {
+    state.data.automations = await api('/api/business/automations');
+    renderPage();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function createAutomationFromForm(form) {
+  const data = new FormData(form);
+  const scheduleType = String(data.get('scheduleType') || 'manual');
+  const actionKind = String(data.get('actionKind') || '');
+  const payload = {
+    name: String(data.get('name') || ''),
+    description: String(data.get('description') || ''),
+    actionKind,
+    workflowId: String(data.get('workflowId') || ''),
+    enabled: data.get('enabled') === 'on',
+    schedule: scheduleType === 'daily'
+      ? { type: 'daily', time: String(data.get('time') || '07:00') }
+      : scheduleType === 'interval'
+        ? { type: 'interval', minutes: Number(data.get('minutes') || 60) }
+        : null
+  };
+  try {
+    await api('/api/business/automations', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify(payload)
+    });
+    toast('Automation created.');
+    await refreshAutomations();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function toggleAutomation(id, enabled) {
+  try {
+    await api(`/api/business/automations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ enabled })
+    });
+    toast(enabled ? 'Automation switched on.' : 'Automation switched off. Future schedules are cleared.');
+    await refreshAutomations();
+    if (state.automationDetail?.automation?.id === id) await openAutomationDetail(id, { keepScroll: true });
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function runAutomationNow(id) {
+  try {
+    const result = await api(`/api/business/automations/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    if (result.run?.status === 'failed') toast(`Run failed: ${result.run.errorMessage || 'inspect the history'}`);
+    else toast(`Run completed: ${result.run?.summary || 'stored'}`);
+    await refreshAutomations();
+    await openAutomationDetail(id, { keepScroll: true });
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function openAutomationDetail(id, { keepScroll = false } = {}) {
+  try {
+    state.automationDetail = await api(`/api/business/automations/${encodeURIComponent(id)}`);
+    renderPage();
+    if (!keepScroll) requestAnimationFrame(() => $('#automation-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function deleteAutomationRow(id) {
+  if (!window.confirm('Delete this automation and its stored run history?')) return;
+  try {
+    await api(`/api/business/automations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    if (state.automationDetail?.automation?.id === id) state.automationDetail = null;
+    toast('Automation deleted.');
+    await refreshAutomations();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function syncN8nCenter(force = true) {
+  try {
+    state.data.n8nCenter = await api(`/api/business/n8n/overview${force ? '?refresh=1' : ''}`);
+    renderPage();
+    return true;
+  } catch (error) {
+    toast(`n8n read failed: ${error.message}`);
+    return false;
+  }
+}
+
+async function toggleN8nRemoteWorkflow(id, active) {
+  try {
+    const result = await api(`/api/business/n8n/center/workflows/${encodeURIComponent(id)}/active`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ active })
+    });
+    toast(`n8n confirmed ${result.name || id} is ${result.active ? 'active' : 'inactive'} (HTTP ${result.status}).`);
+    /* The toggle response already carries the confirmed state. Patch the view
+       instead of forcing another n8n read on every switch flip. */
+    const center = state.data?.n8nCenter;
+    const row = (center?.workflows || []).find((workflow) => workflow.id === id);
+    if (row) row.active = result.active;
+    if (center?.counts) {
+      center.counts.active = (center.workflows || []).filter((workflow) => workflow.active).length;
+    }
+    renderPage();
+  } catch (error) {
+    toast(`n8n did not change: ${error.message}`);
+    await syncN8nCenter(false);
+  }
+}
+
+async function openN8nCenterWorkflow(id) {
+  try {
+    state.n8nExecutionDetail = null;
+    state.n8nCenterDetail = await api(`/api/business/n8n/center/workflows/${encodeURIComponent(id)}`);
+    renderPage();
+    requestAnimationFrame(() => $('#n8n-workflow-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+  } catch (error) {
+    toast(`Could not read the workflow: ${error.message}`);
+  }
+}
+
+async function openN8nExecution(id) {
+  try {
+    state.n8nCenterDetail = null;
+    state.n8nExecutionDetail = await api(`/api/business/n8n/center/executions/${encodeURIComponent(id)}`);
+    renderPage();
+    requestAnimationFrame(() => $('#n8n-execution-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+  } catch (error) {
+    toast(`Could not read the execution: ${error.message}`);
+  }
+}
+
+async function createMetricsKey() {
+  if (state.data?.vpsMetrics?.token?.hint && !window.confirm('Rotate the metrics key? The old VPS cron stops working.')) return;
+  try {
+    state.metricsSecret = await api('/api/business/vps/metrics/token', {
+      method: 'POST',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    toast('Metrics key created. Copy it now; it is not shown again.');
+    state.data.vpsMetrics = await api('/api/business/vps/metrics');
+    renderPage();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function issueSchedulerKey() {
+  if (state.data?.automations?.scheduler?.tokenHint && !window.confirm('Rotate the scheduler key? The old cron URL stops working.')) return;
+  try {
+    const result = await api('/api/business/automations/scheduler', {
+      method: 'POST',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    state.schedulerSecret = result;
+    toast('Scheduler key created. Copy it now; it is not shown again.');
+    await refreshAutomations();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function runAutomationTick() {
+  try {
+    const result = await api('/api/business/automations/tick', {
+      method: 'POST',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    toast(`Scheduler tick: ${result.ran || 0} ran, ${result.failed || 0} failed, ${result.due || 0} due.`);
+    await refreshAutomations();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+/* — Web Push setup — */
+function urlBase64ToUint8Array(value) {
+  const padding = '='.repeat((4 - (String(value).length % 4)) % 4);
+  const binary = atob(String(value).replace(/-/g, '+').replace(/_/g, '/') + padding);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+function isIosBrowser() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+function renderPushSettingsPanel() {
+  const push = state.data?.automations?.notifications;
+  const supportedApi = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  const iosNeedsInstall = isIosBrowser() && navigator.standalone !== true;
+  const active = (push?.subscriptions || []).filter((row) => row.status === 'active');
+  const configured = Boolean(push?.configured && push?.vapidPublic);
+  return `<section class="panel" id="notification-settings">
+    <div class="panel-head"><h2>Phone notifications</h2><span class="panel-meta">Web Push</span></div>
+    <div class="panel-body">
+      <p class="section-note">Avenoris sends real push messages from the server. No separate app is needed. On iPhone, iOS 16.4 or newer and Add to Home Screen are required.</p>
+      <div class="fact-list" style="margin-top:12px">
+        <div class="fact-row"><span>Browser support</span><strong>${supportedApi ? 'available' : 'not available in this browser'}</strong></div>
+        <div class="fact-row"><span>Server push key</span><strong>${configured ? 'ready' : 'not configured'}</strong></div>
+        <div class="fact-row"><span>Active devices</span><strong>${number(active.length)}</strong></div>
+        <div class="fact-row"><span>Permission</span><strong>${'Notification' in window ? Notification.permission : 'unsupported'}</strong></div>
+      </div>
+      ${!configured ? notice(push?.keyError || 'Push is not configured on the server. Add INTEGRATION_ENCRYPTION_KEY and open this page again.', 'warning') : ''}
+      ${iosNeedsInstall ? notice('On iPhone, open this page in Safari, tap Share, then Add to Home Screen. Open Avenoris from the home screen before you enable notifications.', 'warning') : ''}
+      ${!supportedApi ? notice('This browser cannot receive Web Push. Use a current Chrome, Edge or Safari on a compatible device.', 'warning') : ''}
+      <div class="form-actions" style="margin-top:12px">
+        <button class="button primary" type="button" data-push-enable ${configured && supportedApi ? '' : 'disabled'}>Enable Avenoris notifications</button>
+        <button class="button secondary" type="button" data-push-test ${active.length ? '' : 'disabled'}>Send test notification</button>
+      </div>
+      ${(push?.subscriptions || []).length ? `<div class="table-wrap" style="margin-top:14px"><table><thead><tr><th>Device</th><th>Status</th><th>Last success</th><th>Last error</th></tr></thead><tbody>
+        ${push.subscriptions.map((row) => `<tr><td>${esc(short(row.device || row.endpointHost, 42))}</td><td>${esc(row.status)}</td><td>${row.lastSuccessAt ? esc(date(row.lastSuccessAt)) : 'never'}</td><td>${esc(short(row.error || '—', 60))}</td></tr>`).join('')}
+      </tbody></table></div>` : '<div class="small-empty" style="margin-top:12px">No device subscribed yet.</div>'}
+      <form id="push-preferences-form" style="margin-top:16px">
+        <p class="eyebrow">Which messages</p>
+        <div class="push-preferences">
+          ${(push?.categories || []).map((category) => `<label class="memory-check"><input type="checkbox" name="category" value="${esc(category.id)}" ${push?.preferences?.[category.id] ? 'checked' : ''}> <span><strong>${esc(category.label)}</strong><span class="panel-meta">${esc(category.description)}</span></span></label>`).join('') || '<p class="section-note">Notification categories load with the automation page.</p>'}
+        </div>
+        <div class="form-actions"><button class="button secondary small" type="submit" ${push?.categories ? '' : 'disabled'}>Save notification choices</button></div>
+      </form>
+      <div class="push-event-log">
+        <p class="eyebrow">Recent notification attempts</p>
+        <p class="section-note">Every attempt is stored before delivery. A failed or suppressed push stays visible here even when no device received it.</p>
+        ${(push?.events || []).length ? (push.events || []).slice(0, 10).map((event) => {
+          const tone = event.status === 'sent'
+            ? 'live'
+            : event.status === 'failed'
+              ? 'failed'
+              : event.status === 'partial'
+                ? 'attention'
+                : 'idle';
+          const label = {
+            sent: 'Delivered',
+            partial: 'Partial',
+            failed: 'Failed',
+            no_subscription: 'No device',
+            suppressed: 'Category off',
+            pending: 'Pending'
+          }[event.status] || event.status;
+          return `<div class="push-event">
+            <div class="push-event-main"><strong>${esc(event.title)}</strong><span>${esc(short(event.body, 160))}</span></div>
+            <div class="push-event-meta"><span class="state ${tone}"><span class="status-dot ${tone === 'live' ? 'live' : tone}" aria-hidden="true"></span>${esc(label)}</span><small>${esc(date(event.createdAt))}</small>${event.error ? `<small class="push-event-error">${esc(short(event.error, 120))}</small>` : ''}</div>
+          </div>`;
+        }).join('') : '<div class="small-empty" style="margin-top:10px">No notification attempts stored yet.</div>'}
+      </div>
+    </div>
+  </section>`;
+}
+
+async function enablePushNotifications() {
+  if (state.pushBusy) return;
+  state.pushBusy = true;
+  try {
+    const push = state.data?.automations?.notifications;
+    if (!push?.configured || !push?.vapidPublic) throw new Error('Push is not configured on the server yet.');
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error('This browser cannot receive Web Push.');
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') throw new Error('Notification permission was not granted. Allow it in the browser settings and try again.');
+    const registration = await navigator.serviceWorker.ready;
+    const existing = await registration.pushManager.getSubscription();
+    const subscription = existing || await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(push.vapidPublic)
+    });
+    await api('/api/business/notifications/subscribe', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ subscription: subscription.toJSON() })
+    });
+    const test = await api('/api/business/notifications/test', {
+      method: 'POST',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    if (!test.delivered) throw new Error(test.event?.error || 'The push service did not accept the test message.');
+    toast('Notifications enabled and a real test push was sent.');
+    await refreshAutomations();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    state.pushBusy = false;
+  }
+}
+
+async function sendTestPush() {
+  try {
+    const result = await api('/api/business/notifications/test', {
+      method: 'POST',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    if (result.delivered) toast('Test push accepted by the push service.');
+    else toast(result.event?.error || 'No device accepted the test push.');
+    await refreshAutomations();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function requestPaidApproval() {
+  try {
+    const result = await api('/api/business/ai/paid-approval', {
+      method: 'POST',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    toast(`One ${result.approval?.provider || 'paid'} run approved. It expires ${date(result.approval?.expiresAt)} and is used once.`);
+    renderPage();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function savePushPreferences(form) {
+  const categories = {};
+  for (const category of state.data?.automations?.notifications?.categories || []) {
+    categories[category.id] = Boolean(form.querySelector(`input[value="${category.id}"]`)?.checked);
+  }
+  try {
+    await api('/api/business/notifications/preferences', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ categories })
+    });
+    toast('Notification choices saved.');
+    await refreshAutomations();
+  } catch (error) {
+    toast(error.message);
+  }
 }
 
 /* — AI engine — */
@@ -1830,6 +3385,22 @@ function renderAiEnginePage() {
             <div style="margin-top:12px">${notice(ai.reason || (configured ? 'Provider and model are configured. Execution still requires a session, CSRF and the ai.execute permission.' : 'The provider is not configured on this Worker.'), configured ? '' : 'warning')}</div>
           </div>
         </section>
+
+        ${ai.paidApprovalRequired ? `<section class="panel">
+          <div class="panel-head"><h2>Paid provider is blocked</h2><span class="panel-meta">owner decision</span></div>
+          <div class="panel-body">
+            ${notice('A task that needs Claude pauses here. Nothing is sent to a paid provider until you approve one run. A free provider, when configured, runs first.', 'warning')}
+            <div class="fact-list" style="margin-top:12px">
+              <div class="fact-row"><span>Blocked providers</span><strong>${esc((ai.blockedProviders || []).join(', ') || 'none')}</strong></div>
+              <div class="fact-row"><span>Standing policy</span><strong>${ai.paidAllowed ? 'paid calls allowed by server setting' : 'free first, paid on one-time approval'}</strong></div>
+            </div>
+            <div class="form-actions" style="margin-top:12px">
+              <button class="button primary" type="button" data-paid-approval>Approve one Claude run</button>
+              <button class="button secondary" type="button" data-route="integrations">Add a free provider</button>
+            </div>
+            <p class="panel-meta" style="margin-top:10px">The approval expires after 10 minutes and is used at most once. It is stored server-side.</p>
+          </div>
+        </section>` : ''}
 
         <section class="panel">
           <div class="panel-head"><h2>Engine path</h2><span class="panel-meta">request lifecycle</span></div>
@@ -2151,6 +3722,9 @@ function renderWorkspaceSettingsPage() {
           <div class="fact-row"><span>Created</span><strong>${esc(date(business.createdAt))}</strong></div>
         </div></div>`)}
         ${panel('Session', 'browser', `<div class="panel-body"><p class="section-note">The session cookie is HttpOnly, host-only and SameSite=Lax. The CSRF token stays in memory and every mutation checks the exact origin.</p><div class="fact-list" style="margin-top:12px"><div class="fact-row"><span>Tenant source</span><strong>server session</strong></div><div class="fact-row"><span>Client tenant id</span><strong>not accepted</strong></div></div></div>`)}
+        ${installPanel()}
+        ${passwordPanel()}
+        ${isOwner() ? renderPushSettingsPanel() : ''}
       </div>
     </div>`;
 }
@@ -2485,6 +4059,9 @@ function renderAgencySettingsPage() {
       </div>
       <div class="stack">
         ${panel('Guardrails', 'always enforced', `<div class="panel-body"><div class="fact-list"><div class="fact-row"><span>Tenant isolation</span><strong>required</strong></div><div class="fact-row"><span>Approval gate</span><strong>write actions</strong></div><div class="fact-row"><span>Secrets in browser</span><strong>never</strong></div><div class="fact-row"><span>Public site changes</span><strong>owner approval only</strong></div><div class="fact-row"><span>Deployments</span><strong>owner approval only</strong></div></div><p class="section-note" style="margin-top:12px">This screen has no endpoint to weaken these rules. Deployment, publication and production changes remain outside the dashboard.</p></div>`)}
+        ${passwordPanel()}
+        ${installPanel()}
+        ${state.me?.activeBusiness && isOwner() ? renderPushSettingsPanel() : ''}
         ${panel('Private surfaces', 'navigation', `<div class="panel-body tight"><button class="list-row" type="button" data-route="platform"><span class="list-main"><span class="list-title">Agency center</span><span class="list-sub">Requests, tenants and platform audit</span></span>${icon('chevron')}</button><button class="list-row" type="button" data-route="clients"><span class="list-main"><span class="list-title">Clients</span><span class="list-sub">Portfolio and workspace controls</span></span>${icon('chevron')}</button><button class="list-row" type="button" data-route="usage"><span class="list-main"><span class="list-title">Usage and costs</span><span class="list-sub">Provider usage, limits and spend</span></span>${icon('chevron')}</button></div>`)}
       </div>
     </div>`;
@@ -2595,7 +4172,7 @@ function closeInspector() {
 }
 
 function openAgent(id) {
-  const agent = agentById(id);
+  const agent = centerAgentById(id) || agentById(id);
   if (!agent) return toast('Agent record is no longer available.');
   openInspector(renderAgentDetail(agent));
 }
@@ -2609,7 +4186,17 @@ function projectedTask(id) {
   return null;
 }
 
-function openTask(id) {
+async function openTask(id) {
+  try {
+    const payload = await api(`/api/business/tasks/${encodeURIComponent(id)}`);
+    openInspector(renderTaskInspector(payload.task));
+    return;
+  } catch (error) {
+    if (error.status !== 404) {
+      toast(error.message);
+      return;
+    }
+  }
   const task = (state.data.tasks?.tasks || []).find((row) => row.id === id);
   if (task) return openInspector(renderTaskDetail(task));
   const projected = projectedTask(id);
@@ -2618,68 +4205,127 @@ function openTask(id) {
     openInspector(`
       <p class="detail-kicker">${esc(agent.name)} · ${esc(statusMeta(summary.status).label)}</p>
       <div class="detail-head"><span class="glyph">${icon('tasks')}</span><div><h2 id="inspector-title">${esc(summary.title)}</h2><p>Stored task summary</p></div></div>
-      <p class="detail-copy">This task sits inside the 100-task Bot City window but outside the 30 newest Task Center records. Output and approval detail are not loaded for this record, so nothing is inferred here.</p>
-      <section class="detail-section"><h3>State</h3><div class="detail-grid">
-        <div class="detail-field"><span>Status</span><strong>${statusDot(summary.status)}${esc(statusMeta(summary.status).label)}</strong></div>
-        <div class="detail-field"><span>Specialist</span><strong>${esc(agent.name)}</strong></div>
-        <div class="detail-field"><span>Created</span><strong>${esc(date(summary.createdAt || summary.created_at))}</strong></div>
-        <div class="detail-field"><span>Updated</span><strong>${esc(date(summary.updatedAt || summary.updated_at))}</strong></div>
-      </div></section>
-      <p class="section-note">Open Task center for the newest execution records.</p>`);
+      <p class="detail-copy">This record sits outside the newest task list, so its output and timeline are not loaded here. Nothing is inferred.</p>`);
     return;
   }
   toast('Task record is no longer available.');
 }
 
+function agentLevel(center, id) {
+  return (center?.permissionLevels || []).find((level) => level.id === id) || null;
+}
+
+function toolChoices(center, levelId, selected = []) {
+  const level = agentLevel(center, levelId);
+  const tools = level?.tools || [];
+  return tools.map((tool) => `<label class="tool-choice"><input type="checkbox" name="tools" value="${esc(tool)}"${selected.includes(tool) ? ' checked' : ''}><span>${esc(tool)}</span></label>`).join('');
+}
+
 function renderAgentDetail(agent) {
-  const raw = (state.data.agentsRaw?.agents || []).find((row) => row.id === agent.id);
-  const usage = state.data.usage && !state.data.usage.__unavailable ? state.data.usage.usage || [] : [];
-  const agentUsage = usage.filter((row) => row.agent_id === agent.id);
-  const tokens = agentUsage.reduce((sum, row) => sum + Number(row.total_tokens || 0), 0);
-  const ai = state.data.ai?.ai || {};
-  const toolsAgent = (state.data.tools && !state.data.tools.__unavailable
-    ? (state.data.tools.agents || []).find((row) => row.key === agent.key)
-    : null);
-  const department = departmentFor(agent.key);
+  const center = agentCenterData();
+  const ai = state.data?.ai?.ai || {};
+  const canManage = isOwner();
+  const tasks = (state.data.tasks?.tasks || []).filter((task) => task.agent_id === agent.id).slice(0, 10);
+  const events = (center?.recentEvents || []).filter((event) => event.agentKey === agent.key).slice(0, 8);
+  const levels = center?.permissionLevels || [];
+  const currentLevel = agentLevel(center, agent.permissionLevel);
+  const selectedTools = agent.tools || [];
+  const taskReady = Boolean(ai.configured) && agent.enabled && can('ai.execute');
   const meta = statusMeta(agent.status);
+  const modelProvider = agent.model?.provider || '';
+  const modelName = agent.model?.name || '';
   return `
-    <p class="detail-kicker">${esc(agent.key)} · ${esc(department.name)} · ${esc(meta.label)}</p>
+    <p class="detail-kicker">${esc(agent.key)}${agent.custom ? ' · custom agent' : ' · platform agent'} · ${esc(meta.label)}</p>
     <div class="detail-head">${agentGlyph(agent)}<div><h2 id="inspector-title">${esc(agent.name)}</h2><p>${esc(agent.role || 'Specialist')}</p></div></div>
-    <p class="detail-copy">Stored tenant agent record, projected through Bot City. Status comes from enabled state, server policy and the newest stored tasks.</p>
+    <p class="detail-copy">${esc(agent.description || 'No profile description stored.')}</p>
     <section class="detail-section"><h3>State</h3><div class="detail-grid">
       <div class="detail-field"><span>Status</span><strong>${statusDot(agent.status)}${esc(meta.label)}</strong></div>
-      <div class="detail-field"><span>Available</span><strong>${agent.available ? 'yes' : 'no'}</strong></div>
-      <div class="detail-field"><span>Stored enabled</span><strong>${agent.storedEnabled ? 'yes' : 'no'}</strong></div>
-              <div class="detail-field"><span>Policy paused</span><strong>${agent.policyDisabled ? 'yes' : 'no'}</strong></div>
-      <div class="detail-field"><span>Platform paused</span><strong>${agent.platformPaused ? 'yes' : 'no'}</strong></div>
-      <div class="detail-field"><span>Tasks in window</span><strong>${number(agent.taskCountInWindow)}</strong></div>
-      <div class="detail-field"><span>Failures / rejections</span><strong>${number(agent.recentFailedExecutions)} / ${number(agent.recentRejectedApprovals)}</strong></div>
-    </div></section>
-    <section class="detail-section"><h3>Current work</h3>
-      ${agent.currentTask ? `<div class="detail-list"><button class="detail-list-row" type="button" data-task="${esc(agent.currentTask.id)}"><span>${esc(agent.currentTask.title)}</span><b>${esc(statusMeta(agent.currentTask.status).label)}</b></button></div>` : '<div class="small-empty">No active task in the current projection.</div>'}
+      <div class="detail-field"><span>Permission</span><strong>${esc(agent.permissionLabel)}</strong></div>
+      <div class="detail-field"><span>Today</span><strong>${number(agent.dailyTaskCount)}${agent.maxDailyTasks ? ` / ${number(agent.maxDailyTasks)}` : ''}</strong></div>
+      <div class="detail-field"><span>Model</span><strong>${esc(modelName || 'Platform default')}</strong></div>
+      <div class="detail-field"><span>Provider</span><strong>${esc(providerLabel(modelProvider || ai.provider))}</strong></div>
+      <div class="detail-field"><span>Last activity</span><strong>${esc(relative(agent.lastActivityAt))}</strong></div>
+      <div class="detail-field"><span>Usage</span><strong>${number(agent.usage?.requests || 0)} calls · ${number(agent.usage?.totalTokens || 0)} tokens</strong></div>
+      <div class="detail-field"><span>Platform pause</span><strong>${agent.platformPaused ? 'yes' : 'no'}</strong></div>
+    </div>${agent.platformPaused ? notice('This agent is paused by platform policy. A workspace cannot override it.', 'warning', 'lock') : ''}</section>
+    <section class="detail-section"><h3>Current task</h3>
+      ${agent.currentTask ? `<div class="detail-list"><button class="detail-list-row" type="button" data-task="${esc(agent.currentTask.id)}"><span>${esc(agent.currentTask.title)}<small>${esc(agent.currentTask.stage ? stageLabel(agent.currentTask.stage) : 'stored stage')}${agent.currentTask.startedAt ? ` · ${esc(relative(agent.currentTask.startedAt))}` : ''}</small></span><b>${esc(statusMeta(agent.currentTask.status).label)}</b></button></div>` : '<div class="small-empty">No queued, running or approval-pending task for this agent.</div>'}
     </section>
-    <section class="detail-section"><h3>Capabilities</h3><div class="tag-list">${(agent.capabilities || []).map((value) => `<span class="tag">${esc(value)}</span>`).join('') || '<span class="tag">None declared</span>'}</div></section>
-    <section class="detail-section"><h3>Permissions</h3><div class="tag-list">${(agent.permissions || []).map((value) => `<span class="tag">${esc(value)}</span>`).join('') || '<span class="tag">None declared</span>'}</div></section>
-    <section class="detail-section"><h3>Recent tasks</h3>${(agent.recentTasks || []).length ? `<div class="detail-list">${agent.recentTasks.map((task) => `<button class="detail-list-row" type="button" data-task="${esc(task.id)}"><span>${esc(task.title)}</span><b>${esc(statusMeta(task.status).label)}</b></button>`).join('')}</div>` : '<div class="small-empty">No recent task rows for this specialist.</div>'}</section>
-    <section class="detail-section"><h3>Runtime</h3><div class="detail-grid">
-      <div class="detail-field"><span>Provider</span><strong>${esc(providerLabel(ai.provider))}</strong></div>
-      <div class="detail-field"><span>Model</span><strong>${esc(short(ai.model || '—', 22))}</strong></div>
-      <div class="detail-field"><span>Usage rows</span><strong>${agentUsage.length}</strong></div>
-      <div class="detail-field"><span>Tokens</span><strong>${number(tokens)}</strong></div>
-    </div><p class="chart-caption">Every specialist shares the runtime model. No per-agent model is exposed by the backend.</p></section>
-    <section class="detail-section"><h3>Stored configuration</h3><pre class="code-block">${esc(raw?.config_json || '{}')}</pre></section>
-    <section class="detail-section"><h3>Tenant configuration</h3>
-      <form id="agent-config-form" data-agent-key="${esc(agent.key)}" class="stack" style="gap:12px">
-        <label class="field"><span>Additional instructions (max 2000 characters)</span><textarea name="instructions" maxlength="2000" rows="4" placeholder="How this specialist should work for this business">${esc(toolsAgent?.instructions || '')}</textarea></label>
-        <div><span class="panel-meta">Allowed tools</span>
-          <div class="fact-list" style="margin-top:6px">${(toolsAgent?.platformTools || []).map((tool) => `<label class="fact-row"><span><input type="checkbox" name="tools" value="${esc(tool)}" ${(toolsAgent?.allowedTools || []).includes(tool) ? 'checked' : ''}> ${esc(tool)}</span><strong>${(toolsAgent?.allowedTools || []).includes(tool) ? 'allowed' : 'off'}</strong></label>`).join('') || '<div class="fact-row"><span>No tool policy returned</span><strong>read-only</strong></div>'}</div>
-        </div>
-        <label class="memory-check"><input type="checkbox" name="enabled" ${agent.storedEnabled ? 'checked' : ''} ${agent.platformPaused ? 'disabled' : ''}> Agent enabled</label>
-        ${agent.platformPaused ? '<p class="section-note">This specialist is paused by the platform. A workspace owner cannot re-enable it.</p>' : ''}
-        <div class="form-actions"><button class="button small primary" type="submit">Save agent</button></div>
+    ${canManage ? `<section class="detail-section"><h3>Free check</h3>
+      <p class="detail-copy">Checks this agent's stored state and workspace data. It makes no provider call and uses no tokens.</p>
+      <div class="form-actions"><button class="button small secondary" type="button" data-agent-free-check="${esc(agent.id)}">Run free check</button><span class="panel-meta">No Claude request</span></div>
+    </section>` : ''}
+    ${canManage ? `<section class="detail-section"><h3>Assign a task</h3>
+      <form id="agent-task-form" data-agent-key="${esc(agent.key)}" class="stack" style="gap:10px">
+        <label class="field"><span>Task title (optional)</span><input name="title" maxlength="120" placeholder="Short label for the task list"></label>
+        <label class="field"><span>Instruction</span><textarea name="prompt" maxlength="4000" rows="4" placeholder="What must this agent do?" required ${taskReady ? '' : 'disabled'}></textarea></label>
+        <label class="field"><span>Context (optional)</span><textarea name="context" maxlength="2000" rows="2" placeholder="Extra tenant context for this run" ${taskReady ? '' : 'disabled'}></textarea></label>
+        <div class="form-actions"><button class="button small primary" type="submit" ${taskReady ? '' : 'disabled'}>${icon('play')} Start task</button><span class="panel-meta">${ai.configured ? 'This calls the configured provider and records real usage.' : 'AI engine not connected — no task will be sent.'}</span></div>
       </form>
-      <p class="section-note">Tenant instructions are appended server-side. Tool permissions can only be narrowed from the platform policy, and every write tool still requires human approval.</p>
-    </section>`;
+      ${taskReady ? '' : notice(!ai.configured ? 'The AI engine is not connected. The task form is disabled so no credits are spent.' : 'The agent is paused or this role cannot execute AI work.', 'warning', 'lock')}
+    </section>` : ''}
+    ${canManage ? `<section class="detail-section"><h3>Configuration</h3>
+      <form id="agent-edit-form" data-agent-key="${esc(agent.key)}" class="stack" style="gap:12px">
+        <div class="form-row">
+          <label class="field"><span>Name</span><input name="name" maxlength="60" value="${esc(agent.name)}" required></label>
+          <label class="field"><span>Role</span><input name="role" maxlength="80" value="${esc(agent.role || '')}"></label>
+        </div>
+        <label class="field"><span>Description</span><textarea name="description" maxlength="500" rows="2">${esc(agent.description || '')}</textarea></label>
+        <label class="field"><span>System instructions</span><textarea name="instructions" maxlength="4000" rows="4" placeholder="How this agent should work for this business">${esc(agent.instructions || '')}</textarea></label>
+        <div class="form-row">
+          <label class="field"><span>Permission level</span><select name="permissionLevel" data-agent-level ${agent.custom ? '' : 'disabled'}>${levels.map((level) => `<option value="${esc(level.id)}"${level.id === agent.permissionLevel ? ' selected' : ''}>${esc(level.label)}</option>`).join('')}</select></label>
+          <label class="field"><span>Daily task limit</span><input name="dailyTaskLimit" type="number" min="0" max="500" step="1" value="${Number(agent.maxDailyTasks || 0)}" placeholder="0 = no limit"></label>
+        </div>
+        <div class="form-row">
+          <label class="field"><span>Model provider</span><select name="modelProvider"><option value=""${modelProvider ? '' : ' selected'}>Platform default</option>${['anthropic', 'groq', 'gemini', 'cloudflare-workers-ai', 'omniroute'].map((id) => `<option value="${id}"${modelProvider === id ? ' selected' : ''}>${esc(providerLabel(id))}</option>`).join('')}</select></label>
+          <label class="field"><span>Model name</span><input name="modelName" maxlength="120" value="${esc(modelName)}" placeholder="Must be on the server allowlist"></label>
+        </div>
+        <div><span class="panel-meta">Tools · ${esc(currentLevel?.label || 'read-only')}</span>
+          <div class="tool-choices" data-tool-choices>${toolChoices(center, agent.permissionLevel, selectedTools)}</div>
+          <p class="section-note">A tenant can narrow this list. The platform ceiling and every approval gate still apply.</p>
+        </div>
+        <div class="form-actions"><button class="button small primary" type="submit">Save configuration</button><span class="panel-meta">Name, profile, model and tools are audited.</span></div>
+      </form>
+    </section>` : ''}
+    ${canManage ? `<section class="detail-section"><h3>Controls</h3>
+      <div class="detail-actions">
+        <button class="button small ${agent.enabled ? 'secondary' : 'primary'}" type="button" data-agent-toggle="${esc(agent.key)}" data-agent-action="${agent.enabled ? 'pause' : 'resume'}" ${agent.platformPaused ? 'disabled' : ''}>${icon(agent.enabled ? 'pause' : 'play')} ${agent.enabled ? 'Pause agent' : 'Resume agent'}</button>
+        ${agent.custom ? `<span class="panel-meta">Delete keeps the execution history but removes the profile and tools.</span>` : '<span class="panel-meta">Platform agents cannot be deleted. Pause the agent instead.</span>'}
+      </div>
+      ${agent.custom ? `<form id="agent-delete-form" data-agent-key="${esc(agent.key)}" data-agent-name="${esc(agent.name)}" class="stack" style="gap:8px;margin-top:12px">
+        <label class="field"><span>Type ${esc(agent.name)} to delete this agent</span><input name="confirmName" autocomplete="off" placeholder="${esc(agent.name)}"></label>
+        <div class="form-actions"><button class="button small danger" type="submit">Delete agent</button></div>
+      </form>` : ''}
+    </section>` : ''}
+    <section class="detail-section"><h3>Recent tasks</h3>${tasks.length ? `<div class="detail-list">${tasks.map((task) => `<button class="detail-list-row" type="button" data-task="${esc(task.id)}"><span>${esc(task.title)}<small>${esc(statusMeta(task.status).label)} · ${esc(relative(task.created_at))}</small></span><b>${esc(task.status === 'failed' ? 'Failed' : statusMeta(task.status).label)}</b></button>`).join('')}</div>` : '<div class="small-empty">No task rows for this agent in the loaded window.</div>'}</section>
+    <section class="detail-section"><h3>Recent events</h3>${events.length ? `<div class="detail-list">${events.map((event) => `<div class="detail-list-row"><span>${esc(stageLabel(event.stage))}<small>${esc(event.detail || '')}</small></span><b>${esc(relative(event.createdAt))}</b></div>`).join('')}</div>` : '<div class="small-empty">No execution event stored for this agent.</div>'}</section>
+    <section class="detail-section"><h3>Tool policy</h3><div class="tag-list">${(agent.tools || []).map((tool) => `<span class="tag mono">${esc(tool)}</span>`).join('') || '<span class="tag">No tool granted</span>'}</div></section>`;
+}
+
+function renderTaskInspector(task) {
+  const approval = task.approval || null;
+  const runtime = task.runtime || null;
+  const timeline = task.timeline || [];
+  const cancellable = ['queued', 'running', 'needs_approval'].includes(task.status);
+  const retryable = task.status === 'failed' && isOwner() && can('ai.execute') && Boolean(task.agent);
+  return `
+    <p class="detail-kicker">task · ${esc(task.id)}</p>
+    <div class="detail-head"><span class="glyph">${icon('tasks')}</span><div><h2 id="inspector-title">${esc(task.title || 'Untitled task')}</h2><p>${esc(task.agent?.name || 'Unassigned')} · ${esc(statusMeta(task.status).label)}</p></div></div>
+    <section class="detail-section"><h3>Record</h3><div class="detail-grid">
+      <div class="detail-field"><span>Status</span><strong>${statusDot(task.status)}${esc(statusMeta(task.status).label)}</strong></div>
+      <div class="detail-field"><span>Created</span><strong>${esc(date(task.createdAt))}</strong></div>
+      <div class="detail-field"><span>Updated</span><strong>${esc(date(task.updatedAt))}</strong></div>
+      <div class="detail-field"><span>Approval</span><strong>${task.status === 'needs_approval' ? 'required' : approval ? 'recorded' : 'not required'}</strong></div>
+      ${runtime?.attempt ? `<div class="detail-field"><span>Attempt</span><strong>${number(runtime.attempt)}${runtime.retryOf ? ' · retry' : ''}</strong></div>` : ''}
+      ${runtime?.modelName ? `<div class="detail-field"><span>Model</span><strong>${esc(runtime.modelName)}</strong></div>` : ''}
+    </div></section>
+    <section class="detail-section"><h3>Instruction</h3><pre class="code-block">${esc(task.prompt || 'No prompt stored.')}</pre></section>
+    <section class="detail-section"><h3>Output</h3><pre class="code-block">${esc(task.output || 'No output recorded.')}</pre></section>
+    ${approval ? `<section class="detail-section"><h3>Approval context</h3><pre class="code-block">${esc(JSON.stringify(approval, null, 2))}</pre></section>` : ''}
+    <section class="detail-section"><h3>Timeline</h3>${timeline.length ? `<div class="event-timeline">${timeline.map((event) => `<div class="event-row"><span class="event-mark"><span class="status-dot ${statusMeta(event.status === 'waiting' ? 'queued' : event.status).tone}" aria-hidden="true"></span></span><div><strong>${esc(stageLabel(event.stage))}</strong><p>${esc(event.detail || '')}</p><span class="event-time mono">${esc(date(event.createdAt))}</span></div></div>`).join('')}</div>` : '<div class="small-empty">No execution event stored for this task.</div>'}</section>
+    ${task.status === 'needs_approval' && isOwner() ? `<div class="detail-actions"><button class="button primary" type="button" data-decision="approve" data-task="${esc(task.id)}">Approve task</button><button class="button danger" type="button" data-decision="reject" data-task="${esc(task.id)}">Reject task</button></div><p class="section-note" style="margin-top:8px">Rejecting closes the task as failed. The decision is audited.</p>` : task.status === 'needs_approval' ? notice('Only the business owner can decide this approval.', 'warning', 'lock') : ''}
+    ${cancellable && isOwner() ? `<div class="detail-actions"><button class="button secondary" type="button" data-task-cancel="${esc(task.id)}">${icon('stop')} Cancel task</button><span class="panel-meta">A running provider call stops at the next execution boundary.</span></div>` : ''}
+    ${retryable ? `<div class="detail-actions"><button class="button primary" type="button" data-task-retry="${esc(task.id)}">${icon('refresh')} Retry task</button></div>` : ''}`;
 }
 
 function renderTaskDetail(task) {
@@ -2699,7 +4345,7 @@ function renderTaskDetail(task) {
     <section class="detail-section"><h3>Output</h3><pre class="code-block">${esc(task.output || 'No output recorded.')}</pre></section>
     ${approval ? `<section class="detail-section"><h3>Approval context</h3><pre class="code-block">${esc(JSON.stringify(approval, null, 2))}</pre></section>` : ''}
     ${task.status === 'needs_approval' && isOwner() ? `<div class="detail-actions"><button class="button primary" type="button" data-decision="approve" data-task="${esc(task.id)}">Approve task</button><button class="button danger" type="button" data-decision="reject" data-task="${esc(task.id)}">Reject task</button></div><p class="section-note" style="margin-top:8px">Rejecting closes the task as failed. The decision is audited.</p>` : task.status === 'needs_approval' ? notice('Only the business owner can decide this approval.', 'warning', 'lock') : ''}
-    <div style="margin-top:18px">${notice('The task list has no detail endpoint. This inspector uses the documented list fields and keeps no task content outside the session.', '', 'lock')}</div>`;
+    <p class="section-note">The full task record could not be loaded. Only the list fields are shown.</p>`;
 }
 
 /* — Actions — */
@@ -3217,24 +4863,353 @@ async function searchKnowledge(form) {
   }
 }
 
-async function saveAgentConfig(form) {
-  const key = form.dataset.agentKey;
-  const tools = [...form.querySelectorAll('input[name="tools"]:checked')].map((input) => input.value);
+/* — Agent center actions — */
+async function refreshAgentCenter({ render = true } = {}) {
+  const [center, history, tasks, activity] = await Promise.all([
+    optional('/api/business/agent-center'),
+    optional('/api/business/assistant/history'),
+    optional('/api/business/tasks'),
+    optional('/api/business/activity')
+  ]);
+  if (state.data) {
+    state.data.agentCenter = center;
+    state.data.assistantHistory = history;
+    if (tasks && !tasks.__unavailable) state.data.tasks = tasks;
+    if (activity && !activity.__unavailable) state.data.activity = activity;
+  }
+  const newest = center?.recentEvents?.[0]?.cursor || center?.recentEvents?.[0]?.createdAt;
+  if (newest && (!state.agentFeedCursor || newest > state.agentFeedCursor)) {
+    state.agentFeedCursor = newest;
+  }
+  if (render && (state.route === 'agents' || state.route === 'bot-city')) renderPage();
+}
+
+function formTools(form) {
+  return [...form.querySelectorAll('input[name="tools"]:checked')].map((input) => input.value);
+}
+
+function agentFormPayload(form) {
+  return {
+    name: form.elements.name?.value.trim() || '',
+    role: form.elements.role?.value.trim() || '',
+    description: form.elements.description?.value.trim() || '',
+    instructions: form.elements.instructions?.value.trim() || '',
+    permissionLevel: form.elements.permissionLevel?.value || 'read_only',
+    tools: formTools(form),
+    modelProvider: form.elements.modelProvider?.value || '',
+    modelName: form.elements.modelName?.value.trim() || '',
+    dailyTaskLimit: Number(form.elements.dailyTaskLimit?.value || 0) || 0
+  };
+}
+
+function syncAgentToolChoices(form) {
+  const center = agentCenterData();
+  const box = form.querySelector('[data-tool-choices]');
+  if (!box || !center) return;
+  const levelId = form.elements.permissionLevel?.value || 'read_only';
+  const level = agentLevel(center, levelId);
+  box.innerHTML = toolChoices(center, levelId, level?.tools || []);
+}
+
+function openNewAgent() {
+  const center = agentCenterData();
+  if (!center) return toast('The Agent Center API is unavailable. No agent was created.');
+  const levels = center.permissionLevels || [];
+  const first = levels[0]?.id || 'read_only';
+  openInspector(`
+    <p class="detail-kicker">New tenant agent</p>
+    <div class="detail-head"><span class="glyph">${icon('plus')}</span><div><h2 id="inspector-title">Create an agent</h2><p>Stored in this workspace only</p></div></div>
+    <p class="detail-copy">The agent receives a server-side permission ceiling. It cannot widen its own tools or bypass an approval gate.</p>
+    <form id="agent-create-form" class="stack" style="gap:12px">
+      <div class="form-row">
+        <label class="field"><span>Name</span><input name="name" maxlength="60" placeholder="Example: Intake coordinator" required></label>
+        <label class="field"><span>Role</span><input name="role" maxlength="80" placeholder="Example: Client intake" required></label>
+      </div>
+      <label class="field"><span>Description</span><textarea name="description" maxlength="500" rows="2" placeholder="What this agent is responsible for"></textarea></label>
+      <label class="field"><span>System instructions</span><textarea name="instructions" maxlength="4000" rows="4" placeholder="How this agent should work inside this business"></textarea></label>
+      <div class="form-row">
+        <label class="field"><span>Permission level</span><select name="permissionLevel" data-agent-level>${levels.map((level) => `<option value="${esc(level.id)}"${level.id === first ? ' selected' : ''}>${esc(level.label)}</option>`).join('')}</select></label>
+        <label class="field"><span>Daily task limit</span><input name="dailyTaskLimit" type="number" min="0" max="500" step="1" value="0" placeholder="0 = no limit"></label>
+      </div>
+      <div class="form-row">
+        <label class="field"><span>Model provider</span><select name="modelProvider"><option value="">Platform default</option>${['anthropic', 'groq', 'gemini', 'cloudflare-workers-ai', 'omniroute'].map((id) => `<option value="${id}">${esc(providerLabel(id))}</option>`).join('')}</select></label>
+        <label class="field"><span>Model name</span><input name="modelName" maxlength="120" placeholder="Must be on the server allowlist"></label>
+      </div>
+      <div><span class="panel-meta">Tools · ${esc(levels[0]?.label || 'read-only')}</span><div class="tool-choices" data-tool-choices>${toolChoices(center, first, levels[0]?.tools || [])}</div></div>
+      <div class="form-actions"><button class="button primary" type="submit">Create agent</button><span class="panel-meta">Creation is audited. New agents start paused until you resume them.</span></div>
+    </form>`);
+}
+
+async function createAgentFromForm(form) {
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
   try {
-    await api(`/api/business/agents/${key}`, {
-      method: 'PUT', headers: csrfJson(),
-      body: JSON.stringify({
-        instructions: form.elements.instructions?.value || '',
-        allowedTools: tools,
-        enabled: Boolean(form.elements.enabled?.checked)
-      })
-    });
-    toast(`${key} configuration saved.`);
+    const result = await api('/api/business/agents', { method: 'POST', headers: csrfJson(), body: JSON.stringify(agentFormPayload(form)) });
+    toast(`${result.agent?.name || 'Agent'} created paused. Resume it to authorize work.`);
     closeInspector();
-    await loadWorkspace();
+    await refreshAgentCenter();
+    if (result.agent?.id) openAgent(result.agent.id);
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function saveAgentForm(form) {
+  const key = form.dataset.agentKey;
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    await api(`/api/business/agents/${encodeURIComponent(key)}`, { method: 'PATCH', headers: csrfJson(), body: JSON.stringify(agentFormPayload(form)) });
+    toast('Agent configuration saved.');
+    await refreshAgentCenter({ render: false });
+    openAgent(centerAgentByKey(key)?.id || key);
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function assignAgentTask(form) {
+  const key = form.dataset.agentKey;
+  const prompt = form.elements.prompt?.value.trim() || '';
+  if (!prompt) return toast('Add a task instruction.');
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    const result = await api(`/api/business/agents/${encodeURIComponent(key)}/tasks`, {
+      method: 'POST', headers: csrfJson(),
+      body: JSON.stringify({ title: form.elements.title?.value.trim() || '', prompt, context: form.elements.context?.value.trim() || '' })
+    });
+    toast(result.status === 'needs_approval' ? 'Task returned a draft that needs approval.' : 'Task completed.');
+    await refreshAgentCenter({ render: false });
+    closeInspector();
+    renderPage();
+    if (result.taskId || result.task?.id) openTask(result.taskId || result.task.id);
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function toggleAgent(key, action) {
+  try {
+    await api(`/api/business/agents/${encodeURIComponent(key)}/${action === 'pause' ? 'pause' : 'resume'}`, { method: 'POST', headers: csrfJson(), body: '{}' });
+    toast(action === 'pause' ? 'Agent paused.' : 'Agent resumed.');
+    closeInspector();
+    await refreshAgentCenter();
   } catch (error) {
     toast(error.message);
   }
+}
+
+/* One switch for the whole workforce. The server flips the stored enable flags
+   and the page is reloaded from it, so the switch never shows an optimistic
+   state that the executor would disagree with. */
+async function toggleWorkforce(enabled) {
+  const buttons = $$('[data-workforce-toggle]');
+  buttons.forEach((button) => { button.disabled = true; });
+  try {
+    const result = await api('/api/business/agents/switch', {
+      method: 'POST', headers: csrfJson(), body: JSON.stringify({ enabled })
+    });
+    const onCount = Number(result.workspace?.agentsOn || 0);
+    toast(enabled
+      ? `Agent workforce on. ${number(onCount)} agent${onCount === 1 ? '' : 's'} can take work.`
+      : 'Agent workforce off. No agent can take work.');
+    await loadWorkspace();
+  } catch (error) {
+    buttons.forEach((button) => { button.disabled = false; });
+    toast(error.message);
+  }
+}
+
+async function deleteAgent(form) {
+  const key = form.dataset.agentKey;
+  const name = form.dataset.agentName;
+  const confirmName = form.elements.confirmName?.value.trim() || '';
+  if (confirmName !== name) return toast(`Type ${name} exactly to confirm.`);
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    await api(`/api/business/agents/${encodeURIComponent(key)}`, { method: 'DELETE', headers: csrfJson(), body: JSON.stringify({ confirmName }) });
+    toast('Agent deleted. Execution history is kept.');
+    closeInspector();
+    await refreshAgentCenter();
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function cancelAgentTask(taskId) {
+  const button = $(`[data-task-cancel="${taskId}"]`);
+  if (button) button.disabled = true;
+  try {
+    const result = await api(`/api/business/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST', headers: csrfJson(), body: '{}' });
+    toast(result.inFlight ? 'Cancellation requested. It stops at the next execution boundary.' : 'Task cancelled.');
+    await refreshAgentCenter({ render: false });
+    closeInspector();
+    renderPage();
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function retryAgentTask(taskId) {
+  const button = $(`[data-task-retry="${taskId}"]`);
+  if (button) button.disabled = true;
+  try {
+    const result = await api(`/api/business/tasks/${encodeURIComponent(taskId)}/retry`, { method: 'POST', headers: csrfJson(), body: '{}' });
+    toast(result.ok ? 'Retry completed.' : 'Retry finished with an error. Open the task for the stored code.');
+    await refreshAgentCenter({ render: false });
+    closeInspector();
+    renderPage();
+    if (result.taskId || result.task?.id) openTask(result.taskId || result.task.id);
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function sendAssistant(form) {
+  const input = form.elements.instruction;
+  const instruction = input?.value.trim() || '';
+  if (instruction.length < 2) return toast('Describe what you want Avenoris to do.');
+  if (state.chatSending) return;
+  const button = form.querySelector('button[type="submit"]');
+  const label = button ? button.innerHTML : '';
+  const files = chatFiles().slice(0, 3);
+  state.chatSending = true;
+  if (button) {
+    button.disabled = true;
+    button.textContent = files.length ? 'Adding files…' : 'Sending…';
+  }
+  /* The operator's own message and the waiting state appear at once. The server
+     response replaces the waiting bubble; the whole page is not rebuilt. */
+  const stamp = new Date().toISOString();
+  const userMessage = {
+    role: 'user',
+    content: files.length ? `${instruction}\n\nAttachments: ${files.map((file) => file.name).join(', ')}` : instruction,
+    createdAt: stamp,
+  };
+  const userNode = appendChatMessage(userMessage);
+  const pendingNode = appendChatMessage({
+    role: 'assistant',
+    content: files.length ? 'Reading your photo or file, then answering…' : 'Claude is working on this message…',
+    createdAt: stamp,
+    pending: true,
+  });
+  if (input) input.value = '';
+  renderChatFiles();
+  try {
+    const attachmentIds = files.length ? await uploadChatFiles() : [];
+    if (button) button.textContent = 'Waiting for the answer…';
+    const result = await api('/api/business/assistant', {
+      method: 'POST',
+      headers: csrfJson(),
+      body: JSON.stringify({ instruction, attachmentIds }),
+    });
+    pendingNode?.remove();
+    const content = result.answer || result.message || result.output || (result.ok ? 'The request completed.' : 'The command layer could not complete the instruction.');
+    const reply = {
+      role: 'assistant',
+      content,
+      mode: result.mode,
+      agentKey: result.agent?.key || null,
+      taskId: result.task?.id || null,
+      status: result.ok ? 'completed' : 'failed',
+      createdAt: new Date().toISOString(),
+    };
+    appendChatMessage(reply);
+    rememberChatMessage(userMessage);
+    rememberChatMessage(reply);
+    state.chatFiles = [];
+    renderChatFiles();
+    toast(result.ok
+      ? result.mode === 'orchestration'
+        ? 'Plan started.'
+        : result.mode === 'agent'
+          ? 'Specialist finished the task.'
+          : result.mode === 'control'
+            ? (result.message || 'Agent state changed.')
+            : 'Avenoris answered.'
+      : result.message || 'Check the reply for the reason.');
+    if (result.task?.id) setTimeout(() => openTask(result.task.id), 150);
+    else if (result.orchestration?.id) setTimeout(() => navigate('orchestrator'), 150);
+  } catch (error) {
+    pendingNode?.remove();
+    /* Do not leave a message in the thread that the server never stored. Put
+       the text back, so one correction can be sent without a duplicate. */
+    userNode?.remove();
+    if (input) input.value = instruction;
+    const reply = {
+      role: 'assistant',
+      content: error.message || 'The request failed. Nothing was changed.',
+      mode: 'error',
+      status: 'failed',
+      createdAt: new Date().toISOString(),
+    };
+    appendChatMessage(reply);
+    rememberChatMessage(reply);
+    toast(error.message);
+  } finally {
+    state.chatSending = false;
+    if (button?.isConnected) {
+      button.disabled = false;
+      button.innerHTML = label;
+    }
+    form.elements.instruction?.focus();
+  }
+}
+
+function stopAgentPolling() {
+  if (state.agentPollTimer) {
+    clearInterval(state.agentPollTimer);
+    state.agentPollTimer = 0;
+  }
+}
+
+function startAgentPolling() {
+  stopAgentPolling();
+  const live = state.route === 'agents' || state.route === 'bot-city';
+  if (!live || !agentCenterData()) return;
+  state.agentPollTimer = setInterval(async () => {
+    if (!['agents', 'bot-city'].includes(state.route) || document.hidden) return;
+    if (state.route === 'bot-city') {
+      await refreshAgentCenter({ render: false });
+      const next = citySignature(agentCenterAgents());
+      const busy = $('#inspector')?.classList.contains('open') || state.pointerHeld;
+      if (next !== state.citySignature && !busy) renderPage();
+      return;
+    }
+    const since = state.agentFeedCursor || '';
+    const payload = await optional(`/api/business/agent-events?since=${encodeURIComponent(since)}&limit=50`);
+    if (!payload || payload.__unavailable || !(payload.events || []).length) {
+      const label = $('#agent-feed-state');
+      if (label) label.textContent = `live · ${timeFormat.format(new Date())}`;
+      return;
+    }
+    state.agentFeedCursor = payload.nextCursor || payload.events[payload.events.length - 1].createdAt;
+    const known = new Set((state.data.agentCenter?.recentEvents || []).map((event) => event.id));
+    const fresh = payload.events.slice().reverse().filter((event) => !known.has(event.id));
+    if (state.data.agentCenter && fresh.length) {
+      state.data.agentCenter.recentEvents = [...fresh, ...(state.data.agentCenter.recentEvents || [])].slice(0, 60);
+    }
+    if (!fresh.length) {
+      const label = $('#agent-feed-state');
+      if (label) label.textContent = `live · ${timeFormat.format(new Date())}`;
+      return;
+    }
+    const inspectorOpen = $('#inspector')?.classList.contains('open');
+    const canRender = !state.pointerHeld && Date.now() - state.pointerReleasedAt > 200;
+    if (!inspectorOpen && canRender) renderPage();
+    else {
+      const feed = $('#agent-feed');
+      if (feed) feed.innerHTML = (state.data.agentCenter?.recentEvents || []).slice(0, 20).map(feedRow).join('');
+    }
+  }, 8000);
 }
 
 async function saveN8nConnection(form) {
@@ -3246,6 +5221,10 @@ async function saveN8nConnection(form) {
     };
     const result = await api('/api/business/n8n/connection', { method: 'POST', headers: csrfJson(), body: JSON.stringify(body) });
     state.lastN8nSecret = result.webhookSecret || null;
+    if (result.webhookSecret) {
+      const secretBox = $('#keys-secret');
+      if (secretBox) secretBox.innerHTML = notice(`Webhook signing secret (shown once): ${result.webhookSecret}`, 'warning', 'lock');
+    }
     toast(result.webhookSecret
       ? 'n8n saved. Copy the webhook signing secret from the panel; it is shown once.'
       : result.connection?.status === 'connected' ? 'n8n connected and verified.' : `n8n saved: ${result.connection?.health?.note || 'pending'}`);
@@ -3255,12 +5234,136 @@ async function saveN8nConnection(form) {
   }
 }
 
+function openKeysPanel() {
+  if (!isPlatformOwner() && !isOwner()) {
+    toast('Owner access is required for keys.');
+    return;
+  }
+  const business = state.me?.activeBusiness;
+  const n8n = state.data?.n8n && !state.data.n8n.__unavailable ? state.data.n8n : null;
+  const connection = n8n?.connection || null;
+  const ai = state.data?.ai?.ai || {};
+  const canN8n = Boolean(business) && can('settings.manage');
+  openInspector(`
+    <p class="detail-kicker">Private owner panel</p>
+    <div class="detail-head"><span class="glyph">${icon('lock')}</span><div><h2 id="inspector-title">Keys</h2><p>Encrypted on the server. Values are never shown again.</p></div></div>
+    <div class="stack" style="gap:18px">
+      <section class="panel">
+        <div class="panel-head"><h2>n8n</h2><span class="panel-meta">${esc(connection?.status || 'not connected')}</span></div>
+        <div class="panel-body">
+          ${connection?.source === 'server' ? `<div style="margin-bottom:10px">${notice('A key from the deploy secrets is ready. Press Test n8n or Save n8n to adopt it. You do not need to type it.', '', 'lock')}</div>` : ''}
+          ${connection?.health?.note ? `<div style="margin-bottom:10px">${notice(connection.health.note, connection.health.verified ? '' : 'warning', connection.health.verified ? 'check' : 'lock')}</div>` : ''}
+          ${canN8n ? `<form id="keys-n8n-form" class="stack" style="gap:10px">
+            <label class="field"><span>Base URL</span><input name="baseUrl" type="url" required value="${esc(connection?.baseUrl || 'https://n8n.avenoris.tech')}"></label>
+            <label class="field"><span>API key</span><input name="apiKey" type="password" autocomplete="off" placeholder="${connection?.hasApiKey ? 'Stored - leave empty to keep' : 'Paste n8n API key'}"></label>
+            <input type="hidden" name="webhookSecret" value="">
+            <div id="keys-secret"></div>
+            <div class="form-actions"><button class="button primary small" type="submit">Save n8n</button>${connection ? '<button class="button secondary small" type="button" data-n8n-test>Test n8n</button>' : ''}<button class="button ghost small" type="button" data-n8n-probe>Check host</button></div>
+            <div id="keys-n8n-probe"></div>
+            <p class="section-note">A test reads the workflow list only. It creates no workflow. Delete any test workflow right after.</p>
+          </form>` : notice('n8n needs an active workspace. Finish the owner setup first.', 'warning')}
+        </div>
+      </section>
+      ${isPlatformOwner() ? `<section class="panel">
+        <div class="panel-head"><h2>Claude</h2><span class="panel-meta" id="claude-key-state">checking</span></div>
+        <div class="panel-body">
+          <form id="keys-claude-form" class="stack" style="gap:10px">
+            <label class="field"><span>Claude API key</span><input name="apiKey" type="password" autocomplete="off" placeholder="Paste a new key"></label>
+            <div class="form-actions"><button class="button primary small" type="submit">Save Claude key</button><button class="button secondary small" type="button" data-claude-check>Check key</button></div>
+            <div id="keys-claude-check"></div>
+            <p class="section-note">Check key reads the provider's model list. That is free: no message is sent and no tokens are billed. Saving a key never contacts the provider. Provider: ${esc(providerLabel(ai.provider))} · ${esc(ai.model || 'no model')}</p>
+          </form>
+        </div>
+      </section>` : ''}
+    </div>`);
+  loadClaudeKeyStatus();
+}
+
+async function loadClaudeKeyStatus() {
+  const element = $('#claude-key-state');
+  if (!element) return;
+  const status = await optional('/api/owner/ai/credential');
+  if (!status || status.__unavailable) {
+    element.textContent = status?.status === 403 ? 'owner only' : 'unavailable';
+    return;
+  }
+  element.textContent = status.configured ? `stored ${relative(status.updatedAt)}` : 'not configured';
+}
+
+async function checkClaudeCredential() {
+  const box = $('#keys-claude-check');
+  if (box) box.innerHTML = notice('Reading the provider model list. No tokens are used.', '', 'activity');
+  try {
+    const result = await api('/api/owner/ai/credential/check', {
+      method: 'POST',
+      headers: csrfJson(),
+      body: '{}'
+    });
+    const extra = Array.isArray(result.models) && result.models.length
+      ? ` Models: ${result.models.slice(0, 6).join(', ')}.`
+      : '';
+    const text = `${result.note || 'Checked.'}${extra}`;
+    if (box) box.innerHTML = notice(text, result.accepted === false ? 'warning' : '', result.accepted === false ? 'lock' : 'check');
+    toast(text);
+  } catch (error) {
+    if (box) box.innerHTML = notice(error.message, 'bad', 'lock');
+    toast(error.message);
+  }
+}
+
+async function saveClaudeCredential(form) {
+  const apiKey = form.elements.apiKey?.value.trim() || '';
+  if (apiKey.length < 10) {
+    toast('Enter the Claude API key.');
+    return;
+  }
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    const result = await api('/api/owner/ai/credential', {
+      method: 'POST',
+      headers: csrfJson(),
+      body: JSON.stringify({ apiKey })
+    });
+    form.reset();
+    toast(result.note || 'Claude key stored. No request was sent.');
+    await loadClaudeKeyStatus();
+    setTimeout(refresh, 350);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 async function testN8n() {
   try {
     const result = await api('/api/business/n8n/connection/test', { method: 'POST', headers: csrfJson(), body: '{}' });
+    if (result.webhookSecret) {
+      const secretBox = $('#keys-secret');
+      if (secretBox) secretBox.innerHTML = notice(`Webhook signing secret (shown once): ${result.webhookSecret}`, 'warning', 'lock');
+    }
     toast(result.health?.verified ? 'n8n answered the workflow API.' : `n8n: ${result.health?.note || 'unverified'}`);
     await loadWorkspace();
   } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function probeN8nHost() {
+  const box = $('#keys-n8n-probe');
+  if (box) box.innerHTML = notice('Checking the n8n host from the Worker.', '', 'activity');
+  try {
+    const result = await api('/api/business/n8n/reachability');
+    const text = result.ready
+      ? `The Worker reached the n8n API. HTTP ${result.status} in ${result.ms} ms. A valid key is the only remaining step.`
+      : result.reachable
+        ? `The Worker reached the host, but n8n answered HTTP ${result.status}. Check the base URL; it must point at the n8n instance, not at a proxy page.`
+        : `The Worker could not reach n8n: ${result.cause || 'no detail reported'}.`;
+    if (box) box.innerHTML = notice(text, result.ready ? '' : 'warning', result.ready ? 'check' : 'lock');
+    toast(text);
+  } catch (error) {
+    if (box) box.innerHTML = notice(error.message, 'bad', 'lock');
     toast(error.message);
   }
 }
@@ -3336,14 +5439,260 @@ async function deleteN8nWorkflow(id) {
   }
 }
 
-async function listRemoteN8n() {
-  const target = $('#n8n-remote-list');
-  try {
-    const result = await api('/api/business/n8n/workflows/remote');
-    target.innerHTML = (result.workflows || []).map((workflow) => `<div class="fact-row"><span>${esc(workflow.name)}</span><strong>${esc(workflow.id)} · ${workflow.active ? 'active' : 'inactive'}</strong></div>`).join('') || '<div class="small-empty">No remote workflows returned.</div>';
-  } catch (error) {
-    target.innerHTML = `<div class="small-empty">${esc(error.message)}</div>`;
+function n8nApiFact(label, value, mono = false) {
+  return `<div class="fact-row"><span>${esc(label)}</span><strong class="${mono ? 'mono wrap' : 'wrap'}">${value}</strong></div>`;
+}
+
+function renderRemoteN8nWorkflows(payload) {
+  const box = $('#n8n-api-workflows');
+  if (!box) return;
+  if (!payload || payload.__unavailable) {
+    box.innerHTML = notice(payload?.message || 'Remote workflows could not be read.', 'warning');
+    return;
   }
+  const workflows = payload.workflows || [];
+  box.innerHTML = `
+    <div class="section-head" style="margin:0 0 8px"><div><h2 class="section-title" style="font-size:13px">Workflows</h2><p class="section-note">Remote state from n8n. Inspect opens the stored definition; every write is approval-gated.</p></div><span class="head-meta">${plural(workflows.length, 'workflow')}</span></div>
+    <div class="table-wrap"><table><thead><tr><th>Name</th><th>State</th><th>Nodes</th><th>Updated</th><th></th></tr></thead><tbody>
+      ${workflows.map((workflow) => `<tr><td>${esc(workflow.name)}<div class="panel-meta mono">${esc(workflow.id)}</div></td><td>${workflow.active ? statusPill('live') : statusPill('idle')}</td><td>${workflow.nodeCount === null ? '—' : number(workflow.nodeCount)}</td><td>${esc(workflow.updatedAt ? date(workflow.updatedAt) : '—')}</td><td class="cell-actions">
+        <button class="text-link" type="button" data-n8n-api-open="${esc(workflow.id)}">Inspect</button>
+        <button class="text-link" type="button" data-n8n-api-action="execute" data-n8n-api-id="${esc(workflow.id)}">Execute</button>
+        <button class="text-link" type="button" data-n8n-api-action="${workflow.active ? 'deactivate' : 'activate'}" data-n8n-api-id="${esc(workflow.id)}">${workflow.active ? 'Deactivate' : 'Activate'}</button>
+        <button class="text-link danger" type="button" data-n8n-api-action="delete" data-n8n-api-id="${esc(workflow.id)}" data-n8n-api-name="${esc(workflow.name)}">Delete</button>
+      </td></tr>`).join('') || '<tr><td colspan="5"><div class="small-empty">No remote workflows returned.</div></td></tr>'}
+    </tbody></table></div>
+    ${payload.nextCursor ? `<div class="form-actions" style="margin-top:10px"><button class="button small secondary" type="button" data-n8n-load="workflows">Load more workflows</button></div>` : ''}`;
+}
+
+function renderRemoteN8nExecutions(payload) {
+  const box = $('#n8n-api-executions');
+  if (!box) return;
+  if (!payload || payload.__unavailable) {
+    box.innerHTML = notice(payload?.message || 'Remote executions could not be read.', 'warning');
+    return;
+  }
+  const executions = payload.executions || [];
+  box.innerHTML = `
+    <div class="section-head" style="margin:0 0 8px"><div><h2 class="section-title" style="font-size:13px">Remote executions</h2><p class="section-note">Retry and stop are approval-gated. A stale execution id returns the real n8n error.</p></div><span class="head-meta">${plural(executions.length, 'execution')}</span></div>
+    <div class="table-wrap"><table><thead><tr><th>Status</th><th>Workflow</th><th>Mode</th><th>Started</th><th></th></tr></thead><tbody>
+      ${executions.map((execution) => `<tr><td>${statusPill(execution.status)}</td><td class="mono">${esc(execution.workflowId || '—')}</td><td>${esc(execution.mode || '—')}</td><td>${esc(execution.startedAt ? date(execution.startedAt) : '—')}</td><td class="cell-actions">
+        <button class="text-link" type="button" data-n8n-exec-action="retry" data-n8n-exec-id="${esc(execution.id)}">Retry</button>
+        <button class="text-link" type="button" data-n8n-exec-action="stop" data-n8n-exec-id="${esc(execution.id)}">Stop</button>
+      </td></tr>`).join('') || '<tr><td colspan="5"><div class="small-empty">No remote executions returned.</div></td></tr>'}
+    </tbody></table></div>
+    ${payload.nextCursor ? `<div class="form-actions" style="margin-top:10px"><button class="button small secondary" type="button" data-n8n-load="executions">Load more executions</button></div>` : ''}`;
+}
+
+function renderN8nOperations(payload) {
+  const box = $('#n8n-api-operations');
+  if (!box) return;
+  if (!payload || payload.__unavailable) {
+    box.innerHTML = notice(payload?.message || 'n8n operations could not be read.', 'warning');
+    return;
+  }
+  const operations = payload.operations || [];
+  box.innerHTML = `
+    <div class="section-head" style="margin:0 0 8px"><div><h2 class="section-title" style="font-size:13px">n8n operation log</h2><p class="section-note">Stored requests. A pending row waits in Approvals and never reaches n8n before a decision.</p></div><span class="head-meta">${plural(operations.length, 'operation')}</span></div>
+    <div class="table-wrap"><table><thead><tr><th>Operation</th><th>Status</th><th>Remote id</th><th>Requested</th><th></th></tr></thead><tbody>
+      ${operations.map((operation) => `<tr><td>${esc(operation.label)}${operation.error ? `<div class="panel-meta">${esc(short(operation.error, 70))}</div>` : ''}</td><td>${statusPill(operation.status)}</td><td class="mono">${esc(short(operation.remoteId || '—', 24))}</td><td>${esc(date(operation.createdAt))}</td><td>${operation.approvalTaskId ? `<button class="text-link" type="button" data-task="${esc(operation.approvalTaskId)}">Approval</button>` : '—'}</td></tr>`).join('') || '<tr><td colspan="5"><div class="small-empty">No n8n operations yet.</div></td></tr>'}
+    </tbody></table></div>`;
+}
+
+async function loadN8nApiSurface() {
+  const statusBox = $('#n8n-api-status');
+  if (!statusBox) return;
+  const head = $('#n8n-api-head');
+  statusBox.innerHTML = '<div class="small-empty">Checking the connected n8n instance…</div>';
+  const status = await optional('/api/business/n8n/api/status');
+  if (status?.__unavailable) {
+    if (head) head.textContent = 'unavailable';
+    statusBox.innerHTML = notice(status.message || 'The n8n API status is unavailable for this session.', 'warning');
+    renderRemoteN8nWorkflows(null);
+    renderRemoteN8nExecutions(null);
+    renderN8nOperations(await optional('/api/business/n8n/operations'));
+    return;
+  }
+  state.n8nApi = status;
+  if (head) head.textContent = status.reachable ? 'reachable' : status.configured ? 'unreachable' : 'not configured';
+  statusBox.innerHTML = [
+    n8nApiFact('Base URL', esc(status.baseUrl || '—'), true),
+    n8nApiFact('API key', status.hasApiKey ? 'stored server-side' : 'absent'),
+    n8nApiFact('Reachable', status.reachable ? 'yes' : 'no'),
+    n8nApiFact('Workflow count', status.workflowCount === null || status.workflowCount === undefined ? '—' : number(status.workflowCount)),
+    n8nApiFact('Note', esc(status.error?.message || status.note || '—')),
+  ].join('');
+  if (!status.configured) {
+    state.n8nWorkflowPayload = { ok: true, workflows: [] };
+    state.n8nExecutionPayload = { ok: true, executions: [] };
+    renderRemoteN8nWorkflows(state.n8nWorkflowPayload);
+    renderRemoteN8nExecutions(state.n8nExecutionPayload);
+    renderN8nOperations(await optional('/api/business/n8n/operations'));
+    return;
+  }
+  if (!status.reachable) {
+    state.n8nWorkflowPayload = { __unavailable: true, message: status.error?.message || 'n8n is not reachable.' };
+    state.n8nExecutionPayload = { __unavailable: true, message: status.error?.message || 'n8n is not reachable.' };
+    renderRemoteN8nWorkflows(state.n8nWorkflowPayload);
+    renderRemoteN8nExecutions(state.n8nExecutionPayload);
+    renderN8nOperations(await optional('/api/business/n8n/operations'));
+    return;
+  }
+  const [workflows, executions, operations] = await Promise.all([
+    optional('/api/business/n8n/api/workflows'),
+    optional('/api/business/n8n/api/executions?limit=15'),
+    optional('/api/business/n8n/operations'),
+  ]);
+  state.n8nWorkflowPayload = workflows;
+  state.n8nExecutionPayload = executions;
+  renderRemoteN8nWorkflows(workflows);
+  renderRemoteN8nExecutions(executions);
+  renderN8nOperations(operations);
+}
+
+async function loadMoreN8n(kind) {
+  const current = kind === 'workflows' ? state.n8nWorkflowPayload : state.n8nExecutionPayload;
+  if (!current?.nextCursor) return;
+  const path = kind === 'workflows'
+    ? `/api/business/n8n/api/workflows?cursor=${encodeURIComponent(current.nextCursor)}`
+    : `/api/business/n8n/api/executions?limit=15&cursor=${encodeURIComponent(current.nextCursor)}`;
+  const next = await optional(path);
+  if (!next || next.__unavailable) {
+    toast(next?.message || 'The next n8n page could not be read.');
+    return;
+  }
+  if (kind === 'workflows') {
+    state.n8nWorkflowPayload = {
+      ...current,
+      ...next,
+      workflows: [...(current.workflows || []), ...(next.workflows || [])],
+    };
+    renderRemoteN8nWorkflows(state.n8nWorkflowPayload);
+  } else {
+    state.n8nExecutionPayload = {
+      ...current,
+      ...next,
+      executions: [...(current.executions || []), ...(next.executions || [])],
+    };
+    renderRemoteN8nExecutions(state.n8nExecutionPayload);
+  }
+}
+
+async function requestN8nApiAction(kind, remoteId, name = '') {
+  try {
+    let body = {};
+    const labels = { create: 'Creation', update: 'Update', delete: 'Deletion', activate: 'Activation', deactivate: 'Deactivation', execute: 'Execution', retry: 'Retry', stop: 'Stop' };
+    if (kind === 'delete') {
+      const confirmed = window.prompt(`Type the exact workflow name to request deletion:\n${name}`);
+      if (!confirmed) return;
+      body = { confirmName: confirmed };
+    }
+    const path = kind === 'delete'
+      ? `/api/business/n8n/api/workflows/${encodeURIComponent(remoteId)}`
+      : `/api/business/n8n/api/workflows/${encodeURIComponent(remoteId)}/${kind}`;
+    const method = kind === 'delete' ? 'DELETE' : 'POST';
+    const result = await api(path, { method, headers: csrfJson(), body: JSON.stringify(body) });
+    toast(`${labels[kind] || 'Operation'} parked for owner approval.${result.operation?.approvalTaskId ? ' Open Approvals to decide.' : ''}`);
+    await loadN8nApiSurface();
+    await refreshAgentCenter({ render: false });
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function requestN8nExecutionAction(kind, executionId) {
+  try {
+    const body = kind === 'stop' ? { reason: 'Stopped from Avenoris' } : {};
+    await api(`/api/business/n8n/api/executions/${encodeURIComponent(executionId)}/${kind}`, {
+      method: 'POST', headers: csrfJson(), body: JSON.stringify(body)
+    });
+    toast(`${kind === 'retry' ? 'Retry' : 'Stop'} parked for owner approval.`);
+    await loadN8nApiSurface();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function createRemoteN8nWorkflow(form) {
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    const name = form.elements.name?.value.trim() || '';
+    if (!name) throw new Error('A workflow name is required.');
+    let parsed;
+    try { parsed = JSON.parse(form.elements.definition?.value || '{}'); } catch { throw new Error('The workflow definition must be valid JSON.'); }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.nodes) || !parsed.nodes.length) {
+      throw new Error('The definition needs a non-empty nodes array.');
+    }
+    const result = await api('/api/business/n8n/api/workflows', {
+      method: 'POST', headers: csrfJson(),
+      body: JSON.stringify({
+        name,
+        nodes: parsed.nodes,
+        connections: parsed.connections || {},
+        settings: parsed.settings || {},
+        idempotencyKey: crypto.randomUUID()
+      })
+    });
+    toast(result.reused ? 'This workflow request was already parked.' : 'Workflow creation parked for owner approval.');
+    form.elements.definition.value = '{\n  "nodes": [],\n  "connections": {},\n  "settings": {}\n}';
+    await loadN8nApiSurface();
+    await refreshAgentCenter({ render: false });
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function openRemoteN8nWorkflow(remoteId) {
+  try {
+    const result = await api(`/api/business/n8n/api/workflows/${encodeURIComponent(remoteId)}`);
+    const workflow = result.workflow || {};
+    const definition = JSON.stringify({
+      name: workflow.name || '',
+      nodes: workflow.nodes || [],
+      connections: workflow.connections || {},
+      settings: workflow.settings || {}
+    }, null, 2);
+    openInspector(`
+      <p class="detail-kicker">n8n remote workflow · ${esc(remoteId)}</p>
+      <div class="detail-head"><span class="glyph">${icon('workflows')}</span><div><h2 id="inspector-title">${esc(workflow.name || 'Remote workflow')}</h2><p>${workflow.active ? 'Active in n8n' : 'Inactive in n8n'}</p></div></div>
+      <p class="detail-copy">The definition below is read from n8n. Saving creates an approval request; it does not change n8n until the owner approves.</p>
+      <form id="n8n-remote-update-form" data-remote-id="${esc(remoteId)}" class="stack" style="gap:10px">
+        <label class="field"><span>Workflow definition (JSON)</span><textarea name="definition" rows="18" spellcheck="false">${esc(definition)}</textarea></label>
+        <div class="form-actions"><button class="button primary" type="submit">Request update</button><span class="panel-meta">Validated server-side before the request is stored.</span></div>
+      </form>`);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function updateRemoteN8nWorkflow(form) {
+  const remoteId = form.dataset.remoteId;
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    let parsed;
+    try { parsed = JSON.parse(form.elements.definition?.value || '{}'); } catch { throw new Error('The workflow definition must be valid JSON.'); }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.nodes) || !parsed.nodes.length) {
+      throw new Error('The definition needs a non-empty nodes array.');
+    }
+    await api(`/api/business/n8n/api/workflows/${encodeURIComponent(remoteId)}`, {
+      method: 'PATCH', headers: csrfJson(),
+      body: JSON.stringify({ name: parsed.name || 'Updated workflow', nodes: parsed.nodes, connections: parsed.connections || {}, settings: parsed.settings || {} })
+    });
+    toast('Workflow update parked for owner approval.');
+    closeInspector();
+    await loadN8nApiSurface();
+    await refreshAgentCenter({ render: false });
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function listRemoteN8n() {
+  await loadN8nApiSurface();
 }
 
 function init() {
@@ -3356,8 +5705,15 @@ function init() {
   setAuthMode();
 
   $('#auth-form').addEventListener('submit', submitAuth);
+  $('#setup-form').addEventListener('submit', submitSetup);
+  $('#keys-button').addEventListener('click', openKeysPanel);
   $('#invite-form').addEventListener('submit', submitInvite);
   $('#no-workspace-signout').addEventListener('click', signOut);
+  document.addEventListener('pointerdown', () => { state.pointerHeld = true; }, true);
+  document.addEventListener('pointerup', () => {
+    state.pointerHeld = false;
+    state.pointerReleasedAt = Date.now();
+  }, true);
   $('#open-nav').addEventListener('click', openNav);
   $('#close-nav').addEventListener('click', () => closeNav());
   $('#nav-scrim').addEventListener('click', () => closeNav());
@@ -3370,6 +5726,16 @@ function init() {
   document.addEventListener('click', (event) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
+    const newAgent = target.closest('[data-agent-new]');
+    if (newAgent) { event.preventDefault(); openNewAgent(); return; }
+    const workforceToggle = target.closest('[data-workforce-toggle]');
+    if (workforceToggle) { event.preventDefault(); event.stopPropagation(); toggleWorkforce(workforceToggle.dataset.enabled === 'true'); return; }
+    const agentToggle = target.closest('[data-agent-toggle]');
+    if (agentToggle) { event.preventDefault(); event.stopPropagation(); toggleAgent(agentToggle.dataset.agentToggle, agentToggle.dataset.agentAction); return; }
+    const taskCancel = target.closest('[data-task-cancel]');
+    if (taskCancel) { event.preventDefault(); cancelAgentTask(taskCancel.dataset.taskCancel); return; }
+    const taskRetry = target.closest('[data-task-retry]');
+    if (taskRetry) { event.preventDefault(); retryAgentTask(taskRetry.dataset.taskRetry); return; }
     const decision = target.closest('[data-decision]');
     if (decision) { event.preventDefault(); decideTask(decision.dataset.task, decision.dataset.decision); return; }
     const resumeRun = target.closest('[data-orchestration-resume]');
@@ -3388,6 +5754,10 @@ function init() {
     if (integrationDisconnect) { event.preventDefault(); disconnectIntegration(integrationDisconnect.dataset.integrationDisconnect); return; }
     const documentDelete = target.closest('[data-document-delete]');
     if (documentDelete) { event.preventDefault(); deleteDocument(documentDelete.dataset.documentDelete); return; }
+    const claudeCheck = target.closest('[data-claude-check]');
+    if (claudeCheck) { event.preventDefault(); checkClaudeCredential(); return; }
+    const n8nProbe = target.closest('[data-n8n-probe]');
+    if (n8nProbe) { event.preventDefault(); probeN8nHost(); return; }
     const n8nTest = target.closest('[data-n8n-test]');
     if (n8nTest) { event.preventDefault(); testN8n(); return; }
     const n8nDisconnect = target.closest('[data-n8n-disconnect]');
@@ -3398,6 +5768,16 @@ function init() {
     if (n8nRun) { event.preventDefault(); runN8nWorkflow(n8nRun.dataset.n8nRun); return; }
     const n8nDelete = target.closest('[data-n8n-delete]');
     if (n8nDelete) { event.preventDefault(); deleteN8nWorkflow(n8nDelete.dataset.n8nDelete); return; }
+    const n8nApiRefresh = target.closest('[data-n8n-api-refresh]');
+    if (n8nApiRefresh) { event.preventDefault(); loadN8nApiSurface(); return; }
+    const n8nApiOpen = target.closest('[data-n8n-api-open]');
+    if (n8nApiOpen) { event.preventDefault(); openRemoteN8nWorkflow(n8nApiOpen.dataset.n8nApiOpen); return; }
+    const n8nApiAction = target.closest('[data-n8n-api-action]');
+    if (n8nApiAction) { event.preventDefault(); requestN8nApiAction(n8nApiAction.dataset.n8nApiAction, n8nApiAction.dataset.n8nApiId, n8nApiAction.dataset.n8nApiName || ''); return; }
+    const n8nLoad = target.closest('[data-n8n-load]');
+    if (n8nLoad) { event.preventDefault(); loadMoreN8n(n8nLoad.dataset.n8nLoad); return; }
+    const n8nExecAction = target.closest('[data-n8n-exec-action]');
+    if (n8nExecAction) { event.preventDefault(); requestN8nExecutionAction(n8nExecAction.dataset.n8nExecAction, n8nExecAction.dataset.n8nExecId); return; }
     const clientFilter = target.closest('[data-client-filter]');
     if (clientFilter) {
       event.preventDefault();
@@ -3410,6 +5790,18 @@ function init() {
     if (route) { event.preventDefault(); navigate(route.dataset.route); return; }
     const agent = target.closest('[data-agent]');
     if (agent) { event.preventDefault(); openAgent(agent.dataset.agent); return; }
+    if (target.closest('#assistant-attach')) {
+      event.preventDefault();
+      document.getElementById('assistant-files')?.click();
+      return;
+    }
+    const removeAttachment = target.closest('[data-remove-attachment]');
+    if (removeAttachment) {
+      event.preventDefault();
+      chatFiles().splice(Number(removeAttachment.dataset.removeAttachment), 1);
+      renderChatFiles();
+      return;
+    }
     const task = target.closest('[data-task]');
     if (task) { event.preventDefault(); openTask(task.dataset.task); return; }
     const department = target.closest('[data-department]');
@@ -3435,6 +5827,46 @@ function init() {
     if (ownerTask) { event.preventDefault(); decideOwnerTask(ownerTask.dataset.ownerBusiness, ownerTask.dataset.ownerTask, ownerTask.dataset.ownerTaskDecision); return; }
     const memoryDelete = target.closest('[data-memory-delete]');
     if (memoryDelete) { event.preventDefault(); deleteMemory(memoryDelete.dataset.memoryDelete); return; }
+    const walletRefresh = target.closest('[data-wallet-refresh]');
+    if (walletRefresh) { event.preventDefault(); loadWallet(true); return; }
+    const freeCheck = target.closest('[data-agent-free-check]');
+    if (freeCheck) { event.preventDefault(); runFreeAgentCheck(freeCheck.dataset.agentFreeCheck); return; }
+    const automationToggle = target.closest('[data-automation-toggle]');
+    if (automationToggle) { event.preventDefault(); toggleAutomation(automationToggle.dataset.automationToggle, automationToggle.dataset.enabled === 'true'); return; }
+    const automationOpen = target.closest('[data-automation-open]');
+    if (automationOpen) { event.preventDefault(); openAutomationDetail(automationOpen.dataset.automationOpen); return; }
+    const automationRun = target.closest('[data-automation-run]');
+    if (automationRun) { event.preventDefault(); runAutomationNow(automationRun.dataset.automationRun); return; }
+    const automationDelete = target.closest('[data-automation-delete]');
+    if (automationDelete) { event.preventDefault(); deleteAutomationRow(automationDelete.dataset.automationDelete); return; }
+    if (target.closest('[data-automation-close]')) { event.preventDefault(); state.automationDetail = null; renderPage(); return; }
+    const n8nCenterToggle = target.closest('[data-n8n-center-toggle]');
+    if (n8nCenterToggle) { event.preventDefault(); toggleN8nRemoteWorkflow(n8nCenterToggle.dataset.n8nCenterToggle, n8nCenterToggle.dataset.active === 'true'); return; }
+    const n8nCenterOpen = target.closest('[data-n8n-center-open]');
+    if (n8nCenterOpen) { event.preventDefault(); openN8nCenterWorkflow(n8nCenterOpen.dataset.n8nCenterOpen); return; }
+    const n8nCenterRefresh = target.closest('[data-n8n-center-refresh]');
+    if (n8nCenterRefresh) { event.preventDefault(); syncN8nCenter(true); return; }
+    const n8nRunRequest = target.closest('[data-n8n-run-request]');
+    if (n8nRunRequest) { event.preventDefault(); requestN8nApiAction('execute', n8nRunRequest.dataset.n8nRunRequest, n8nRunRequest.dataset.n8nRunName || ''); return; }
+    const n8nRetryRequest = target.closest('[data-n8n-retry-request]');
+    if (n8nRetryRequest) { event.preventDefault(); requestN8nExecutionAction('retry', n8nRetryRequest.dataset.n8nRetryRequest); return; }
+    const n8nExecOpen = target.closest('[data-n8n-exec-open]');
+    if (n8nExecOpen) { event.preventDefault(); openN8nExecution(n8nExecOpen.dataset.n8nExecOpen); return; }
+    if (target.closest('[data-n8n-center-close]')) { event.preventDefault(); state.n8nCenterDetail = null; state.n8nExecutionDetail = null; renderPage(); return; }
+    const metricsToken = target.closest('[data-metrics-token]');
+    if (metricsToken) { event.preventDefault(); createMetricsKey(); return; }
+    const schedulerIssue = target.closest('[data-scheduler-issue]');
+    if (schedulerIssue) { event.preventDefault(); issueSchedulerKey(); return; }
+    const automationTick = target.closest('[data-automation-tick]');
+    if (automationTick) { event.preventDefault(); runAutomationTick(); return; }
+    const pushEnable = target.closest('[data-push-enable]');
+    if (pushEnable) { event.preventDefault(); enablePushNotifications(); return; }
+    const pushTest = target.closest('[data-push-test]');
+    if (pushTest) { event.preventDefault(); sendTestPush(); return; }
+    const paidApproval = target.closest('[data-paid-approval]');
+    if (paidApproval) { event.preventDefault(); requestPaidApproval(); return; }
+    const installButton = target.closest('[data-install-app]');
+    if (installButton) { event.preventDefault(); installApp(); return; }
     const workflowTemplate = target.closest('[data-workflow-template]');
     if (workflowTemplate) { event.preventDefault(); installWorkflowTemplate(workflowTemplate.dataset.workflowTemplate); return; }
     const workflowRun = target.closest('[data-workflow-run]');
@@ -3450,10 +5882,21 @@ function init() {
     if (event.target.dataset.integrationForm) { event.preventDefault(); submitIntegrationForm(event.target.dataset.integrationForm, event.target); }
     if (event.target.id === 'document-form') { event.preventDefault(); uploadDocument(event.target); }
     if (event.target.id === 'knowledge-search-form') { event.preventDefault(); searchKnowledge(event.target); }
-    if (event.target.id === 'agent-config-form') { event.preventDefault(); saveAgentConfig(event.target); }
+    if (event.target.id === 'agent-create-form') { event.preventDefault(); createAgentFromForm(event.target); }
+    if (event.target.id === 'agent-edit-form') { event.preventDefault(); saveAgentForm(event.target); }
+    if (event.target.id === 'agent-task-form') { event.preventDefault(); assignAgentTask(event.target); }
+    if (event.target.id === 'agent-delete-form') { event.preventDefault(); deleteAgent(event.target); }
+    if (event.target.id === 'assistant-form') { event.preventDefault(); sendAssistant(event.target); }
+    if (event.target.id === 'password-form') { event.preventDefault(); changePassword(event.target); }
     if (event.target.id === 'n8n-connection-form') { event.preventDefault(); saveN8nConnection(event.target); }
+    if (event.target.id === 'keys-n8n-form') { event.preventDefault(); saveN8nConnection(event.target); }
+    if (event.target.id === 'keys-claude-form') { event.preventDefault(); saveClaudeCredential(event.target); }
     if (event.target.id === 'n8n-workflow-form') { event.preventDefault(); registerN8nWorkflow(event.target); }
+    if (event.target.id === 'n8n-api-create-form') { event.preventDefault(); createRemoteN8nWorkflow(event.target); }
+    if (event.target.id === 'n8n-remote-update-form') { event.preventDefault(); updateRemoteN8nWorkflow(event.target); }
     if (event.target.id === 'tool-run-form') { event.preventDefault(); runTool(event.target); }
+    if (event.target.id === 'automation-create-form') { event.preventDefault(); createAutomationFromForm(event.target); }
+    if (event.target.id === 'push-preferences-form') { event.preventDefault(); savePushPreferences(event.target); }
   });
 
   $('#view').addEventListener('input', (event) => {
@@ -3464,9 +5907,44 @@ function init() {
   });
 
   $('#view').addEventListener('change', (event) => {
-    if (['agent-status', 'agent-dept'].includes(event.target.id)) applyAgentFilters();
+    if (event.target.id === 'assistant-files') {
+      addChatFiles(event.target.files);
+      event.target.value = '';
+    }
+    if (event.target.id === 'automation-action') {
+      const row = $('#automation-workflow-row');
+      if (row) row.hidden = event.target.value !== 'n8n_workflow';
+    }
+    if (event.target.id === 'automation-schedule-type') {
+      const type = event.target.value;
+      const time = document.querySelector('#automation-create-form input[name="time"]')?.closest('.field');
+      const minutes = document.querySelector('#automation-create-form input[name="minutes"]')?.closest('.field');
+      if (time) time.hidden = type !== 'daily';
+      if (minutes) minutes.hidden = type !== 'interval';
+    }
+    if (['agent-status'].includes(event.target.id)) applyAgentFilters();
     if (event.target.id === 'task-status') applyTaskFilters();
     if (event.target.id === 'activity-kind') applyActivityFilter();
+    if (event.target.matches('[data-agent-level]')) syncAgentToolChoices(event.target.form);
+  });
+
+  /* Enter sends a chat message; Shift+Enter adds a line. */
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.shiftKey) return;
+    if (!(event.target instanceof Element) || !event.target.matches('#assistant-form textarea')) return;
+    const field = event.target;
+    event.preventDefault();
+    field.form?.requestSubmit();
+  });
+
+  /* An SVG building is a real button for the keyboard too. */
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    if (!(event.target instanceof Element)) return;
+    const building = event.target.closest('.city-building');
+    if (!building) return;
+    event.preventDefault();
+    openAgent(building.dataset.agent);
   });
 
   window.addEventListener('hashchange', () => {
@@ -3525,13 +6003,14 @@ function init() {
     }
     if (event.key !== 'Enter' && event.key !== ' ') return;
     if (event.target.closest('button, a, input, select, textarea')) return;
-    const row = event.target.closest('tr[data-agent], tr[data-task]');
+    const row = event.target.closest('tr[data-agent], tr[data-task], .agent-row[data-agent]');
     if (!row) return;
     event.preventDefault();
     if (row.dataset.agent) openAgent(row.dataset.agent);
     else openTask(row.dataset.task);
   });
 
+  registerPwa();
   bootstrap();
 }
 

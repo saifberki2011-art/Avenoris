@@ -9,6 +9,7 @@ import { PlatformStore } from "./platform-store.js";
 import {
   TOOL_CATALOG,
   ToolError,
+  PERMISSION_LEVEL_TOOLS,
   effectiveTools,
   executeTool,
   runReadToolForAgent,
@@ -353,12 +354,20 @@ function plannerPrompt(goal) {
   ].join("\n");
 }
 
-function toolCatalogForAgents(agents, configs) {
+function toolCatalogForAgents(agents, configs, profiles = []) {
   const configByKey = new Map((configs || []).map((config) => [config.agent_key, config]));
+  const profileByKey = new Map((profiles || []).map((profile) => [profile.agent_key, profile]));
   const lines = [];
   const allowed = new Map();
   for (const agent of agents) {
-    const names = effectiveTools({ agentKey: agent.agent_key, configRow: configByKey.get(agent.agent_key) });
+    const profile = profileByKey.get(agent.agent_key);
+    const names = effectiveTools({
+      agentKey: agent.agent_key,
+      configRow: configByKey.get(agent.agent_key),
+      platformAllowed: profile?.is_custom
+        ? PERMISSION_LEVEL_TOOLS[profile.permission_level] || PERMISSION_LEVEL_TOOLS.read_only
+        : undefined,
+    });
     allowed.set(agent.agent_key, names);
     for (const name of names) {
       const tool = TOOL_CATALOG[name];
@@ -1475,8 +1484,11 @@ export async function startOrchestration({
   const executionStore = options.env?.DB ? new PlatformStore(options.env.DB) : null;
   let toolPolicy = { lines: [], allowed: new Map() };
   if (executionStore) {
-    const configs = await executionStore.listAgentConfigs(membership.business_id).catch(() => []);
-    toolPolicy = toolCatalogForAgents(agents, configs);
+    const [configs, profiles] = await Promise.all([
+      executionStore.listAgentConfigs(membership.business_id).catch(() => []),
+      executionStore.listAgentProfiles(membership.business_id).catch(() => []),
+    ]);
+    toolPolicy = toolCatalogForAgents(agents, configs, profiles);
   }
   const planner = agents.find((agent) => agent.agent_key === "assistant") || agents[0];
   let memoryRows = [];

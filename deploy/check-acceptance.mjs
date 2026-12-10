@@ -27,6 +27,8 @@ const migrations = [
   "0007_platform.sql",
   "0008_agent_policy.sql",
   "0009_execution.sql",
+  "0010_agent_center.sql",
+  "0011_agent_daily_usage.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrations) {
@@ -43,6 +45,7 @@ const env = {
   CLOUDFLARE_ACCOUNT_ID: "acceptance-account",
   CLOUDFLARE_AI_TOKEN: "acceptance-provider-token",
   INTEGRATION_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString("base64"),
+  AI_DISABLED_AGENTS: "",
 };
 
 let passed = 0;

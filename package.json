@@ -8,20 +8,26 @@
     "dev": "bun deploy/dev-server.mjs",
     "start": "bun deploy/dev-server.mjs",
     "build": "bun deploy/build-backend.mjs",
-    "build:deploy": "bun deploy/build-deploy.mjs",
+    "build:deploy": "bun deploy/build-migrations.mjs && bun deploy/build-deploy.mjs",
     "check:deploy": "bun deploy/build-deploy.mjs && bun deploy/check-deploy.mjs",
     "typecheck": "bun deploy/check-backend.mjs",
+    "check:schema": "bun deploy/check-schema.mjs",
     "check:tenant": "bun deploy/check-tenant.mjs",
     "check:onboarding": "bun deploy/check-onboarding.mjs",
     "check:workflows": "bun deploy/check-workflows.mjs",
     "check:orchestrator": "bun deploy/check-orchestrator.mjs",
     "check:platform": "bun deploy/check-platform.mjs",
     "check:ai": "bun deploy/check-ai.mjs",
+    "check:claude": "bun deploy/check-claude-config.mjs",
+    "check:agents": "bun deploy/check-agent-center.mjs",
+    "check:automations": "bun deploy/check-automations.mjs",
+    "check:n8n-api": "bun deploy/check-n8n-api.mjs",
     "check:live": "bun deploy/check-live.mjs",
     "check:dashboard": "bun deploy/check-dashboard.mjs",
     "check:n8n": "bun deploy/check-n8n-templates.mjs",
     "check:acceptance": "bun deploy/check-acceptance.mjs",
-    "check": "bun run typecheck && bun run check:ai && bun run check:tenant && bun run check:onboarding && bun run check:workflows && bun run check:orchestrator && bun run check:platform && bun run check:n8n && bun run check:acceptance && bun run build && bun run check:dashboard"
+    "check:pwa": "bun deploy/check-pwa-city.mjs",
+    "check": "bun run typecheck && bun run check:schema && bun run check:ai && bun run check:claude && bun run check:agents && bun run check:automations && bun run check:pwa && bun run check:n8n-api && bun run check:tenant && bun run check:onboarding && bun run check:workflows && bun run check:orchestrator && bun run check:platform && bun run check:n8n && bun run check:acceptance && bun run build && bun run check:dashboard"
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0"

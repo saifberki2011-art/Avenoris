@@ -5,12 +5,20 @@
 
 import { handleTenantRequest } from "./tenant/routes.js";
 import { handlePlatformPublicRequest } from "./tenant/platform-routes.js";
-import { sessionTokenFromRequest, sha256 } from "./tenant/auth.js";
+import { corsPreflight, sessionTokenFromRequest, sha256, withCors } from "./tenant/auth.js";
 import { TenantStore } from "./tenant/store.js";
-import { createProviderRuntime, resolveProviderChain } from "./tenant/providers.js";
+import {
+  aiCredentialStatus,
+  createProviderRuntime,
+  resolveProviderChain,
+} from "./tenant/providers.js";
+import { n8nRuntimeStatus } from "./tenant/n8n.js";
 import { PlatformStore } from "./tenant/platform-store.js";
+import { ensureSchema, schemaStatus } from "./tenant/schema.js";
+import { hydrateOwnerSecrets } from "./tenant/owner-secrets.js";
 import { runDueJobs } from "./tenant/jobs.js";
-import { AGENT_TOOL_DEFAULTS } from "./tenant/tools.js";
+import { tickAutomations } from "./tenant/automations.js";
+import { AGENT_TOOL_DEFAULTS, PERMISSION_LEVEL_TOOLS } from "./tenant/tools.js";
 import { UsageLimitError, assertUsageAllowed } from "./tenant/limits.js";
 
 const DEFAULT_PROVIDER = "cloudflare-workers-ai";
@@ -367,11 +375,15 @@ function readConfig(env) {
   // The step-2 operator endpoint has no tenant context. It is opt-in only so
   // a new deployment cannot expose a tenant-less AI path by accident.
   const legacyAiEnabled = env.AVENORIS_LEGACY_AI_ENABLED === "true";
+  /* The legacy path uses the same activation rule as the current runtime: a
+     missing policy is not an activation. An explicit empty value is the
+     owner's opt-in. */
+  const policyUnset = env.AI_DISABLED_AGENTS === undefined || env.AI_DISABLED_AGENTS === null;
   const disabledAgents = new Set(
-    (typeof env.AI_DISABLED_AGENTS === "string" ? env.AI_DISABLED_AGENTS : "")
+    (policyUnset ? "*" : String(env.AI_DISABLED_AGENTS))
       .split(",")
       .map((id) => id.trim())
-      .filter((id) => Object.prototype.hasOwnProperty.call(AGENTS, id)),
+      .filter((id) => id === "*" || Object.prototype.hasOwnProperty.call(AGENTS, id)),
   );
 
   const providerAllowed = Boolean(providerConfig);
@@ -945,9 +957,25 @@ class AvenorisAIEngine {
 }
 
 function runtimeStatus(config, env = {}) {
-  const providerReady = Boolean(
-    config.providerAllowed && config.providerConfigured && config.modelAllowed,
+  /* The legacy status shape predates the provider registry. For a registry-only
+     provider such as Claude, report the chain's real readiness so this endpoint
+     does not claim the provider variable is missing. The tenant-less legacy
+     execution path stays disabled for it. */
+  const chain = resolveProviderChain(env);
+  const registryOnlyProvider = !Object.prototype.hasOwnProperty.call(
+    PROVIDERS,
+    config.provider,
   );
+  const chainEntry =
+    registryOnlyProvider && chain.primary?.id === config.provider ? chain.primary : null;
+  const policy = chain.disabledAgents;
+  const allAgentsDisabled = policy.includes("*");
+  const providerConfigured = chainEntry
+    ? Boolean(chainEntry.credentials?.ready)
+    : config.providerConfigured;
+  const modelAllowed = chainEntry ? Boolean(chainEntry.modelAllowed) : config.modelAllowed;
+  const providerAllowed = chainEntry ? true : config.providerAllowed;
+  const providerReady = Boolean(providerAllowed && providerConfigured && modelAllowed);
   const sessionRuntimeReady = providerReady && Boolean(env.DB);
   const browserExecutionReason = !providerReady
     ? "provider-not-configured"
@@ -958,14 +986,14 @@ function runtimeStatus(config, env = {}) {
     ok: true,
     runtime: {
       provider: config.provider,
-      providerLabel: config.providerLabel,
-      model: config.model,
-      providerConfigured: config.providerConfigured,
-      credentialSource: config.credentialSource,
-      freeTier: config.freeTier,
+      providerLabel: chainEntry?.label || config.providerLabel,
+      model: chainEntry?.model || config.model,
+      providerConfigured,
+      credentialSource: chainEntry?.credentials?.source || config.credentialSource,
+      freeTier: chainEntry?.freeTier || config.freeTier,
       operatorAuthConfigured: config.operatorAuthConfigured,
-      legacyExecutionEnabled: config.legacyAiEnabled,
-      runtimeReady: config.runtimeReady,
+      legacyExecutionEnabled: chainEntry ? false : config.legacyAiEnabled,
+      runtimeReady: chainEntry ? false : config.runtimeReady,
       sessionRuntimeReady,
       browserReady: sessionRuntimeReady,
       browserSessionAuthConfigured: true,
@@ -974,17 +1002,17 @@ function runtimeStatus(config, env = {}) {
       executionMode: sessionRuntimeReady ? "session-scoped" : "disabled",
       authMode: "session+operator-bearer",
       configGaps: {
-        provider: !config.providerConfigured,
-        model: !config.modelAllowed,
+        provider: !providerConfigured,
+        model: !modelAllowed,
         operator: !config.operatorAuthConfigured,
         browserSession: false,
       },
-      missing: config.missing,
+      missing: chainEntry ? chainEntry.missing : config.missing,
       agents: Object.values(AGENTS).map((agent) => ({
         id: agent.id,
         name: agent.name,
         role: agent.role,
-        enabled: agent.enabled && !config.disabledAgents.has(agent.id),
+        enabled: agent.enabled && !allAgentsDisabled && !policy.includes(agent.id),
         capabilities: agent.capabilities,
         permissions: agent.permissions,
         allowedTools: agent.allowedTools,
@@ -1086,7 +1114,7 @@ async function handleExecute(request, env) {
   }
 
   const agent = AGENTS[body.agentId];
-  if (!agent.enabled || config.disabledAgents.has(agent.id)) {
+  if (!agent.enabled || config.disabledAgents.has("*") || config.disabledAgents.has(agent.id)) {
     throw new AiEngineError(
       "AGENT_DISABLED",
       "This agent is disabled by server policy.",
@@ -1172,44 +1200,58 @@ function checkTenantAiRateLimit(clientKey) {
 }
 
 function publicAgentCatalog(env) {
-  const config = readConfig(env);
+  const policy = resolveProviderChain(env).disabledAgents;
+  const allDisabled = policy.includes("*");
   return Object.values(AGENTS).map((agent) => ({
     id: agent.id,
     name: agent.name,
     role: agent.role,
-    enabled: agent.enabled && !config.disabledAgents.has(agent.id),
+    enabled: agent.enabled && !allDisabled && !policy.includes(agent.id),
     capabilities: agent.capabilities,
     permissions: agent.permissions,
     allowedTools: agent.allowedTools,
-    policyDisabled: config.disabledAgents.has(agent.id),
+    policyDisabled: allDisabled || policy.includes(agent.id),
   }));
 }
 
 function businessAiStatus(env) {
-  const config = readConfig(env);
-  const configured = Boolean(config.providerAllowed && config.providerConfigured && config.modelAllowed);
+  /* The provider chain is the single source of truth for readiness. The legacy
+     provider map below is kept only for the opt-in operator endpoint. */
   const chain = resolveProviderChain(env);
+  const primary = chain.primary;
+  const active = chain.usable[0] || null;
+  const configured = Boolean(active);
   return {
     configured,
-    provider: config.provider,
-    providerLabel: config.providerLabel,
+    provider: active?.id || chain.requested,
+    providerLabel: active?.label || primary?.label || chain.requested,
     chain: chain.chain.map((entry) => ({
       id: entry.id,
       label: entry.label,
       ready: entry.ready,
       model: entry.model,
+      models: entry.models || [],
       missing: entry.missing,
+      billing: entry.billing,
+      paidBlocked: Boolean(entry.paidBlocked),
     })),
     fallbackActive: chain.fallbackActive,
-    model: config.model,
-    providerConfigured: config.providerConfigured,
-    credentialSource: config.credentialSource,
-    freeTier: config.freeTier,
-    modelAllowed: config.modelAllowed,
+    model: active?.model || primary?.model || "",
+    providerConfigured: Boolean(active?.credentials?.ready || primary?.credentials?.ready),
+    credentialSource: active?.credentials?.source || primary?.credentials?.source || null,
+    freeTier: active?.freeTier || primary?.freeTier || "",
+    modelAllowed: Boolean(active?.modelAllowed || primary?.modelAllowed),
+    paidApprovalRequired: chain.paidApprovalRequired,
+    paidAllowed: chain.paidAllowed,
+    blockedProviders: chain.blockedProviders,
     executionMode: configured ? "session-scoped" : "disabled",
     reason: configured
-      ? "Business-scoped execution is ready. Approval gates still apply."
-      : "Server-side provider credentials and an allowlisted model are required.",
+      ? chain.fallbackActive
+        ? "A free provider is active. A paid provider stays blocked until you approve one run."
+        : "Business-scoped execution is ready. Approval gates still apply."
+      : chain.paidApprovalRequired
+        ? "A paid provider is configured but blocked. Approve one paid run, or add a free provider."
+        : "Server-side provider credentials and an allowlisted model are required.",
   };
 }
 
@@ -1241,11 +1283,50 @@ function registerConfiguredProvider(engine, config, env) {
 async function executeBusinessAi(input, env) {
   const requestId = crypto.randomUUID();
   const startedAt = Date.now();
-  const { resolved, runtime } = createProviderRuntime({ env });
-  const requestedProvider = resolved.primary?.id || resolved.requested;
-  const requestedModel = resolved.primary?.model || "";
+  /* A paid provider is never selected implicitly. The owner can approve one
+     run; that approval is stored, single-use and short-lived. A lookup failure
+     fails closed to the free chain. */
+  let paidApprovalId = null;
+  if (input?.business?.id && env?.DB) {
+    const approval = await new PlatformStore(env.DB)
+      .first(
+        `SELECT id FROM paid_ai_approvals
+          WHERE business_id = ? AND used_at IS NULL AND expires_at > ?
+          ORDER BY created_at DESC LIMIT 1`,
+        input.business.id,
+        new Date().toISOString(),
+      )
+      .catch(() => null);
+    paidApprovalId = approval?.id || null;
+  }
+  const { resolved, runtime } = createProviderRuntime({
+    env,
+    allowPaid: Boolean(paidApprovalId),
+  });
+  const activeProvider = resolved.usable[0] || null;
+  const requestedProvider = activeProvider?.id || resolved.primary?.id || resolved.requested;
+  const requestedModel = activeProvider?.model || resolved.primary?.model || "";
 
   if (!resolved.configured) {
+    const blocked = resolved.chain.find((entry) => entry.paidBlocked) || null;
+    if (blocked) {
+      return {
+        ok: false,
+        httpStatus: 402,
+        code: "PAID_AI_APPROVAL_REQUIRED",
+        message: `This task needs ${blocked.label}. Approve one paid run, or add a free provider.`,
+        retryable: false,
+        provider: blocked.id,
+        model: blocked.model,
+        approval: {
+          required: true,
+          provider: blocked.id,
+          providerLabel: blocked.label,
+          choices: ["Approve one Claude run", "Continue with a free provider"],
+        },
+        latencyMs: 0,
+      };
+    }
     return {
       ok: false,
       httpStatus: 503,
@@ -1258,7 +1339,7 @@ async function executeBusinessAi(input, env) {
       latencyMs: 0,
     };
   }
-  if (!resolved.primary?.modelAllowed) {
+  if (resolved.usable.length && !resolved.usable[0]?.modelAllowed) {
     return {
       ok: false,
       httpStatus: 503,
@@ -1271,7 +1352,30 @@ async function executeBusinessAi(input, env) {
     };
   }
   const agentKey = typeof input?.agent?.key === "string" ? input.agent.key : "";
-  if (!Object.prototype.hasOwnProperty.call(AGENTS, agentKey)) {
+  /* `customAgent` is built server-side from a stored agent profile. It is never
+     accepted from the browser: tenant routes construct it from D1 and pass it
+     only inside this trusted input object. */
+  let customAgent =
+    input?.customAgent && typeof input.customAgent === "object" &&
+    typeof input.customAgent.systemPrompt === "string"
+      ? {
+          id: agentKey,
+          name: String(input.customAgent.name || "Avenoris agent").slice(0, 80),
+          role: String(input.customAgent.role || "Specialist").slice(0, 120),
+          systemPrompt: String(input.customAgent.systemPrompt).slice(0, 6000),
+          approvalTriggers: Array.isArray(input.customAgent.approvalTriggers)
+            ? input.customAgent.approvalTriggers
+                .filter((trigger) => typeof trigger === "string")
+                .slice(0, 40)
+            : [],
+          allowedTools: Array.isArray(input.customAgent.allowedTools)
+            ? input.customAgent.allowedTools.filter((tool) => typeof tool === "string").slice(0, 24)
+            : [],
+          config: { ...DEFAULT_AGENT_CONFIG },
+        }
+      : null;
+  const knownAgentKey = Object.prototype.hasOwnProperty.call(AGENTS, agentKey);
+  if (!knownAgentKey && !customAgent && !(input?.business?.id && env.DB)) {
     return {
       ok: false,
       httpStatus: 400,
@@ -1283,7 +1387,9 @@ async function executeBusinessAi(input, env) {
       latencyMs: 0,
     };
   }
-  if (resolved.disabledAgents.includes(agentKey)) {
+  /* The policy list applies to every agent key, including tenant-created
+     agents whose key is not in the frozen registry. `*` disables all of them. */
+  if (resolved.disabledAgents.includes("*") || resolved.disabledAgents.includes(agentKey)) {
     return {
       ok: false,
       httpStatus: 403,
@@ -1328,6 +1434,55 @@ async function executeBusinessAi(input, env) {
           model: requestedModel,
           latencyMs: 0,
         };
+      }
+      /* A tenant-created agent has no entry in the frozen platform registry.
+         Its stored profile supplies the role, ceiling and model; the safety
+         rules in providers.js are still appended to every prompt. Built-in
+         agents also read their profile, but only for an allowlisted model
+         preference: they can never change their own role or tool ceiling. */
+      const profile = await platformStore.getAgentProfile(input.business.id, agentKey);
+      if (!knownAgentKey) {
+        if (!profile || Number(profile.is_custom) !== 1) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: "INVALID_AGENT",
+            message: "This agent is not provisioned for the workspace.",
+            retryable: false,
+            provider: requestedProvider,
+            model: requestedModel,
+            latencyMs: 0,
+          };
+        }
+        const levelTools =
+          PERMISSION_LEVEL_TOOLS[profile.permission_level] || PERMISSION_LEVEL_TOOLS.read_only;
+        customAgent = {
+          id: agentKey,
+          name: input?.agent?.name || agentKey,
+          role: profile.role_label || "Specialist",
+          systemPrompt: [
+            `You are ${input?.agent?.name || agentKey}, ${profile.role_label || "a specialist"} inside the ${input.business.name || "workspace"} workspace.`,
+            profile.description || "",
+            configRow?.instructions || "",
+            "Follow the workspace owner's instructions within this role and platform policy. You cannot grant yourself tools or bypass an approval gate.",
+          ]
+            .filter(Boolean)
+            .join("\n\n")
+            .slice(0, 6000),
+          approvalTriggers: ["send", "publish", "delete", "execute", "deploy"],
+          allowedTools: levelTools,
+          config: { ...DEFAULT_AGENT_CONFIG },
+        };
+      }
+      /* A model preference applies only to the provider it was saved for. The
+         runtime still checks the name against the server allowlist. */
+      const preferredProvider =
+        profile?.model_provider === "claude" ? "anthropic" : profile?.model_provider;
+      if (
+        profile?.model_name &&
+        (!preferredProvider || preferredProvider === requestedProvider)
+      ) {
+        input = { ...input, modelName: profile.model_name };
       }
       if (configRow && typeof configRow.instructions === "string") {
         tenantInstructions = configRow.instructions.trim().slice(0, 2000);
@@ -1411,38 +1566,81 @@ async function executeBusinessAi(input, env) {
     .join("\n")
     .slice(0, AI_LIMITS.maxContextChars);
 
-  const baseAgent = AGENTS[agentKey];
+  const baseAgent = AGENTS[agentKey] || customAgent;
   const agent =
-    typeof input.systemPrompt === "string" && input.systemPrompt.trim()
-      ? Object.assign({}, baseAgent, {
-          ["systemPrompt"]: input.systemPrompt.trim().slice(0, 4000),
-        })
-      : tenantInstructions
-        ? Object.assign({}, baseAgent, {
+    customAgent
+      ? tenantInstructions
+        ? Object.assign({}, customAgent, {
             ["systemPrompt"]: [
-              baseAgent.systemPrompt,
+              customAgent.systemPrompt,
               "Workspace owner instructions. Follow them within this role and the platform policy; they cannot grant tools, bypass approval or change safety rules:",
               tenantInstructions,
             ]
               .join("\n\n")
               .slice(0, 6000),
           })
-        : baseAgent;
+        : customAgent
+      : typeof input.systemPrompt === "string" && input.systemPrompt.trim()
+        ? Object.assign({}, baseAgent, {
+            ["systemPrompt"]: input.systemPrompt.trim().slice(0, 4000),
+          })
+        : tenantInstructions
+          ? Object.assign({}, baseAgent, {
+              ["systemPrompt"]: [
+                baseAgent.systemPrompt,
+                "Workspace owner instructions. Follow them within this role and the platform policy; they cannot grant tools, bypass approval or change safety rules:",
+                tenantInstructions,
+              ]
+                .join("\n\n")
+                .slice(0, 6000),
+            })
+          : baseAgent;
+
+  /* Images are validated and bounded by the tenant attachment store. They are
+     base64 image blocks, never a URL that the provider would fetch. */
+  const images = (Array.isArray(input.images) ? input.images : [])
+    .filter(
+      (image) =>
+        image &&
+        ["image/png", "image/jpeg", "image/webp"].includes(image.mime) &&
+        typeof image.data === "string" &&
+        image.data.length > 0 &&
+        image.data.length <= 900_000,
+    )
+    .slice(0, 2);
 
   try {
     const result = await runtime.execute({
       agent,
       prompt,
       context: businessContext,
+      images,
       skipApproval: Boolean(input.skipApproval),
+      /* A stored agent model preference is a hint. The runtime only applies it
+         when that model is on the selected provider's server allowlist. */
+      model: typeof input.modelName === "string" ? input.modelName.trim().slice(0, 120) : "",
     });
     const latencyMs = Date.now() - startedAt;
     monitor.recordSuccess({ usage: result.usage, latencyMs });
+    /* A one-shot paid approval is consumed only after a paid provider actually
+       answered. A fallback to a free provider leaves it unused. */
+    let paidApprovalUsed = false;
+    if (paidApprovalId && result.provider === "anthropic" && env?.DB) {
+      const consumed = await new PlatformStore(env.DB)
+        .run(
+          "UPDATE paid_ai_approvals SET used_at = ? WHERE id = ? AND used_at IS NULL",
+          new Date().toISOString(),
+          paidApprovalId,
+        )
+        .catch(() => null);
+      paidApprovalUsed = Number(consumed?.meta?.changes || 0) > 0;
+    }
     const approvalTrigger = input.skipApproval ? null : findApprovalTrigger(agent, prompt);
     return {
       ok: true,
       requestId,
       provider: result.provider,
+      paidApprovalUsed,
       providerLabel: result.providerLabel,
       model: result.model,
       status: approvalTrigger ? "needs_approval" : "completed",
@@ -1610,16 +1808,25 @@ function serviceDescriptor() {
   };
 }
 
-function handleServiceRequest(request, env) {
+async function handleServiceRequest(request, env) {
   const url = new URL(request.url);
   if (request.method !== "GET") return null;
-  if (url.pathname === "/api/health" || url.pathname === "/") {
+  if (url.pathname === "/") return surfaceRedirect("/os/");
+  if (url.pathname === "/api/health") {
+    /* `?ai=probe` runs the free model-list check once and caches it. Without the
+       flag health only reports the cached state, so it never blocks on a call. */
+    const probe = url.searchParams.get("ai") === "probe";
     return jsonResponse({
       ...serviceDescriptor(),
       checkedAt: new Date().toISOString(),
       runtime: {
-        ai: businessAiStatus(env),
+        ai: {
+          ...businessAiStatus(env),
+          credential: await aiCredentialStatus(env, { probe }),
+        },
         database: env?.DB ? "configured" : "missing",
+        schema: schemaStatus(env?.DB),
+        n8n: await n8nRuntimeStatus(env),
         frontend: "same-origin",
       },
     });
@@ -1637,18 +1844,61 @@ export default {
       limit: 10,
       executeBusinessAi: (input) => executeBusinessAi(input, env),
     }).catch(() => {});
-    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
-    else await task;
+    /* Automation schedules run from the server cron, not from an open tab.
+       When the host never invokes scheduled(), the owner tick route is the
+       documented fallback and the UI shows the missing heartbeat. */
+    const automations = tickAutomations({
+      platformStore,
+      env,
+      now: new Date().toISOString(),
+    }).catch((error) => {
+      console.error("[automations]", error?.message || String(error));
+    });
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.all([task, automations]));
+    else await Promise.all([task, automations]);
   },
 
   async fetch(request, env, ctx) {
+    const response = await this.handle(request, env, ctx);
+    /* An allowed panel origin can read the JSON reply, including the error that
+       explains why a save failed. Other origins get no CORS grant. */
+    return withCors(request, env, response);
+  },
+
+  async handle(request, env, ctx) {
+    const requestUrl = new URL(request.url);
+    /* A panel on another origin asks permission before it sends a JSON POST.
+       Answer it here: no session, no database and no rate limit. */
+    if (request.method === "OPTIONS" && requestUrl.pathname.startsWith("/api/")) {
+      return corsPreflight(request, env);
+    }
+    if (env?.DB && requestUrl.pathname.startsWith("/api/")) {
+      try {
+        await ensureSchema(env.DB);
+      } catch (error) {
+        console.error("[schema]", error?.stack || error?.message || String(error));
+        return jsonResponse(
+          {
+            ok: false,
+            error: {
+              code: "DATABASE_SCHEMA_FAILED",
+              message: "The database schema could not be prepared.",
+              detail: String(error?.message || error).slice(0, 180),
+            },
+          },
+          500,
+        );
+      }
+      env = await hydrateOwnerSecrets(env);
+    }
+
     const platformResponse = await handlePlatformPublicRequest(request, env);
     if (platformResponse) return platformResponse;
 
     const surfaceResponse = await handleSurfaceRequest(request, env);
     if (surfaceResponse) return surfaceResponse;
 
-    const serviceResponse = handleServiceRequest(request, env);
+    const serviceResponse = await handleServiceRequest(request, env);
     if (serviceResponse) return serviceResponse;
 
     const tenantResponse = await handleTenantRequest(request, env, {
@@ -1664,6 +1914,18 @@ export default {
 
     const aiResponse = await handleAiRequest(request, env);
     if (aiResponse) return aiResponse;
+
+    /* Static assets are uploaded from the manifest. The Worker owns the API
+       and private gates; every other GET is served by the asset binding so the
+       owner client can load on the same origin. */
+    if (
+      env?.ASSETS &&
+      (request.method === "GET" || request.method === "HEAD") &&
+      !requestUrl.pathname.startsWith("/api/")
+    ) {
+      const assetResponse = await env.ASSETS.fetch(request);
+      if (assetResponse.status !== 404) return assetResponse;
+    }
 
     return jsonResponse(
       {

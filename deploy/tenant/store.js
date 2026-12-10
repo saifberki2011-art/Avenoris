@@ -1475,6 +1475,18 @@ export class TenantStore {
     );
   }
 
+  // A post-decision external failure must be visible on the task itself, not
+  // only in the n8n operation row. Approval metadata is preserved.
+  async setTaskStatus({ id, businessId, status, now }) {
+    await this.run(
+      "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND business_id = ?",
+      status,
+      now,
+      id,
+      businessId,
+    );
+  }
+
   // Claim a decision exactly once. The status guard is the concurrency boundary:
   // a double click or two operators can never both resume a paid workflow step.
   async claimTaskDecision({ id, businessId, status, output, approval, now }) {

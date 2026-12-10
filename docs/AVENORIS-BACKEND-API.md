@@ -84,13 +84,14 @@ in the response.
 ### Origin
 
 Mutations must carry an `Origin` header exactly equal to the server's
-`APP_ORIGIN`. Browser requests from another origin are rejected with
-`ORIGIN_REJECTED` (403).
+`APP_ORIGIN`, or to one entry in `CORS_ALLOWED_ORIGINS`. Other origins are
+rejected with `ORIGIN_REJECTED` (403).
 
-The current backend does not advertise CORS. The new frontend should be served
-from the same site/origin as the API, or behind a reverse proxy that preserves
-one public origin. A separate origin requires a deliberate, reviewed auth/CORS
-change; do not weaken origin checks to make integration easier.
+A browser panel on an allowed origin gets a CORS preflight answer (204) and
+readable JSON replies, including errors. A preflight from any other origin gets
+403 and no CORS grant. The allowlist is exact, never `*`, because the session
+cookie is sent with credentials. Serve the panel from the same origin as the
+API when you can.
 
 ### Content type and limits
 
@@ -216,9 +217,22 @@ membership. All tenant queries include the server-derived `business_id`.
 | POST | `/api/business/team` | session + CSRF | `team.manage` / owner |
 | PATCH | `/api/business/settings` | session + CSRF | `settings.manage` / owner |
 | GET | `/api/business/agents` | session | `agents.read` |
+| POST | `/api/business/agents` | session + CSRF | business owner |
+| PATCH | `/api/business/agents/:key` | session + CSRF | business owner |
+| DELETE | `/api/business/agents/:key` | session + CSRF | business owner; exact name |
+| POST | `/api/business/agents/:key/pause` | session + CSRF | business owner |
+| POST | `/api/business/agents/:key/resume` | session + CSRF | business owner |
+| POST | `/api/business/agents/switch` | session + CSRF | business owner |
+| POST | `/api/business/agents/:key/tasks` | session + CSRF | owner + `ai.execute` |
+| GET | `/api/business/agent-center` | session | `agents.read` |
+| GET | `/api/business/agent-events` | session | `agents.read` |
+| POST | `/api/business/assistant` | session + CSRF | owner + `ai.execute` |
+| GET | `/api/business/assistant/history` | session | `tasks.read` |
 | GET | `/api/business/bot-city` | session | `agents.read` |
 | GET | `/api/business/tasks` | session | `tasks.read` |
 | POST | `/api/business/tasks/:id/decision` | session + CSRF | business owner |
+| POST | `/api/business/tasks/:id/cancel` | session + CSRF | business owner |
+| POST | `/api/business/tasks/:id/retry` | session + CSRF | owner + `ai.execute` |
 | GET | `/api/business/activity` | session | `activity.read` |
 | GET | `/api/business/ai/status` | session | `usage.read` |
 | POST | `/api/business/ai/execute` | session + CSRF | `ai.execute` |
@@ -785,6 +799,49 @@ This raw registry shows the stored `enabled` value; server policy from
 `AI_DISABLED_AGENTS` is reflected separately by Bot City's effective `enabled`,
 `storedEnabled` and `policyDisabled` fields.
 
+### Agent Center
+
+`GET /api/business/agent-center` returns the tenant roster with stored profiles,
+task counters and recent execution events. It is a projection of database rows;
+it does not invent activity.
+
+- `POST /api/business/agents` creates a custom agent. The server generates the
+  key, enforces the plan limit (24 agents, 12 custom) and stores the new agent
+  paused until the owner calls `/resume`.
+- `PATCH /api/business/agents/:key` updates the display name, role,
+  description, instructions, permission level, daily limit and model choice.
+- `POST /api/business/agents/switch` with `{"enabled": true|false}` switches the
+  whole workforce. It writes the same `agents.enabled` and
+  `agent_configs.enabled` flags the executor reads, never touches a platform
+  pause, and writes one audit row plus one agent event per changed agent. A
+  body without a boolean `enabled` is rejected with `INVALID_SWITCH`.
+- `POST /api/business/agents/:key/pause` and `/resume` change the tenant pause.
+- `DELETE /api/business/agents/:key` removes only a custom agent, and only when
+  the body `confirmName` equals the stored name. Execution history is kept; the
+  agent's current daily quota row is removed with it.
+- `POST /api/business/agents/:key/tasks` starts a real task. It requires an
+  active agent, a configured provider and `ai.execute`. Without a provider the
+  route fails closed and spends nothing.
+- `GET /api/business/agent-events?since=...` is the live feed. `since` is the
+  opaque `nextCursor` from the previous page; pass it unchanged to get only
+  newer events, including events written in the same millisecond.
+- `POST /api/business/tasks/:id/cancel` records a cancellation request. A
+  provider call stops at the next execution boundary.
+- `POST /api/business/tasks/:id/retry` starts a new attempt for a failed agent
+  task. It keeps the retry lineage and never retries an n8n approval task.
+
+Every create, update, pause, resume and delete is audited. System prompts and
+provider request bodies are never returned.
+
+### Assistant
+
+`POST /api/business/assistant` accepts `{ "instruction": "..." }`. The server
+classifies the instruction and either answers directly, starts one agent task,
+or starts an orchestration. It stores the real user message and the real result.
+A provider failure is stored as an error message; it is never replaced with an
+invented answer. `GET /api/business/assistant/history` returns the stored
+conversation.
+
 ### `GET /api/business/bot-city`
 
 Permission: `agents.read`. A read-only, tenant-scoped projection designed for a
@@ -895,21 +952,22 @@ These are real backend limitations. Do not fabricate them in the frontend:
 
 - **Task progress is not measured.** There is no percentage, step count or
   progress column. `fieldAvailability.taskProgress` is `false`.
-- **Per-agent activity events are not stored.** `activities` has `business_id`
-  and `detail` but no `agent_id`. `recentActivity[].agentId` is always `null`.
+- **Bot City's `recentActivity` has no per-agent attribution.** `activities` has
+  `business_id` and `detail` but no `agent_id`, so `recentActivity[].agentId` is
+  always `null`. The Agent Center separately reads append-only `agent_events`
+  rows, which do carry an agent key and task id.
 - **No movement, conversations, voice, mood or simulation state exists.** The
   backend must not fake them.
 - **No availability schedule/shift table exists.** `available` only reflects
   effective stored/policy enablement.
-- **Agent configuration is a separate tenant surface.**
-  `GET/PUT /api/business/agents/:key` reads or updates tenant instructions, a
-  tool subset and the tenant enable flag; see
-  [`PLATFORM-API.md`](./PLATFORM-API.md). Bot City itself stays read-only, a
-  platform pause overrides a tenant enable, and an agent's role/capabilities
-  cannot be edited.
-- **No manual task-creation or task-detail endpoint exists.** Tasks are created
-  through AI execution; the list and approval decision are the available
-  endpoints.
+- **Agent configuration is a separate tenant surface.** The Agent Center routes
+  create, edit, pause and delete tenant agents and enforce a server-side
+  permission ceiling. Bot City itself stays read-only and a platform pause
+  overrides a tenant enable.
+- **Manual task creation exists through an agent.** Use
+  `POST /api/business/agents/:key/tasks`; it requires an active agent and a
+  configured provider. Use `GET /api/business/tasks/:id` for the stored task,
+  timeline, cancellation and retry detail.
 - **No live streaming endpoint exists.** Poll the read endpoints or add a
   reviewed realtime transport later; do not poll aggressively.
 - **History and failure counts use the 100-task window.** They are not all-time
@@ -1549,9 +1607,11 @@ workspace's Sites list, so publication from here is not possible. See
   export and account management are documented separately in
   [`PLATFORM-API.md`](./PLATFORM-API.md). They exist and are tested against
   mocks; live external services still require the owner's credentials.
-- There is no generic manual task-creation endpoint and no task-detail endpoint.
-  Tasks are created by AI execution; use the task list and decision route.
-- Tasks have no priority, progress percentage or per-agent activity events.
+- There is no generic task-creation endpoint that bypasses an agent. Tasks are
+  created through `POST /api/business/agents/:key/tasks` or AI execution. Task
+  detail is `GET /api/business/tasks/:id`.
+- Tasks have no priority or progress percentage. Per-agent execution events do
+  exist in `agent_events` and the Agent Center feed.
 - Bot City has no movement/conversation/runtime state by design.
 - Session cookies require HTTPS in production.
 - No remote D1 migration or deployment is performed by this repository task.

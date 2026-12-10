@@ -124,9 +124,16 @@ try {
   const rootResponse = await fetch(`${origin}/`);
   const rootHtml = await rootResponse.text();
   assert(rootResponse.status === 200, "root serves the public website");
+  /* The product is owner-only. The public page must not offer a customer
+     application form or a customer login, and it must point at the private
+     desk instead. */
   assert(
-    rootHtml.includes('id="apply-form"') && rootHtml.includes("/app/"),
-    "public website exposes the application form and customer login",
+    !rootHtml.includes('id="apply-form"') && !/customer login/i.test(rootHtml),
+    "public website exposes no customer application form or customer login",
+  );
+  assert(
+    rootHtml.includes("/os/") || /owner/i.test(rootHtml),
+    "public website points at the private owner desk",
   );
 } finally {
   child.kill();

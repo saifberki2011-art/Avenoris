@@ -22,6 +22,32 @@ export class IntegrationError extends Error {
 }
 
 export const INTEGRATION_CATALOG = Object.freeze({
+  /* Minimal read-only scopes for the first real automation test. They cannot
+     send mail or change a calendar event, so a mistake cannot touch the account. */
+  google_gmail_read: {
+    id: "google_gmail_read",
+    label: "Gmail (read only)",
+    category: "Email",
+    auth: "oauth2",
+    oauthApp: "google",
+    scopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+    capabilities: ["email.read"],
+    docsUrl: "https://developers.google.com/gmail/api/auth/scopes",
+    setup:
+      "Use the same Google OAuth app. Enable the Gmail API and add https://www.googleapis.com/auth/gmail.readonly to the consent screen. No send scope is requested here.",
+  },
+  google_calendar_read: {
+    id: "google_calendar_read",
+    label: "Google Calendar (read only)",
+    category: "Calendar",
+    auth: "oauth2",
+    oauthApp: "google",
+    scopes: ["https://www.googleapis.com/auth/calendar.readonly"],
+    capabilities: ["calendar.read"],
+    docsUrl: "https://developers.google.com/calendar/api/auth",
+    setup:
+      "Use the same Google OAuth app. Enable the Google Calendar API and add https://www.googleapis.com/auth/calendar.readonly to the consent screen. No write scope is requested here.",
+  },
   google_calendar: {
     id: "google_calendar",
     label: "Google Calendar",
@@ -791,32 +817,71 @@ export async function checkIntegrationHealth({
 
 export async function disconnectIntegration({
   platformStore,
+  env,
   businessId,
   provider,
   userId,
   now = new Date().toISOString(),
 }) {
   catalogEntry(provider);
+  /* Delete the local credential only after asking the provider to revoke it.
+     Revocation is best-effort but its real result is stored and returned, so a
+     connection is never described as revoked when Google did not confirm it. */
+  const revocation = { attempted: false, revoked: false, error: null };
+  if (String(provider).startsWith("google_") && env) {
+    const row = await platformStore.getIntegration(businessId, provider).catch(() => null);
+    let token = null;
+    if (row?.credentials_enc) {
+      try {
+        const credentials = openJson(env, row.credentials_enc);
+        token = credentials.refresh_token || credentials.access_token || null;
+      } catch {
+        token = null;
+      }
+    }
+    if (token) {
+      revocation.attempted = true;
+      try {
+        const response = await fetch("https://oauth2.googleapis.com/revoke", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ token }).toString(),
+          redirect: "manual",
+        });
+        await response.text().catch(() => "");
+        revocation.revoked = response.ok;
+        revocation.status = response.status;
+        if (!response.ok) revocation.error = `Google revocation returned HTTP ${response.status}.`;
+      } catch {
+        revocation.error = "Google revocation could not be reached.";
+      }
+    } else {
+      revocation.error = "No stored token was available to revoke at Google.";
+    }
+  }
   await platformStore.deleteIntegration(businessId, provider);
   await platformStore.addIntegrationEvent({
     businessId,
     provider,
     kind: "disconnected",
-    detail: "Credentials deleted and the connection closed.",
+    detail: revocation.revoked
+      ? "Google confirmed the token revocation and local credentials were deleted."
+      : `Local credentials were deleted. ${revocation.error || "The provider did not confirm a token revocation."}`,
     now,
   });
   if (userId) {
     await platformStore.run(
       `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
-       VALUES (?, ?, ?, 'integration.disconnected', 'integration', ?, '{}', ?)`,
+       VALUES (?, ?, ?, 'integration.disconnected', 'integration', ?, ?, ?)`,
       crypto.randomUUID(),
       userId,
       businessId,
       provider,
+      JSON.stringify({ revocationAttempted: revocation.attempted, revoked: revocation.revoked }),
       now,
     );
   }
-  return { provider, status: "not_connected" };
+  return { provider, status: "not_connected", revocation };
 }
 
 /* --------------------------------------------------------- provider actions */

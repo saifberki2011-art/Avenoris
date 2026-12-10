@@ -198,6 +198,14 @@ reviewed.
   unknown/unauthorized tool rejection, cancellation during an in-flight
   provider call, rejection and concurrent runs.
 - `bun run check:workflows` — 60 checks for workflow approvals, concurrency and durable recovery.
+- `bun run check:agents` — 112 mocked checks for Agent Center CRUD, paused
+  creation, exact-name deletion, atomic daily limits (including concurrent and
+  assistant paths), live-feed cursors, cancellation, retries, tenant isolation
+  and fail-closed policy.
+- `bun run check:n8n-api` — 69 mocked checks for n8n connection encryption,
+  immediate reads, pagination cursors, approval-gated writes, exact-name
+  deletion, task cancellation, one-time claims, failure recording and tenant
+  isolation.
 - `bun run check:n8n` — 177 static template checks.
 - `bun run check:acceptance` — 31 end-to-end checks for the business request
   (knowledge → reply approval → send → appointment approval → create → verify →

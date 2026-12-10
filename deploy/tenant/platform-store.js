@@ -1226,6 +1226,7 @@ export class PlatformStore {
       "n8n_connections",
       "n8n_workflows",
       "n8n_executions",
+      "n8n_operations",
       "tool_executions",
       "orchestrator_runs",
       "orchestrator_steps",
@@ -1237,6 +1238,10 @@ export class PlatformStore {
       "execution_leases",
       "workflow_runs",
       "workflow_run_steps",
+      "agent_events",
+      "agent_profiles",
+      "task_runtime",
+      "assistant_messages",
       "ai_usage",
       "audit_log",
       "background_jobs",
@@ -1263,6 +1268,11 @@ export class PlatformStore {
 
   async deleteBusinessCascade(businessId) {
     const statements = [
+      "DELETE FROM assistant_messages WHERE business_id = ?",
+      "DELETE FROM agent_events WHERE business_id = ?",
+      "DELETE FROM task_runtime WHERE business_id = ?",
+      "DELETE FROM agent_profiles WHERE business_id = ?",
+      "DELETE FROM n8n_operations WHERE business_id = ?",
       "DELETE FROM webhook_events WHERE business_id = ?",
       "DELETE FROM integration_events WHERE business_id = ?",
       "DELETE FROM n8n_executions WHERE business_id = ?",
@@ -1358,5 +1368,458 @@ export class PlatformStore {
 
   parseJson(value, fallback = {}) {
     return parseJson(value, fallback);
+  }
+
+  /* ------------------------------------------------------- agent center */
+
+  async listAgentProfiles(businessId) {
+    return this.all(
+      "SELECT * FROM agent_profiles WHERE business_id = ? ORDER BY created_at ASC",
+      businessId,
+    );
+  }
+
+  async getAgentProfile(businessId, agentKey) {
+    return this.first(
+      "SELECT * FROM agent_profiles WHERE business_id = ? AND agent_key = ? LIMIT 1",
+      businessId,
+      agentKey,
+    );
+  }
+
+  async upsertAgentProfile({
+    businessId,
+    agentKey,
+    description,
+    roleLabel,
+    permissionLevel,
+    modelProvider,
+    modelName,
+    dailyTaskLimit,
+    isCustom,
+    userId,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO agent_profiles
+         (business_id, agent_key, description, role_label, permission_level,
+          model_provider, model_name, daily_task_limit, is_custom, created_by,
+          created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(business_id, agent_key) DO UPDATE SET
+         description = excluded.description,
+         role_label = excluded.role_label,
+         permission_level = excluded.permission_level,
+         model_provider = excluded.model_provider,
+         model_name = excluded.model_name,
+         daily_task_limit = excluded.daily_task_limit,
+         is_custom = excluded.is_custom,
+         updated_at = excluded.updated_at`,
+      businessId,
+      agentKey,
+      description ?? "",
+      roleLabel ?? "",
+      permissionLevel ?? "read_only",
+      modelProvider || null,
+      modelName || null,
+      Number(dailyTaskLimit) || 0,
+      isCustom ? 1 : 0,
+      userId ?? null,
+      now,
+      now,
+    );
+    return this.getAgentProfile(businessId, agentKey);
+  }
+
+  async countAgentTasksToday(businessId, agentKey, sinceIso) {
+    const row = await this.first(
+      `SELECT COUNT(*) AS count FROM tasks
+        WHERE business_id = ? AND agent_id IN (
+          SELECT id FROM agents WHERE business_id = ? AND agent_key = ?
+        ) AND created_at >= ?`,
+      businessId,
+      businessId,
+      agentKey,
+      sinceIso,
+    );
+    return Number(row?.count || 0);
+  }
+
+  /* Atomic admission for a daily task limit. The insert and the conditional
+     conflict update are one statement, so two concurrent requests cannot both
+     pass a count-then-insert check. Returns false when the limit is reached. */
+  async claimAgentDailyTask({ businessId, agentKey, day, limit }) {
+    if (!(Number(limit) > 0)) return true;
+    const result = await this.run(
+      `INSERT INTO agent_daily_usage (business_id, agent_key, day, used_count)
+       VALUES (?, ?, ?, 1)
+       ON CONFLICT(business_id, agent_key, day) DO UPDATE SET
+         used_count = agent_daily_usage.used_count + 1
+       WHERE agent_daily_usage.used_count < ?`,
+      businessId,
+      agentKey,
+      day,
+      Number(limit),
+    );
+    return Number(result?.meta?.changes ?? 0) === 1;
+  }
+
+  /* A quota claim that is not followed by a stored task is returned. Provider
+     failures and user cancellations keep the claim because a task did exist. */
+  async releaseAgentDailyTask({ businessId, agentKey, day }) {
+    await this.run(
+      `UPDATE agent_daily_usage
+          SET used_count = MAX(used_count - 1, 0)
+        WHERE business_id = ? AND agent_key = ? AND day = ?`,
+      businessId,
+      agentKey,
+      day,
+    );
+  }
+
+  async recordAgentEvent({
+    businessId,
+    agentId = null,
+    agentKey,
+    taskId = null,
+    runKind = "task",
+    runId = null,
+    stage,
+    status = "info",
+    detail = "",
+    payload = {},
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO agent_events
+         (id, business_id, agent_id, agent_key, task_id, run_kind, run_id,
+          stage, status, detail, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      crypto.randomUUID(),
+      businessId,
+      agentId,
+      agentKey,
+      taskId,
+      runKind,
+      runId,
+      stage,
+      status,
+      String(detail || "").slice(0, 500),
+      JSON.stringify(payload || {}),
+      now,
+    );
+  }
+
+  async listAgentEvents(businessId, { limit = 100, since = "", agentKey = "" } = {}) {
+    const bounded = Math.min(Math.max(Number(limit) || 100, 1), 200);
+    /* A timestamp alone can lose events written in the same millisecond or
+       beyond a batch boundary. The cursor also carries SQLite rowid, which is
+       monotonic for inserts. A legacy timestamp-only cursor still works. */
+    const raw = String(since || "");
+    const splitAt = raw.lastIndexOf("|");
+    const cursorTime = splitAt > 0 ? raw.slice(0, splitAt) : raw;
+    const cursorSeq = splitAt > 0 ? Number(raw.slice(splitAt + 1)) || -1 : -1;
+    if (agentKey) {
+      return this.all(
+        `SELECT rowid AS event_seq, * FROM agent_events
+          WHERE business_id = ? AND agent_key = ?
+            AND (created_at > ? OR (created_at = ? AND rowid > ?))
+          ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+        businessId,
+        agentKey,
+        cursorTime,
+        cursorTime,
+        cursorSeq,
+        bounded,
+      );
+    }
+    return this.all(
+      `SELECT rowid AS event_seq, * FROM agent_events
+        WHERE business_id = ?
+          AND (created_at > ? OR (created_at = ? AND rowid > ?))
+        ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+      businessId,
+      cursorTime,
+      cursorTime,
+      cursorSeq,
+      bounded,
+    );
+  }
+
+  async listTaskEvents(businessId, taskId) {
+    return this.all(
+      `SELECT * FROM agent_events
+        WHERE business_id = ? AND task_id = ? ORDER BY created_at ASC LIMIT 200`,
+      businessId,
+      taskId,
+    );
+  }
+
+  async createTaskRuntime({
+    taskId,
+    businessId,
+    agentKey,
+    attempt = 1,
+    retryOf = null,
+    parentTaskId = null,
+    modelProvider = null,
+    modelName = null,
+    correlationId = null,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO task_runtime
+         (task_id, business_id, agent_key, attempt, retry_of, parent_task_id,
+          model_provider, model_name, correlation_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      taskId,
+      businessId,
+      agentKey,
+      attempt,
+      retryOf,
+      parentTaskId,
+      modelProvider,
+      modelName,
+      correlationId,
+      now,
+      now,
+    );
+    return this.getTaskRuntime(businessId, taskId);
+  }
+
+  async getTaskRuntime(businessId, taskId) {
+    return this.first(
+      "SELECT * FROM task_runtime WHERE business_id = ? AND task_id = ? LIMIT 1",
+      businessId,
+      taskId,
+    );
+  }
+
+  async markTaskRuntimeStarted(businessId, taskId, now) {
+    await this.run(
+      `UPDATE task_runtime SET started_at = COALESCE(started_at, ?), updated_at = ?
+        WHERE business_id = ? AND task_id = ?`,
+      now,
+      now,
+      businessId,
+      taskId,
+    );
+  }
+
+  async markTaskRuntimeFinished(businessId, taskId, now) {
+    await this.run(
+      `UPDATE task_runtime SET finished_at = ?, updated_at = ?
+        WHERE business_id = ? AND task_id = ?`,
+      now,
+      now,
+      businessId,
+      taskId,
+    );
+  }
+
+  async requestTaskCancel({ businessId, taskId, userId, now }) {
+    await this.run(
+      `UPDATE task_runtime
+          SET cancel_requested_at = COALESCE(cancel_requested_at, ?),
+              cancel_requested_by = COALESCE(cancel_requested_by, ?), updated_at = ?
+        WHERE business_id = ? AND task_id = ?`,
+      now,
+      userId,
+      now,
+      businessId,
+      taskId,
+    );
+    return this.getTaskRuntime(businessId, taskId);
+  }
+
+  async markTaskRuntimeCancelled(businessId, taskId, now) {
+    await this.run(
+      `UPDATE task_runtime
+          SET cancelled_at = ?, finished_at = COALESCE(finished_at, ?), updated_at = ?
+        WHERE business_id = ? AND task_id = ?`,
+      now,
+      now,
+      now,
+      businessId,
+      taskId,
+    );
+  }
+
+  /* -------------------------------------------------------- n8n operations */
+
+  async createN8nOperation({
+    id,
+    businessId,
+    kind,
+    remoteId,
+    input,
+    status,
+    approvalTaskId,
+    idempotencyKey,
+    userId,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO n8n_operations
+         (id, business_id, kind, remote_id, input_json, status, approval_task_id,
+          idempotency_key, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      businessId,
+      kind,
+      remoteId || null,
+      JSON.stringify(input || {}),
+      status,
+      approvalTaskId || null,
+      idempotencyKey || null,
+      userId ?? null,
+      now,
+      now,
+    );
+    return this.getN8nOperation(businessId, id);
+  }
+
+  async getN8nOperation(businessId, id) {
+    return this.first(
+      "SELECT * FROM n8n_operations WHERE business_id = ? AND id = ? LIMIT 1",
+      businessId,
+      id,
+    );
+  }
+
+  async getN8nOperationByApprovalTask(businessId, approvalTaskId) {
+    return this.first(
+      "SELECT * FROM n8n_operations WHERE business_id = ? AND approval_task_id = ? LIMIT 1",
+      businessId,
+      approvalTaskId,
+    );
+  }
+
+  async findN8nOperationByIdempotency(businessId, idempotencyKey) {
+    return this.first(
+      "SELECT * FROM n8n_operations WHERE business_id = ? AND idempotency_key = ? LIMIT 1",
+      businessId,
+      idempotencyKey,
+    );
+  }
+
+  async listN8nOperations(businessId, limit = 25) {
+    return this.all(
+      `SELECT * FROM n8n_operations WHERE business_id = ?
+        ORDER BY created_at DESC LIMIT ?`,
+      businessId,
+      Math.min(Math.max(Number(limit) || 25, 1), 100),
+    );
+  }
+
+  async updateN8nOperation({
+    businessId,
+    id,
+    status,
+    result,
+    error,
+    finishedAt,
+    now,
+  }) {
+    await this.run(
+      `UPDATE n8n_operations
+          SET status = ?, result_json = COALESCE(?, result_json),
+              error = ?, finished_at = COALESCE(?, finished_at), updated_at = ?
+        WHERE business_id = ? AND id = ?`,
+      status,
+      result === undefined ? null : JSON.stringify(result || {}),
+      error === undefined ? null : error,
+      finishedAt || null,
+      now,
+      businessId,
+      id,
+    );
+    return this.getN8nOperation(businessId, id);
+  }
+
+  /* The status guard is the concurrency boundary for an approved external
+     mutation. Two approvals, retries or workers can never both dispatch it. */
+  async claimN8nOperation({ businessId, id, now }) {
+    const result = await this.run(
+      `UPDATE n8n_operations SET status = 'running', updated_at = ?
+        WHERE business_id = ? AND id = ? AND status = 'pending_approval'`,
+      now,
+      businessId,
+      id,
+    );
+    return Number(result?.meta?.changes ?? 0) === 1;
+  }
+
+  /* ---------------------------------------------------- assistant history */
+
+  async addAssistantMessage({
+    id,
+    businessId,
+    userId,
+    role,
+    content,
+    mode = null,
+    agentKey = null,
+    taskId = null,
+    orchestrationId = null,
+    status = "completed",
+    errorCode = null,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO assistant_messages
+         (id, business_id, user_id, role, content, mode, agent_key, task_id,
+          orchestration_id, status, error_code, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      businessId,
+      userId ?? null,
+      role,
+      String(content || "").slice(0, 20000),
+      mode,
+      agentKey,
+      taskId,
+      orchestrationId,
+      status,
+      errorCode,
+      now,
+    );
+  }
+
+  async listAssistantMessages(businessId, limit = 40) {
+    const rows = await this.all(
+      `SELECT * FROM assistant_messages WHERE business_id = ?
+        ORDER BY created_at DESC LIMIT ?`,
+      businessId,
+      Math.min(Math.max(Number(limit) || 40, 1), 100),
+    );
+    return rows.reverse();
+  }
+
+  /* ------------------------------------------------------- owner secrets */
+
+  async getOwnerSecret(name) {
+    return this.first("SELECT * FROM owner_secrets WHERE name = ? LIMIT 1", name);
+  }
+
+  async upsertOwnerSecret({ name, secretEnc, userId, now }) {
+    await this.run(
+      `INSERT INTO owner_secrets (name, secret_enc, updated_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(name) DO UPDATE SET
+         secret_enc = excluded.secret_enc,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`,
+      name,
+      secretEnc,
+      userId ?? null,
+      now,
+      now,
+    );
+    return this.getOwnerSecret(name);
+  }
+
+  async deleteOwnerSecret(name) {
+    await this.run("DELETE FROM owner_secrets WHERE name = ?", name);
   }
 }

@@ -1,0 +1,53 @@
+{
+  "name": "Avenoris — report failed executions",
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "REPLACE_WITH_https://your-avenoris-host/api/webhooks/n8n/executions/CONNECTION_ID",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-avenoris-token",
+              "value": "REPLACE_WITH_THE_CONNECTION_WEBHOOK_SECRET"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ executionId: String($json.execution.id), workflowId: String($json.workflow.id), workflowName: $json.workflow.name, status: 'error', startedAt: $json.execution.startedAt || $now.toISO(), stoppedAt: $now.toISO(), error: $json.execution.error?.message || 'n8n reported a failed execution', final: true }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "name": "Report to Avenoris",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 0]
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Report to Avenoris",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

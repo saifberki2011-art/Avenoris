@@ -11,7 +11,7 @@ import {
 } from "./tenant/auth.js";
 
 const d1 = new LocalD1();
-for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_business_memory.sql", "0004_workflow_runs.sql", "0005_legacy_knowledge_permissions.sql", "0006_orchestrator.sql", "0007_platform.sql", "0008_agent_policy.sql", "0009_execution.sql"]) {
+for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_business_memory.sql", "0004_workflow_runs.sql", "0005_legacy_knowledge_permissions.sql", "0006_orchestrator.sql", "0007_platform.sql", "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql", "0011_agent_daily_usage.sql"]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }
 d1.exec("PRAGMA foreign_keys = ON");
@@ -23,6 +23,8 @@ const env = {
   APP_ORIGIN: appOrigin,
   CLOUDFLARE_ACCOUNT_ID: "fake-account",
   CLOUDFLARE_AI_TOKEN: "fake-provider-token",
+  // Tests explicitly opt in, like an owner who clears the policy.
+  AI_DISABLED_AGENTS: "",
 };
 
 // The tenant AI route is exercised against a fake provider. No request leaves
@@ -375,7 +377,10 @@ const aiA = await request("/api/business/ai/execute", {
   csrf: csrfA,
   body: { agentId: "research", prompt: "Draft a local market brief for the salon team." },
 });
-assert(aiA.response.status === 200, "business AI execution works through a session");
+assert(
+  aiA.response.status === 200,
+  `business AI execution works through a session (${aiA.response.status} ${JSON.stringify(aiA.payload).slice(0, 240)})`,
+);
 assert(aiA.payload.output === "Tenant-scoped research draft.", "AI output returns to the tenant");
 assert(aiA.payload.status === "completed", "non-sensitive AI work completes");
 

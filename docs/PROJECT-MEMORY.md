@@ -3,7 +3,7 @@
 This file is the durable product memory for Avenoris. Read it at the start of
 every session, together with `AGENTS.md`, before changing code.
 
-Last recorded: 2026-12-06.
+Last recorded: 2026-12-10.
 
 ## What Avenoris is
 
@@ -117,6 +117,36 @@ As of 2026-12-06, on branch `mission/avenoris-execution`:
 - The product still needs a simpler primary user journey and real live
   integrations before it can be called production-ready.
 - Nothing has been deployed or published for this mission.
+
+### Automation, push and provider policy (2026-12-10)
+
+- `automations`, `automation_runs` and `automation_scheduler` store real
+  definitions, claims, results, errors and the scheduler heartbeat. Migrations
+  `0015_automations_push.sql` and `0016_scheduler_source.sql` are additive.
+- Read-only Gmail/Calendar briefs are deterministic and free. Scheduled work
+  needs a server tick; the UI shows **None**, **Stale**, **Manual** or **Live**.
+  A manual tick is never reported as a live cron, and every tick records a
+  heartbeat even when nothing is due. The Sites manifest has no cron, so a
+  per-workspace scheduler key for a free external cron is documented in
+  `docs/AUTOMATIONS.md`.
+- Web Push uses a generated VAPID P-256 key pair, sealed private material,
+  `aes128gcm` payloads, stored subscriptions and an auditable delivery record.
+  Every delivery attempt, including `no_subscription`, `suppressed`, `partial`
+  and `failed`, is visible in Settings. A physical-device notification is not
+  yet verified.
+- Retry history uses the real `retry` trigger, repeated-failure pages escalate
+  at the third failure and then once per ten attempts, and a disconnected Google
+  connection marks the automation `needs_connection` before the next run.
+- Disconnect asks Google to revoke the OAuth token before deleting local
+  credentials. Calendar reads use the owner's local day (`CALENDAR_TIMEZONE`,
+  default `Europe/Amsterdam`). The Assistant refuses write-action automation
+  instructions instead of silently storing a read-only substitute.
+- Paid providers are excluded from the automatic chain. One 10-minute,
+  single-use approval allows a Claude run; `AI_ALLOW_PAID=true` is the explicit
+  standing override. Free providers are tried first.
+- Google read-only integrations use minimal scopes
+  (`gmail.readonly`, `calendar.readonly`). The full send/write entries remain
+  available for later, separately approved work.
 
 ## Source of truth
 
@@ -450,3 +480,155 @@ within safe boundaries. The system must be reliable enough for real customers.
 
 No fake demonstration. No dashboard that only looks good. A real product with a
 real backend, real data, real execution, real control and real results.
+
+---
+
+## 2026-12-10 — Agent City and the workforce switch
+
+- `POST /api/business/agents/switch` with `{ "enabled": boolean }` flips the
+  stored `agents.enabled` and `agent_configs.enabled` flags for every agent that
+  platform policy has not paused. The executor, the direct task route, assistant
+  delegation, the workflow runner and the orchestrator all read those flags, so
+  a switched-off workforce cannot run work from any surface.
+- One switch writes one audit row, one activity row and one stored agent event
+  per agent whose stored state changed. A platform pause is never cleared.
+- `/os/#bot-city` is now **Agent City**: an isometric SVG city with one building
+  per stored agent. A lamp is lit only by a stored `working` or `attention`
+  status. Selecting a building opens the real agent inspector. A roster below
+  the city switches single agents on or off.
+- The same workforce switch sits at the top of the Agent center page. It is a
+  large touch target for the future mobile dashboard.
+- Tested in the local dev server with a loopback mock provider: switch off, a
+  task is refused with `AGENT_DISABLED` and no provider call; switch on, a real
+  task is stored and shown in the city and the activity list. 127 Agent Center
+  assertions and the backend, platform, tenant and deploy checks pass.
+- Not deployed at the time of that entry. It was deployed later the same day;
+  see the next entry.
+
+## 2026-12-10 — Production deploy and the Claude transport fallback
+
+- Deployed the Agent City work, the workforce switch and the new failure
+  reporting to production at 10:56 UTC; the transport fallback at 10:59 UTC;
+  the removal of the rejected sampling field at 11:04 UTC. Site
+  `646e50d9-3d79-4794-82dc-11d51b3434e8`, environment
+  `73efc86d-4fc1-4dc5-863b-5dd8a2260402`, both operations `succeeded` and the
+  production environment is `published: true`.
+- The live chat failure showed only `Request failed (400)` because the assistant
+  error body kept its reason in `message` while the client read
+  `error.message`, and because every provider failure was mapped to 400. The
+  route now returns `error: { code, message }` and maps provider work to 502,
+  rate limits to 429, timeouts to 504 and configuration or auth to 503. Only an
+  invalid instruction is a client error.
+- The provider's own rejection text now travels to the operator: bounded to 300
+  characters, whitespace flattened, and key-shaped strings and bearer tokens
+  redacted. The Anthropic adapter reads the body of a rejected response.
+- The native Messages body no longer sends `temperature`: Claude Sonnet 5 and
+  the newer Claude models reject it, and that route has no translator. The
+  OpenAI-compatible route strips it. This was a real rejection risk, but not
+  the cause of the live failure (see the entry below).
+- A rejected native Messages request is retried twice, in this order: the
+  documented minimum body (`max_tokens` at the cap), then the
+  same gateway's OpenAI-compatible `/v1/chat/completions` route with the same
+  key and model. Only 400 and 422 trigger a retry; 401, 403, 404, 429 and 5xx
+  stop at once. Kunavo does not bill a 4xx, so a rejected attempt costs nothing.
+  The brain stays Claude on both routes.
+- `clampOutputTokens` makes every adapter send `max_tokens >= 1`, so a stored
+  config with 0 or a string cannot turn a request into a 400.
+- A failed assistant message is reloaded from history after the error, so the
+  reason stays on screen after the toast disappears.
+- Production checked over `/api/health` at 10:59 UTC: provider `anthropic`,
+  model `claude-sonnet-5`, credential `accepted`, `modelListed: true`.
+- Not yet verified: a signed-in message in the live chat. The workspace has no
+  production session, so the owner must send one message; the reply or the
+  failure text is now readable either way.
+## 2026-12-10 — The real chat failure: an unbound `fetch`
+
+- The live chat did not fail with a provider 400. It failed with
+  `AI_PROVIDER_UNREACHABLE`. Every adapter stored `fetch` and called it as
+  `this.fetchImpl(...)`, so the global receiver was lost. On Workers that call
+  throws, while the key check, which calls `fetch` directly, kept working.
+  Every adapter now wraps the fetch in `(url, init) => fetchImpl(url, init)`.
+- A transport failure now carries the caught error text, flattened, bounded to
+  200 characters and stripped of key-shaped strings, so the next failure names
+  its cause instead of only "could not be reached".
+- Production proof at 11:13 UTC: `POST /api/business/assistant` with the owner
+  session returned 200 and a real Claude answer from `claude-sonnet-5`. The
+  answer named the specialists from stored workspace data, not a mock.
+- The owner login was recovered with one temporary recovery route guarded by a
+  random token. That deployment changed the owner email to
+  `owner@avenoris.tech`, set a new password, revoked every session and wrote an
+  audit row. The route, its token and the handler were removed in the next
+  deploy; no credential is stored in this file.
+- No password belongs in this file. The owner received it in the chat.
+- 144 Agent Center assertions, 82 Claude configuration checks, the typecheck,
+  backend, platform and deploy checks pass. No real provider call was made from
+  this machine, so no credits were spent.
+
+## 2026-12-10 — 3D Agent City, installable app and agent control by chat
+
+- Agent City is now a real 3D scene in `deploy/os/city3d.js`, not an isometric
+  drawing. It has a perspective camera, orbit and zoom, back-face culling, a
+  depth sort, plinths, roofs, lit windows, lamps, figures, trees and a plaza.
+  A figure moves only while the stored status is `working`; a lamp is lit only
+  by `working` or `attention`; a paused building is dimmed. Labels appear only
+  for working, approval-waiting, selected or hovered agents; the roster is the
+  full key. Reduced motion and a lean quality mode are built in. The scene is
+  destroyed when the route changes.
+- `/os/` installs as a Progressive Web App: manifest with 192, 512 and maskable
+  icons, Apple touch icon, standalone display and the `/os/` scope. The service
+  worker `deploy/os/sw.js` caches only the interface. It never caches `/api/`,
+  a mutation or another origin. A navigation and application code ask the
+  network first, so a deployment is not hidden behind an old shell; a cached
+  shell is only the offline fallback. Settings shows iPhone and Windows install
+  steps and the browser prompt when it is available.
+- The chat accepts photos and files (later pass). Up to 3 per message, at most
+  2 photos. The browser compresses a photo to JPEG at 1200 px; the server checks
+  the magic bytes and sends it to Claude as a native base64 image block. Text,
+  Markdown, CSV, JSON and text-bearing PDFs are extracted and bounded; a scanned
+  PDF is refused honestly. Rows are tenant/user scoped in
+  `assistant_attachments` (migration 0014) and expire after two days. A photo
+  reaches both the classifier and a delegated specialist. The thread adds the
+  operator bubble and a waiting state at once, then appends the reply without a
+  full page reload.
+- The chat can now pause or resume one agent from a direct instruction. A
+  validated `control` plan goes through the same `setAgentPaused` function as
+  the interface, so stored flags, platform pause, audit, activity and agent
+  events are identical. A deterministic server gate also checks the operator's
+  own words: the instruction must name the agent and use an imperative pause or
+  resume verb. A question is refused with `CONTROL_NOT_EXPLICIT` even when the
+  classifier returns a control plan. The "already" answer reads both
+  `agents.enabled` and `agent_configs.enabled`, and a platform pause keeps its
+  409 status. The command context also carries failed tasks, approval waits,
+  agent status and the n8n connection state, so status questions use stored
+  data.
+- Migration `0013_assistant_control_mode.sql` rebuilds `assistant_messages` to
+  allow `control` and copies every row before the swap. Its statements run in
+  one D1 batch, so a failure rolls the rebuild back instead of leaving a
+  half-swapped table. Production kept its 10 stored messages after the deploy.
+- Settings has a change-password form for the existing `POST /api/auth/password`
+  endpoint. It verifies the current password, enforces 12–128 characters and
+  revokes other sessions. A forced change on first login is still not built.
+- n8n host checked from this machine: DNS `179.67.238.204` and IPv6, TLS valid,
+  `GET https://n8n.avenoris.tech/healthz` returned 200 in 0.59 s behind Caddy.
+  No authenticated API test was possible: no key is in this workspace. No
+  workflow was created, activated or executed.
+- Production deployed six times (PWA and 3D at 19:34 UTC, password form at
+  19:37 UTC, service-worker navigation fix at 19:39 UTC, audit fixes at
+  19:44 UTC, chat attachments at 20:11 UTC, attachment audit fixes at 20:15
+  UTC). Site `646e50d9-3d79-4794-82dc-11d51b3434e8`, environment
+  `73efc86d-4fc1-4dc5-863b-5dd8a2260402`, final operation
+  `0ea61555-88ec-4ea7-a85c-60486c15a54a`, `published: true` at 20:34:19 UTC.
+- Live verification: health 200 with `claude-sonnet-5`, 7 agents from bot-city,
+  agent center 200, 10 assistant messages preserved, manifest, worker, scene
+  and icons all 200. The browser signed in to production and rendered the 3D
+  city at 1440×900 and 390×844 without horizontal overflow. No assistant
+  message was sent, so no credits were spent.
+- `bun run check` exited 0 with 1,483 assertions across 15 suites; 60 of them
+  cover the PWA, the 3D scene and the composer, and 170 cover the Agent Center,
+  chat control, the guard and attachments. No real provider was called. Pinch
+  zoom is a real two-pointer gesture, not only a label.
+- Still open: no native Windows installer (no Rust toolchain or signing
+  certificate; the installable PWA is the working alternative), no iPhone
+  device test, no forced password change, no authenticated n8n call, and the
+  public root still serves the public website. The detailed report is
+  `docs/MISSION-2026-12-10.md`.

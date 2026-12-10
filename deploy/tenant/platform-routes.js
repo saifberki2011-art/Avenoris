@@ -19,7 +19,7 @@ import {
 } from "./auth.js";
 import { PlatformStore } from "./platform-store.js";
 import { processDocument, searchBusinessBrain, storeUpload } from "./documents.js";
-import { encryptionConfigured } from "./crypto.js";
+import { encryptionConfigured, sealJson } from "./crypto.js";
 import {
   INTEGRATION_CATALOG,
   beginOAuth,
@@ -32,6 +32,8 @@ import {
   listIntegrationConnections,
   providerCatalogView,
 } from "./integrations.js";
+import { checkAnthropicCredential } from "./providers.js";
+import { resetOwnerSecretCache } from "./owner-secrets.js";
 import {
   N8N_TEMPLATES,
   connectionView,
@@ -40,11 +42,13 @@ import {
   listN8nRemoteWorkflows,
   listN8nWorkflows,
   n8nDiagnostics,
+  probeN8nHost,
   queueN8nTrigger,
   receiveN8nWebhook,
   recheckN8nConnection,
   registerN8nWorkflow,
   saveN8nConnection,
+  serverN8nCredentials,
   updateN8nWorkflow,
 } from "./n8n.js";
 import {
@@ -55,6 +59,8 @@ import {
   listToolExecutions,
   toolCatalogView,
 } from "./tools.js";
+import { receiveN8nExecutionEvent } from "./n8n-sync.js";
+import { ingestVpsMetrics, verifyMetricsToken } from "./vps-metrics.js";
 import { businessMonitoring, ownerMonitoring } from "./monitor.js";
 import { runDueJobs } from "./jobs.js";
 import {
@@ -301,6 +307,90 @@ export async function handlePlatformTenantRequest(request, env, { store, context
 
     if (isOwner) {
       assertPlatformOwner(context.user);
+      if (path === "/api/owner/ai/credential") {
+        if (method === "GET") {
+          const row = await platformStore.getOwnerSecret("anthropic_api_key").catch(() => null);
+          return json({
+            ok: true,
+            configured: Boolean(row?.secret_enc),
+            baseUrl: env.ANTHROPIC_BASE_URL || null,
+            model: env.ANTHROPIC_MODEL || null,
+            updatedAt: row?.updated_at || null,
+            note: "The key is stored encrypted and is never returned. Saving it does not call the provider.",
+          });
+        }
+        if (method === "POST" || method === "PUT" || method === "DELETE") {
+          requireCsrf(request, context.session);
+          if (method === "DELETE") {
+            await platformStore.deleteOwnerSecret("anthropic_api_key");
+            resetOwnerSecretCache();
+            await store.audit({
+              actorUserId: context.user.id,
+              businessId: null,
+              action: "platform.ai_credential_deleted",
+              targetType: "owner_secret",
+              targetId: "anthropic_api_key",
+              metadata: {},
+              now: nowIso(),
+            });
+            return json({ ok: true, configured: false });
+          }
+          if (!encryptionConfigured(env)) {
+            throw new TenantError(
+              "ENCRYPTION_KEY_MISSING",
+              "INTEGRATION_ENCRYPTION_KEY is not configured on the server.",
+              503,
+            );
+          }
+          const body = await readJson(request, 8 * 1024);
+          const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+          if (apiKey.length < 10 || apiKey.length > 512) {
+            throw new TenantError(
+              "INVALID_CREDENTIAL",
+              "Enter a key of 10 to 512 characters.",
+              400,
+            );
+          }
+          const secretEnc = await sealJson(env, { apiKey });
+          const row = await platformStore.upsertOwnerSecret({
+            name: "anthropic_api_key",
+            secretEnc,
+            userId: context.user.id,
+            now: nowIso(),
+          });
+          resetOwnerSecretCache();
+          await store.audit({
+            actorUserId: context.user.id,
+            businessId: null,
+            action: "platform.ai_credential_saved",
+            targetType: "owner_secret",
+            targetId: "anthropic_api_key",
+            metadata: { provider: "anthropic" },
+            now: nowIso(),
+          });
+          return json({
+            ok: true,
+            configured: true,
+            updatedAt: row?.updated_at || null,
+            note: "Key stored encrypted. No provider request was made.",
+          }, 201);
+        }
+        return json(
+          { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use GET, POST or DELETE." } },
+          405,
+          { allow: "GET, POST, DELETE" },
+        );
+      }
+      if (path === "/api/owner/ai/credential/check" && method === "POST") {
+        requireCsrf(request, context.session);
+        /* Reads the provider's model list. That is metadata only: no message is
+           generated and no tokens are billed. */
+        return json({
+          ok: true,
+          ...(await checkAnthropicCredential(env)),
+          checkedAt: nowIso(),
+        });
+      }
       if (path === "/api/owner/monitoring" && method === "GET") {
         return json({ ok: true, monitoring: await ownerMonitoring({ platformStore }) });
       }
@@ -466,6 +556,7 @@ export async function handlePlatformTenantRequest(request, env, { store, context
       if (action === "disconnect" && method === "POST") {
         const result = await disconnectIntegration({
           platformStore,
+          env,
           businessId,
           provider,
           userId: context.user.id,
@@ -753,12 +844,44 @@ export async function handlePlatformTenantRequest(request, env, { store, context
     if (path === "/api/business/n8n" && method === "GET") {
       requirePermission(membership, "settings.manage");
       const connection = await platformStore.getN8nConnection(businessId);
+      const server = serverN8nCredentials(env);
+      /* The deploy secrets can hold a base URL and key. Show them as a pending
+         connection so one Save or Test adopts them; never claim it is checked. */
+      const pendingFromServer = !connection && server.apiKey && server.baseUrl
+        ? {
+            id: null,
+            baseUrl: server.baseUrl,
+            source: "server",
+            status: "pending",
+            lastCheckedAt: null,
+            health: {
+              verified: false,
+              note: "A server key is ready. Press Test n8n or Save to adopt it.",
+            },
+            hasApiKey: true,
+            hasWebhookSecret: false,
+            webhookUrl: null,
+            updatedAt: null,
+          }
+        : null;
       return json({
         ok: true,
-        connection: connection ? connectionView(connection, env) : null,
+        connection: connection ? connectionView(connection, env) : pendingFromServer,
         templates: N8N_TEMPLATES,
         workflows: await listN8nWorkflows({ platformStore, businessId }),
         executions: await listN8nExecutions({ platformStore, businessId, limit: 10 }),
+      });
+    }
+    if (path === "/api/business/n8n/reachability" && method === "GET") {
+      requirePermission(membership, "settings.manage");
+      const connection = await platformStore.getN8nConnection(businessId).catch(() => null);
+      const server = serverN8nCredentials(env);
+      return json({
+        ok: true,
+        ...(await probeN8nHost({
+          env,
+          baseUrl: connection?.base_url || server.baseUrl || undefined,
+        })),
       });
     }
     if (path === "/api/business/n8n/diagnostics" && method === "GET") {
@@ -794,6 +917,7 @@ export async function handlePlatformTenantRequest(request, env, { store, context
           platformStore,
           env,
           businessId,
+          userId: context.user.id,
           now: nowIso(),
         })),
       });
@@ -1009,6 +1133,115 @@ export async function handlePlatformTenantRequest(request, env, { store, context
 export async function handlePlatformPublicRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
+
+  /* The VPS metrics agent. It has no cookie or session; it authenticates with
+     the workspace token, which is checked before any rate-limit bucket is
+     spent. A wrong key cannot be used to exhaust the real agent's allowance. */
+  if (path === "/api/vps/metrics") {
+    if (request.method !== "POST") {
+      return json(
+        { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use POST." } },
+        405,
+        { allow: "POST" },
+      );
+    }
+    if (!env?.DB) {
+      return json(
+        { ok: false, error: { code: "DATABASE_NOT_CONFIGURED", message: "No database." } },
+        503,
+      );
+    }
+    const platformStore = new PlatformStore(env.DB);
+    const workspace = url.searchParams.get("workspace") || request.headers.get("x-avenoris-workspace") || "";
+    try {
+      if (!/^[A-Za-z0-9-]{1,64}$/.test(workspace)) {
+        throw new TenantError("METRICS_WORKSPACE_INVALID", "A workspace id is required.", 400);
+      }
+      const token = request.headers.get("x-avenoris-metrics-key") || "";
+      if (!(await verifyMetricsToken({ platformStore, businessId: workspace, token }))) {
+        throw new TenantError("METRICS_KEY_INVALID", "The metrics key is missing or invalid.", 401);
+      }
+      const windowStart = Math.floor(Date.now() / 60_000) * 60_000;
+      const limited = await platformStore.rateLimitConsume({
+        key: `metrics:${workspace}`,
+        windowStart,
+        max: 30,
+      });
+      if (!limited.allowed) {
+        throw new TenantError("RATE_LIMITED", "Too many metric pushes.", 429);
+      }
+      const length = Number(request.headers.get("content-length") || 0);
+      if (length > 16 * 1024) {
+        throw new TenantError("PAYLOAD_TOO_LARGE", "The metrics payload is too large.", 413);
+      }
+      const raw = await request.text();
+      const result = await ingestVpsMetrics({
+        platformStore,
+        businessId: workspace,
+        token,
+        body: raw,
+        now: nowIso(),
+      });
+      return json(result);
+    } catch (error) {
+      return errorJson(error);
+    }
+  }
+
+  /* Execution reporter. n8n posts one final event per run. The connection's
+     webhook secret authenticates it, and the remote execution id makes a
+     re-delivery idempotent. */
+  const reporterMatch = /^\/api\/webhooks\/n8n\/executions\/([A-Za-z0-9-]{1,64})$/.exec(path);
+  if (reporterMatch) {
+    if (request.method !== "POST") {
+      return json(
+        { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use POST." } },
+        405,
+        { allow: "POST" },
+      );
+    }
+    if (!env?.DB) {
+      return json(
+        { ok: false, error: { code: "DATABASE_NOT_CONFIGURED", message: "No database." } },
+        503,
+      );
+    }
+    const platformStore = new PlatformStore(env.DB);
+    try {
+      const ip = request.headers.get("cf-connecting-ip") || "unknown";
+      const windowStart = Math.floor(Date.now() / 60_000) * 60_000;
+      const limited = await platformStore.rateLimitConsume({
+        key: `n8n-reporter:${ip}`,
+        windowStart,
+        max: 120,
+      });
+      if (!limited.allowed) {
+        return json(
+          { ok: false, error: { code: "RATE_LIMITED", message: "Too many execution events." } },
+          429,
+        );
+      }
+      const length = Number(request.headers.get("content-length") || 0);
+      if (length > 64 * 1024) {
+        return json(
+          { ok: false, error: { code: "PAYLOAD_TOO_LARGE", message: "Event body too large." } },
+          413,
+        );
+      }
+      const rawBody = (await request.text()).slice(0, 64 * 1024);
+      const result = await receiveN8nExecutionEvent({
+        platformStore,
+        env,
+        connectionId: reporterMatch[1],
+        rawBody,
+        headers: request.headers,
+        now: nowIso(),
+      });
+      return json(result);
+    } catch (error) {
+      return errorJson(error);
+    }
+  }
 
   if (path === "/api/integrations/callback" && request.method === "GET") {
     const provider = url.searchParams.get("provider") || "google";

@@ -5,11 +5,20 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <meta name="theme-color" content="#f4f2ee">
+  <meta name="application-name" content="Avenoris OS">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="icons/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Avenoris">
+  <meta name="format-detection" content="telephone=no">
   <meta name="description" content="Avenoris is the operating surface for a company's AI specialists: agent status, task execution, approvals and runtime diagnostics in one place.">
   <title>Avenoris — AI operating system</title>
   <link rel="preload" href="/os/fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/os/app.css?v=20261206-4">
+  <link rel="stylesheet" href="/os/app.css?v=20261210-20">
 </head>
 <body>
   <a class="skip-link" href="#view">Skip to workspace</a>
@@ -49,7 +58,7 @@
           <p id="auth-error" class="form-error" role="alert" hidden></p>
         </form>
 
-        <p class="auth-switch">Need a workspace? <a href="/#apply">Request one from Avenoris</a>. Access is granted after review.</p>
+        <p class="auth-switch">Private owner access only. There is no public sign-up.</p>
         <p class="auth-foot"><span class="status-dot" aria-hidden="true"></span>HttpOnly session cookie · CSRF protected · tenant isolated</p>
       </div>
 
@@ -77,6 +86,28 @@
         <span class="orbit-node" style="--x:22%;--y:24%">Assistant</span>
       </div>
       <div class="visual-foot"><span class="status-dot live"></span><span>Provisioned per tenant · read-only until work is queued</span></div>
+    </div>
+  </section>
+
+  <section id="setup-view" class="onboarding" aria-labelledby="setup-title" hidden>
+    <div class="onboarding-panel">
+      <span class="brand">
+        <span class="brand-mark" aria-hidden="true">A</span>
+        <span class="brand-text"><strong>Avenoris</strong><span>Private owner desk</span></span>
+      </span>
+      <p class="eyebrow">First and only setup</p>
+      <h1 id="setup-title">Create the owner account</h1>
+      <p class="auth-sub">This page works one time. Use the setup token from the installation. After this, the public setup endpoint closes.</p>
+      <form id="setup-form" class="form-stack" novalidate>
+        <div class="field"><label for="setup-name">Your name</label><input id="setup-name" name="name" autocomplete="name" maxlength="80" required></div>
+        <div class="field"><label for="setup-email">Email</label><input id="setup-email" name="email" type="email" autocomplete="email" required></div>
+        <div class="field"><label for="setup-business">Workspace name</label><input id="setup-business" name="businessName" maxlength="100" value="Avenoris" required></div>
+        <div class="field"><label for="setup-password">Password</label><input id="setup-password" name="password" type="password" autocomplete="new-password" minlength="12" required></div>
+        <div class="field"><label for="setup-token">Setup token</label><input id="setup-token" name="setupToken" autocomplete="off" required></div>
+        <button id="setup-submit" class="button primary wide" type="submit">Create private desk</button>
+        <p id="setup-error" class="form-error" role="alert" hidden></p>
+      </form>
+      <p class="auth-foot">No public request form. No customer sign-up. Owner only.</p>
     </div>
   </section>
 
@@ -108,10 +139,9 @@
       </span>
       <p class="eyebrow">Account connected</p>
       <h1 id="no-workspace-title">No workspace yet</h1>
-      <p class="auth-sub">This account is active, but it is not linked to a customer workspace. A workspace is created only after Avenoris approves a request and the invitation is accepted.</p>
+      <p class="auth-sub">This account is active, but it is not linked to a workspace. Ask the owner to add this account to the private workspace.</p>
       <div class="form-actions">
-        <a class="button primary wide" href="/#apply">Request a workspace</a>
-        <a class="button ghost wide" href="/">Back to Avenoris</a>
+        <a class="button ghost wide" href="/os/">Back to sign in</a>
       </div>
       <button id="no-workspace-signout" class="button quiet" type="button">Sign out</button>
     </div>
@@ -148,6 +178,7 @@
         <button id="open-nav" class="icon-button nav-open" aria-label="Open navigation" type="button"></button>
         <div class="crumb" aria-label="Breadcrumb"><span id="crumb-root">Workspace</span><span class="crumb-sep" aria-hidden="true">/</span><strong id="page-crumb">Mission control</strong></div>
         <div class="topbar-actions">
+          <button id="keys-button" class="button ghost small" type="button" hidden>Keys</button>
           <span id="sync-state" class="sync-state">Snapshot</span>
           <button id="refresh" class="button ghost small" type="button"></button>
         </div>
@@ -174,6 +205,7 @@
   </aside>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/os/app.js?v=20261206-4" defer></script>
+  <script src="/os/city3d.js?v=20261210-20" defer></script>
+  <script src="/os/app.js?v=20261210-20" defer></script>
 </body>
 </html>

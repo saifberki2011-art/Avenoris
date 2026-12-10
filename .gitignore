@@ -7,6 +7,9 @@ dist-ssr
 .DS_Store
 *.tsbuildinfo
 
+# Owner keys dropped in the workspace secrets folder are never committed
+secrets/
+
 # Server-side provider credentials never enter version control
 .env
 .env.*

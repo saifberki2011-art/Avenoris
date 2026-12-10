@@ -27,7 +27,7 @@ const migrations = [
   "0005_legacy_knowledge_permissions.sql",
   "0006_orchestrator.sql",
   "0007_platform.sql",
-  "0008_agent_policy.sql", "0009_execution.sql",
+  "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql", "0011_agent_daily_usage.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrations) {
@@ -49,6 +49,7 @@ const env = {
   AI_RETRY_PER_PROVIDER: "0",
   GROQ_API_KEY: "groq-test-key",
   GEMINI_API_KEY: "gemini-test-key",
+  AI_DISABLED_AGENTS: "",
   GOOGLE_CLIENT_ID: "google-client-id",
   GOOGLE_CLIENT_SECRET: "google-client-secret",
   AI_PRICE_GROQ_INPUT_PER_MTOK: "0.5",
@@ -66,6 +67,8 @@ function assert(condition, label) {
    database. Re-running the newest file must not throw or duplicate a row. */
 d1.exec(readFileSync(new URL("./db/migrations/0008_agent_policy.sql", import.meta.url), "utf8"));
 d1.exec(readFileSync(new URL("./db/migrations/0009_execution.sql", import.meta.url), "utf8"));
+d1.exec(readFileSync(new URL("./db/migrations/0010_agent_center.sql", import.meta.url), "utf8"));
+d1.exec(readFileSync(new URL("./db/migrations/0011_agent_daily_usage.sql", import.meta.url), "utf8"));
 assert(
   (await d1.prepare("SELECT version FROM schema_migrations WHERE version = '0008_agent_policy'").first())
     ?.version === "0008_agent_policy",
@@ -85,6 +88,7 @@ const state = {
   resendEmails: 0,
   tokenRefreshes: 0,
   cuaAction: "ok",
+  claudeModelCalls: 0,
 };
 function response(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -123,6 +127,16 @@ globalThis.fetch = async (input, init = {}) => {
       choices: [{ message: { content: "Groq answer." } }],
       usage: { prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500 },
     });
+  }
+  if (url.includes("claude.test/v1/models")) {
+    state.claudeModelCalls += 1;
+    const key =
+      init.headers["x-api-key"] ||
+      String(init.headers.authorization || "").replace(/^Bearer /, "");
+    if (key !== "test-claude-key-1234567890") {
+      return response({ error: { message: "invalid x-api-key" } }, 401);
+    }
+    return response({ data: [{ id: "claude-sonnet-5" }, { id: "claude-sonnet-5-5" }] });
   }
   if (url.includes("generativelanguage.googleapis.com")) {
     return response({
@@ -1269,6 +1283,107 @@ assert(
 const ownerDenied = await request("/api/owner/monitoring", { cookie: a.cookie });
 assert(ownerDenied.response.status === 403, "a customer cannot read platform monitoring");
 await d1.prepare("UPDATE users SET platform_role = 'platform_owner' WHERE id = ?").bind(a.user.id).run();
+/* A free Claude key check: the model list generates no tokens. */
+const claudeEnv = {
+  ...env,
+  AI_PROVIDER: "anthropic",
+  AI_ALLOW_PAID: "true",
+  ANTHROPIC_BASE_URL: "https://claude.test",
+  ANTHROPIC_MODEL: "claude-sonnet-5",
+  ANTHROPIC_MODELS: "claude-sonnet-5",
+};
+const savedClaude = await request("/api/owner/ai/credential", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { apiKey: "test-claude-key-1234567890" },
+  requestEnv: { ...claudeEnv },
+});
+assert(
+  savedClaude.response.status === 201 && savedClaude.payload.configured === true,
+  "a platform owner stores the Claude key",
+);
+const claudeCheck = await request("/api/owner/ai/credential/check", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+  requestEnv: { ...claudeEnv },
+});
+assert(
+  claudeCheck.response.status === 200 && claudeCheck.payload.accepted === true,
+  "the free check reports that Claude accepts the stored key",
+);
+assert(claudeCheck.payload.modelListed === true, "the configured model is in the provider list");
+assert(
+  Array.isArray(claudeCheck.payload.models) && claudeCheck.payload.models.includes("claude-sonnet-5"),
+  "the provider model list is returned for the panel",
+);
+assert(state.claudeModelCalls === 1, "the check reads the model list once");
+assert(
+  !state.calls.some((call) => String(call.url).includes("claude.test/v1/messages")),
+  "the key check sends no message and spends no tokens",
+);
+
+const probeHealth = await request("/api/health?ai=probe", { requestEnv: { ...claudeEnv } });
+assert(
+  probeHealth.payload.runtime?.ai?.credential?.state === "accepted",
+  "the public health probe reports that Claude accepts the stored key",
+);
+assert(
+  probeHealth.payload.runtime.ai.credential.modelListed === true,
+  "the health probe reports whether the configured model exists",
+);
+assert(
+  typeof probeHealth.payload.runtime?.n8n?.connections === "number",
+  "health reports the n8n state without a session",
+);
+
+await request("/api/owner/ai/credential", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { apiKey: "wrong-claude-key-0987654321" },
+  requestEnv: { ...claudeEnv },
+});
+const rejectedClaude = await request("/api/owner/ai/credential/check", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+  requestEnv: { ...claudeEnv },
+});
+assert(
+  rejectedClaude.response.status === 200 && rejectedClaude.payload.accepted === false,
+  "a rejected Claude key is reported honestly",
+);
+assert(
+  /rejected/i.test(rejectedClaude.payload.note || ""),
+  "the rejected key note says the provider rejected it",
+);
+
+/* The probe carries the key, so a non-TLS base URL must be refused before any
+   connection is opened. */
+const insecureClaude = await request("/api/owner/ai/credential/check", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+  requestEnv: { ...claudeEnv, ANTHROPIC_BASE_URL: "http://169.254.169.254" },
+});
+assert(
+  insecureClaude.response.status === 200 && insecureClaude.payload.accepted === null,
+  "the key check refuses a non-HTTPS provider URL",
+);
+assert(
+  /HTTPS/i.test(insecureClaude.payload.note || ""),
+  "the refused provider URL names the HTTPS rule",
+);
+assert(
+  !state.calls.some((call) => String(call.url).includes("169.254.169.254")),
+  "the refused provider URL is never contacted",
+);
+
 const ownerMonitoring = await request("/api/owner/monitoring", { cookie: a.cookie });
 assert(ownerMonitoring.payload.monitoring.businesses >= 2, "a platform owner sees platform totals");
 assert(typeof ownerMonitoring.payload.monitoring.usage.costMicros === "number", "platform monitoring reports stored cost");
@@ -1535,6 +1650,130 @@ const pendingN8n = await request("/api/business/n8n/connection", {
 assert(pendingN8n.response.status === 201, "a webhook-only n8n connection can be saved without an API key");
 assert(pendingN8n.payload.connection.status === "pending", "a connection without a key is pending, not an error");
 assert(typeof pendingN8n.payload.webhookSecret === "string", "the first connection returns its signing secret");
+
+/* A Keys panel that is served from another origin needs a CORS preflight.
+   Without an answer the browser aborts the save and shows "Failed to fetch". */
+const blockedPreflight = await worker.fetch(
+  new Request(`${appOrigin}/api/business/n8n/connection`, {
+    method: "OPTIONS",
+    headers: {
+      origin: "https://unknown.example",
+      "access-control-request-method": "POST",
+      "access-control-request-headers": "content-type,x-csrf-token",
+    },
+  }),
+  env,
+  {},
+);
+assert(blockedPreflight.status === 403, "a preflight from an unknown origin is refused");
+assert(
+  blockedPreflight.headers.get("access-control-allow-origin") === null,
+  "an unknown origin gets no CORS grant",
+);
+
+env.CORS_ALLOWED_ORIGINS = "https://panel.avenoris.test";
+const panelPreflight = await worker.fetch(
+  new Request(`${appOrigin}/api/business/n8n/connection`, {
+    method: "OPTIONS",
+    headers: {
+      origin: "https://panel.avenoris.test",
+      "access-control-request-method": "POST",
+      "access-control-request-headers": "content-type,x-csrf-token",
+    },
+  }),
+  env,
+  {},
+);
+assert(panelPreflight.status === 204, "a preflight from the configured panel succeeds");
+assert(
+  panelPreflight.headers.get("access-control-allow-origin") === "https://panel.avenoris.test",
+  "the preflight echoes the configured origin",
+);
+assert(
+  panelPreflight.headers.get("access-control-allow-credentials") === "true",
+  "the preflight allows the session cookie",
+);
+assert(
+  String(panelPreflight.headers.get("access-control-allow-headers") || "").includes("x-csrf-token"),
+  "the preflight allows the CSRF header",
+);
+
+const panelSave = await worker.fetch(
+  new Request(`${appOrigin}/api/business/n8n/connection`, {
+    method: "POST",
+    headers: { origin: "https://panel.avenoris.test", "content-type": "application/json" },
+    body: JSON.stringify({ baseUrl: "https://n8n.test" }),
+  }),
+  env,
+  {},
+);
+assert(panelSave.status === 401, "the configured panel passes the origin check and is asked to sign in");
+assert(
+  panelSave.headers.get("access-control-allow-origin") === "https://panel.avenoris.test",
+  "the panel can read the JSON reply instead of a network error",
+);
+const panelSaveBody = await panelSave.json();
+assert(
+  panelSaveBody?.error?.code === "UNAUTHENTICATED",
+  "a signed-out panel receives a readable error, not Failed to fetch",
+);
+delete env.CORS_ALLOWED_ORIGINS;
+
+const crossSiteSave = await worker.fetch(
+  new Request(`${appOrigin}/api/business/n8n/connection`, {
+    method: "POST",
+    headers: { origin: "https://unknown.example", "content-type": "application/json" },
+    body: JSON.stringify({ baseUrl: "https://n8n.test" }),
+  }),
+  env,
+  {},
+);
+assert(crossSiteSave.status === 403, "a mutation from an unknown origin is still refused");
+assert(
+  crossSiteSave.headers.get("access-control-allow-origin") === null,
+  "an unknown origin still gets no CORS grant",
+);
+
+/* A request to another host that carries a matching Origin must not become a
+   trusted mutation just because it reached the Worker. */
+const foreignHostSave = await worker.fetch(
+  new Request("https://other-host.test/api/business/n8n/connection", {
+    method: "POST",
+    headers: { origin: "https://other-host.test", "content-type": "application/json" },
+    body: JSON.stringify({ baseUrl: "https://n8n.test" }),
+  }),
+  env,
+  {},
+);
+assert(
+  foreignHostSave.status === 403,
+  "APP_ORIGIN still blocks a mutation from another host that reaches the Worker",
+);
+
+/* The full save flow from the configured panel: a real session plus CSRF.
+   This is what the browser sends after a successful preflight. */
+env.CORS_ALLOWED_ORIGINS = "https://panel.avenoris.test";
+const panelSaveSignedIn = await request("/api/business/n8n/connection", {
+  method: "POST",
+  cookie: b.cookie,
+  csrf: b.csrf,
+  origin: "https://panel.avenoris.test",
+  body: { baseUrl: "https://n8n.test", apiKey: "n8n-panel-key" },
+});
+assert(
+  panelSaveSignedIn.response.status === 201,
+  "a signed-in save from the configured panel succeeds",
+);
+assert(
+  panelSaveSignedIn.response.headers.get("access-control-allow-origin") ===
+    "https://panel.avenoris.test",
+  "the saved reply is readable by the configured panel",
+);
+assert(
+  panelSaveSignedIn.payload?.connection?.status === "connected",
+  "the panel save verifies the n8n connection",
+);
+delete env.CORS_ALLOWED_ORIGINS;
 
 /* ------------------------------------------------------- computer use */
 

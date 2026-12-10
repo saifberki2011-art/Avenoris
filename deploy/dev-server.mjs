@@ -29,6 +29,14 @@ const osDir = fileURLToPath(new URL("./os/", import.meta.url));
 const osAssets = new Map([
   ["/os/app.css", "app.css"],
   ["/os/app.js", "app.js"],
+  ["/os/city3d.js", "city3d.js"],
+  ["/os/sw.js", "sw.js"],
+  ["/os/manifest.webmanifest", "manifest.webmanifest"],
+  ["/os/icons/icon-192.png", "icons/icon-192.png"],
+  ["/os/icons/icon-512.png", "icons/icon-512.png"],
+  ["/os/icons/icon-maskable-512.png", "icons/icon-maskable-512.png"],
+  ["/os/icons/apple-touch-icon.png", "icons/apple-touch-icon.png"],
+  ["/os/icons/favicon-32.png", "icons/favicon-32.png"],
   ["/os/favicon.svg", "favicon.svg"],
   ["/os/logos/claude.png", "logos/claude.png"],
   ["/os/logos/google-calendar.png", "logos/google-calendar.png"],
@@ -48,8 +56,24 @@ const env = {
   // Local-only key so the integration credential UI can be exercised without
   // a real secret. It is never used by a deployment and is not a provider key.
   INTEGRATION_ENCRYPTION_KEY: "avenoris-local-development-integration-key",
+  // Local-only one-time owner setup token. A deployment sets its own secret.
+  SETUP_TOKEN: process.env.SETUP_TOKEN || null,
+  // Optional exact origins for a browser panel that runs on another host.
+  CORS_ALLOWED_ORIGINS: process.env.CORS_ALLOWED_ORIGINS || null,
   // Provider credentials are deliberately absent. The AI runtime reports
   // itself as disabled and never calls an external service in local mode.
+  // `LOCAL_AI=1` lets a developer point the runtime at a local mock provider
+  // (loopback only) to exercise the chat without a real key or a paid call.
+  ...(process.env.LOCAL_AI === "1"
+    ? {
+        AI_PROVIDER: process.env.AI_PROVIDER || "anthropic",
+        ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY || "local-mock-key",
+        ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
+        ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL,
+        ANTHROPIC_MODELS: process.env.ANTHROPIC_MODELS,
+        AI_DISABLED_AGENTS: process.env.AI_DISABLED_AGENTS || "",
+      }
+    : {}),
 };
 
 const server = Bun.serve({
@@ -176,9 +200,13 @@ const server = Bun.serve({
           ? "font/woff2"
           : file.endsWith(".svg")
             ? "image/svg+xml"
-          : file.endsWith(".js")
-            ? "text/javascript; charset=utf-8"
-            : "text/plain; charset=utf-8";
+            : file.endsWith(".png")
+              ? "image/png"
+              : file.endsWith(".webmanifest")
+                ? "application/manifest+json"
+                : file.endsWith(".js")
+                  ? "text/javascript; charset=utf-8"
+                  : "text/plain; charset=utf-8";
       return new Response(Bun.file(`${osDir}${file}`), {
         headers: { "content-type": type, "cache-control": "no-store" },
       });

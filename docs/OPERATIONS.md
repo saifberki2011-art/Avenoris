@@ -10,9 +10,10 @@ performed.
 | --- | --- | --- |
 | `DB` | yes | D1 binding for all tenant data |
 | `APP_ORIGIN` | yes | Exact public origin; origin checks and OAuth callback |
+| `CORS_ALLOWED_ORIGINS` | optional | Exact comma-separated origins of a separate owner panel. No wildcard: the session cookie is sent with credentials. The cookie is `SameSite=Lax`, so a panel on another registrable domain gets no session |
 | `INTEGRATION_ENCRYPTION_KEY` | for integrations | 32-byte base64/hex master key, or passphrase |
 | `FILES` | optional | R2 binding for documents above 1.2 MB |
-| `AI_PROVIDER` | optional | `cloudflare-workers-ai` (default), `groq`, `gemini`, `omniroute` |
+| `AI_PROVIDER` | optional | `cloudflare-workers-ai` (default), `groq`, `gemini`, `omniroute`, `anthropic` |
 | `AI_FALLBACK_PROVIDERS` | optional | Comma-separated provider ids, tried in order |
 | `AI_MODEL` | optional | Must be on the selected provider's allowlist |
 | `AI_RETRY_PER_PROVIDER` | optional | 0–3, default 1 |
@@ -21,6 +22,10 @@ performed.
 | `GEMINI_API_KEY` | for Gemini | server only |
 | `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_AI_TOKEN` | for Workers AI REST | not needed when the `AI` binding exists |
 | `OMNIROUTE_BASE_URL` + `OMNIROUTE_API_KEY` + `OMNIROUTE_MODELS` | for OmniRoute | OpenAI-compatible endpoint and allowlist |
+| `ANTHROPIC_BASE_URL` + `ANTHROPIC_API_KEY` | for Claude | Anthropic-compatible endpoint (Kunavo) and backend-only secret; see [CLAUDE-PROVIDER.md](./CLAUDE-PROVIDER.md) |
+| `ANTHROPIC_MODEL` + `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` | for Claude | model alias allowlist |
+| `ANTHROPIC_MODELS` | optional | explicit allowlist that overrides the alias list |
+| `ANTHROPIC_AUTH_STYLE` | optional | `both` (default), `x-api-key` or `bearer` |
 | `AI_PRICE_<PROVIDER>_INPUT_PER_MTOK` / `..._OUTPUT_PER_MTOK` | optional | USD per 1M tokens; without it cost is `null` |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | for Google OAuth | callback `${APP_ORIGIN}/api/integrations/callback` |
 | `HUBSPOT_CLIENT_ID` / `HUBSPOT_CLIENT_SECRET` | for HubSpot OAuth | same callback |
@@ -44,11 +49,13 @@ Never put any of these in `deploy/os` or `deploy/public`.
 | `0007_platform.sql` | documents, integration credentials, n8n, tools, jobs, errors, cost |
 | `0008_agent_policy.sql` | `agent_platform_pauses` so a platform pause beats a tenant enable |
 | `0009_execution.sql` | step tools, cancellations, background-job runtime/progress, execution leases, usage limits, CUA sessions |
+| `0010_agent_center.sql` | agent profiles, append-only execution events, task runtime/cancel/retry state, n8n API operations, assistant history |
+| `0011_agent_daily_usage.sql` | atomic per-agent daily task quota |
 
 Apply them in order. `0007` is additive: it adds columns to `ai_usage` and
-`integrations` and creates new tables. `0008` and `0009` create tables only and
-are safe to run again. `0009` intentionally uses side tables instead of
-`ALTER TABLE`, so replaying it is idempotent.
+`integrations` and creates new tables. `0008`, `0009` and `0010` create tables
+only and are safe to run again. They intentionally use side tables instead of
+`ALTER TABLE`, so replaying them is idempotent.
 
 ```bash
 # remote D1, with authorization
@@ -197,6 +204,18 @@ bunx wrangler d1 export <database> --remote --output=backup-$(date +%F).sql
 
 Rotating without re-sealing makes existing credentials unreadable; the affected
 connections must be reconnected.
+
+## Claude / Kunavo
+
+The `anthropic` provider is configuration-only until an owner installs the key.
+The complete procedure, secret stores, activation gate and cost controls are in
+[CLAUDE-PROVIDER.md](./CLAUDE-PROVIDER.md).
+
+- The key is a Worker secret (`ANTHROPIC_API_KEY`), never a tracked file.
+- Without it, `executeBusinessAi` returns `AI_NOT_CONFIGURED` before any call.
+- `AI_DISABLED_AGENTS` keeps every agent paused until the owner clears an entry.
+- `bun run check:claude` is a static configuration check; it never contacts the
+  provider and fails if any outbound request is attempted.
 
 ## Local development
 

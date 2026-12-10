@@ -8,6 +8,7 @@ const baseEnv = {
   CLOUDFLARE_AI_TOKEN: "fake-provider-token",
   AVENORIS_AI_TOKEN: "fake-operator-token",
   AVENORIS_LEGACY_AI_ENABLED: "true",
+  AI_DISABLED_AGENTS: "",
 };
 
 let passed = 0;
@@ -255,6 +256,30 @@ try {
   );
   assert(disabledAgent.status === 403, "a server-disabled agent cannot execute");
 
+  const wildcardEnv = { ...baseEnv, AI_DISABLED_AGENTS: "*" };
+  const wildcardAgent = await execute(
+    { agentId: "research", prompt: "Summarise this." },
+    {},
+    wildcardEnv,
+  );
+  const wildcardJson = await wildcardAgent.json();
+  assert(
+    wildcardAgent.status === 403 && wildcardJson.error?.code === "AGENT_DISABLED",
+    "the legacy operator path honors the wildcard policy",
+  );
+  const noPolicyEnv = { ...baseEnv };
+  delete noPolicyEnv.AI_DISABLED_AGENTS;
+  const noPolicyAgent = await execute(
+    { agentId: "research", prompt: "Summarise this." },
+    {},
+    noPolicyEnv,
+  );
+  const noPolicyJson = await noPolicyAgent.json();
+  assert(
+    noPolicyAgent.status === 403 && noPolicyJson.error?.code === "AGENT_DISABLED",
+    "the legacy operator path fails closed when no policy is set",
+  );
+
   const rateStatuses = [];
   for (let index = 0; index < 21; index += 1) {
     const response = await execute(
@@ -317,6 +342,16 @@ try {
       healthJson.service === "avenoris-backend" &&
       healthJson.runtime.frontend === "same-origin",
     "health endpoint identifies the same-origin product service",
+  );
+  assert(
+    healthJson.runtime.ai?.credential && healthJson.runtime.n8n,
+    "health reports the Claude credential and n8n state without a session",
+  );
+  assert(
+    ["missing", "unknown", "accepted", "rejected", "not-anthropic"].includes(
+      healthJson.runtime.ai.credential.state,
+    ),
+    "health never invents a credential state",
   );
 
   const after = await (await request("/api/ai/status")).json();

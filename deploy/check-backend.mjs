@@ -27,6 +27,11 @@ const required = [
   "deploy/db/migrations/0007_platform.sql",
   "deploy/db/migrations/0008_agent_policy.sql",
   "deploy/db/migrations/0009_execution.sql",
+  "deploy/db/migrations/0010_agent_center.sql",
+  "deploy/db/migrations/0011_agent_daily_usage.sql",
+  "deploy/db/migrations/0012_owner_secrets.sql",
+  "deploy/db/migrations/0013_assistant_control_mode.sql",
+  "deploy/check-schema.mjs",
   "deploy/tenant/providers.js",
   "deploy/tenant/platform-store.js",
   "deploy/tenant/platform-routes.js",
@@ -39,8 +44,20 @@ const required = [
   "deploy/tenant/monitor.js",
   "deploy/tenant/workflow-runner.js",
   "deploy/tenant/orchestrator.js",
+  "deploy/tenant/agent-center.js",
+  "deploy/tenant/agent-center-routes.js",
+  "deploy/tenant/assistant.js",
+  "deploy/tenant/n8n-api.js",
   "deploy/check-orchestrator.mjs",
   "deploy/public/index.html",
+  "deploy/os/city3d.js",
+  "deploy/os/sw.js",
+  "deploy/os/manifest.webmanifest",
+  "deploy/os/icons/icon-192.png",
+  "deploy/os/icons/icon-512.png",
+  "deploy/os/icons/icon-maskable-512.png",
+  "deploy/os/icons/apple-touch-icon.png",
+  "deploy/check-pwa-city.mjs",
   "deploy/check-ai.mjs",
   "deploy/check-tenant.mjs",
   "deploy/check-onboarding.mjs",
@@ -198,7 +215,13 @@ ok(
 );
 
 const worker = backendSources[0];
-ok(!worker.includes("env.ASSETS"), "Worker has no frontend asset dependency");
+/* The product client is served from the same Worker at /os/ so the session
+   cookie stays same-origin. This is a design decision, not a frontend bundling
+   dependency: the client is uploaded as static assets, not imported. */
+ok(
+  worker.includes("env.ASSETS.fetch(request)"),
+  "Worker serves the same-origin client from its own asset binding",
+);
 const dashboard = readFileSync(join(root, "deploy/dev-dashboard.html"), "utf8");
 ok(
   dashboard.includes("LOCAL OPERATING SYSTEM") &&
@@ -206,7 +229,14 @@ ok(
     !/https?:\/\//i.test(dashboard),
   "local dashboard is self-contained and makes no external asset calls",
 );
-ok((worker.match(/systemPrompt:/g) ?? []).length === 7, "Worker defines all seven agent system prompts");
+const agentRegistry = worker.slice(
+  worker.indexOf("const AGENTS = Object.freeze({"),
+  worker.indexOf("const SENSITIVE_ACTIONS"),
+);
+ok(
+  (agentRegistry.match(/systemPrompt:/g) ?? []).length === 7,
+  "Worker defines all seven agent system prompts",
+);
 const manifest = JSON.parse(readFileSync(join(root, "sites.manifest.json"), "utf8"));
 const publicDir = join(root, "deploy/public");
 ok(existsSync(join(publicDir, "index.html")), "public website entry exists");
@@ -230,6 +260,29 @@ ok(
   !/https?:\/\//i.test(frontendHtml) &&
     !/api\/ai\/execute/.test(frontendClient),
   "frontend uses same-origin assets and the authenticated business AI route only",
+);
+ok(
+  frontendClient.includes("Avenoris chat") &&
+    frontendClient.includes('id="assistant-form"') &&
+    frontendClient.toLowerCase().includes("ask what the agents are doing"),
+  "the owner chat sits on mission control and posts to the assistant route",
+);
+ok(
+  frontendClient.includes("data-n8n-probe") &&
+    frontendClient.includes("/api/business/n8n/reachability") &&
+    frontendClient.includes("source === 'server'"),
+  "the keys panel can check the n8n host and adopt a server-delivered key",
+);
+ok(
+  frontendClient.includes("data-claude-check") &&
+    frontendClient.includes("/api/owner/ai/credential/check"),
+  "the keys panel can verify the Claude key without spending tokens",
+);
+ok(
+  readFileSync(join(root, "deploy/tenant/assistant.js"), "utf8").includes(
+    "classification?.message",
+  ),
+  "the chat reports the provider's own failure reason instead of a generic one",
 );
 ok(
   manifest.modules?.length === 1 &&

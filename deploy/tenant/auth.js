@@ -233,11 +233,109 @@ export function invitationExpiry() {
   return new Date(Date.now() + INVITATION_TTL_SECONDS * 1000).toISOString();
 }
 
+const CORS_METHODS = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS";
+const CORS_HEADERS = "content-type, x-csrf-token";
+
+function normalizeOrigin(value) {
+  const text = String(value || "").trim().replace(/\/+$/, "");
+  if (!text) return "";
+  try {
+    const url = new URL(text);
+    const loopback =
+      url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return "";
+    return url.origin;
+  } catch {
+    return "";
+  }
+}
+
+/* Exact-origin allowlist for browser panels that are served from another
+   origin than the API. Never a wildcard: the session cookie travels with
+   credentials. APP_ORIGIN is always allowed, plus an explicit comma-separated
+   CORS_ALLOWED_ORIGINS list. Nothing else is trusted. */
+export function allowedOrigins(request, env) {
+  const origins = new Set();
+  const app = normalizeOrigin(env?.APP_ORIGIN);
+  if (app) {
+    origins.add(app);
+  } else {
+    /* Keep the old fallback only when APP_ORIGIN is unset. Once APP_ORIGIN is
+       set, no other host that happens to reach the Worker is trusted. */
+    try {
+      origins.add(new URL(request.url).origin);
+    } catch {
+      /* A malformed request URL grants nothing. */
+    }
+  }
+  for (const entry of String(env?.CORS_ALLOWED_ORIGINS || "").split(",")) {
+    const origin = normalizeOrigin(entry);
+    if (origin) origins.add(origin);
+  }
+  return origins;
+}
+
+/* The grant for one request, or null. Exact origin only: the session cookie is
+   sent with credentials, so a wildcard is never acceptable. */
+export function corsHeaders(request, env) {
+  const origin = request.headers.get("origin");
+  if (!origin || origin === "null") return null;
+  if (!allowedOrigins(request, env).has(origin)) return null;
+  return {
+    "access-control-allow-origin": origin,
+    "access-control-allow-credentials": "true",
+    vary: "origin",
+  };
+}
+
+/* The browser asks permission before it sends a JSON POST. An unauthenticated
+   answer here makes the browser abort the real request, which the panel shows
+   as "Failed to fetch". A preflight never needs a session or a database. */
+export function corsPreflight(request, env) {
+  const origin = request.headers.get("origin");
+  if (!origin) {
+    return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+  }
+  const grant = corsHeaders(request, env);
+  if (!grant) {
+    return json(
+      {
+        ok: false,
+        error: { code: "ORIGIN_REJECTED", message: "This origin is not allowed to call the Avenoris API." },
+      },
+      403,
+      { vary: "origin" },
+    );
+  }
+  return new Response(null, {
+    status: 204,
+    headers: {
+      ...grant,
+      "access-control-allow-methods": CORS_METHODS,
+      "access-control-allow-headers": CORS_HEADERS,
+      "access-control-max-age": "600",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+export function withCors(request, env, response) {
+  if (!response) return response;
+  const grant = corsHeaders(request, env);
+  if (!grant) return response;
+  const headers = new Headers(response.headers);
+  for (const [key, value] of Object.entries(grant)) headers.set(key, value);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export function requireSameOrigin(request, env) {
   if (request.method === "GET" || request.method === "HEAD") return;
   const origin = request.headers.get("origin");
-  const expected = env.APP_ORIGIN || new URL(request.url).origin;
-  if (!origin || origin !== expected) {
+  if (!origin || !allowedOrigins(request, env).has(origin)) {
     throw new TenantError("ORIGIN_REJECTED", "This request must come from the Avenoris app.", 403);
   }
 }

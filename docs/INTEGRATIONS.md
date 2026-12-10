@@ -155,6 +155,14 @@ the approval decision and the execution record.
 
 `POST /api/business/n8n/connection/test` re-runs the check.
 
+A key can also come from the deploy secrets (`N8N_BASE_URL`, `N8N_API_KEY`). It
+is never returned to the browser. `GET /api/business/n8n` shows it as a pending
+`source: "server"` connection, and one `POST /connection/test` stores it
+encrypted and verifies it. `GET /api/business/n8n/reachability` performs a
+keyless probe and reports the HTTP status, the time and the network cause. A
+failed probe still stores the key, with status `error` and the reason in
+`health.note`.
+
 ### Map a workflow
 
 `POST /api/business/n8n/workflows`
@@ -254,14 +262,41 @@ n8n trigger automatically. Retry a failed execution deliberately after checking
 the n8n execution list. The execution id is sent in the body and the
 `x-avenoris-execution` header for correlation.
 
-### Why there is no API-run mode
+### Remote n8n API management
 
-n8n's public API run endpoint requires a recent n8n release, the
-`workflow:execute` scope and a destination node, and it does not accept a plain
-business payload the way a webhook does. Avenoris therefore supports webhook
-triggers only and refuses `mode: "api"` with `N8N_API_MODE_UNAVAILABLE` instead
-of pretending the workflow ran. Every template in `deploy/integrations/n8n/`
-starts with a Webhook node.
+Avenoris also uses the n8n public API v1 for remote management, separate from
+the webhook trigger path. The connection key stays server-side and is stored
+encrypted. Reads run immediately. These actions always wait for an owner
+approval task:
+
+- create, update or delete a workflow;
+- activate or deactivate a workflow;
+- run a workflow;
+- retry or stop an execution.
+
+Every request and result is audited. Deletion also compares the typed name with
+the live n8n workflow name on the server. If n8n is unreachable, deletion
+cannot start. A repeated idempotency key returns the stored operation instead of
+creating a second task. A rejected operation never reaches n8n.
+
+The operation input is stored for audit and is visible to workspace owners. Do
+not put credentials in workflow node parameters; create an n8n credential and
+reference it. The operation table is an audit log, not a secret vault.
+
+Remote execution uses `POST /workflows/:id/run`. This endpoint needs a recent
+n8n release and the matching API scope. If the connected version does not
+expose it, the operation fails with an explicit error; Avenoris does not claim
+that the workflow ran.
+
+### Why webhook trigger mode has no API-run mode
+
+n8n's public API run endpoint requires a recent n8n release, an API scope and a
+destination node, and it does not accept a plain business payload the way a
+webhook does. The webhook trigger path therefore supports webhook triggers only
+and refuses `mode: "api"` with `N8N_API_MODE_UNAVAILABLE` instead of pretending
+the workflow ran. Every template in `deploy/integrations/n8n/` starts with a
+Webhook node. To run an existing workflow through the API, use the separate
+approval-gated route above.
 
 ### Templates
 
@@ -295,5 +330,7 @@ success is claimed.
 - A scheduled token-refresh job (refresh happens lazily on use).
 - Inbound provider webhooks other than n8n.
 - Conflict handling for CRM updates (create-or-match only).
-- Automatic n8n workflow creation through the n8n API; templates are imported
-  manually.
+- A visual n8n workflow editor. The remote API panel accepts a workflow name and
+  JSON definition; it is not a canvas.
+- Live n8n verification. All remote API checks use a mocked n8n server until the
+owner connects a real HTTPS instance and key.

@@ -9,6 +9,7 @@
 import { executeN8nTrigger } from "./n8n.js";
 import { TenantStore } from "./store.js";
 import { recoverOrchestration, startQueuedOrchestration } from "./orchestrator.js";
+import { notify } from "./push.js";
 import { recoverWorkflow, startQueuedWorkflow } from "./workflow-runner.js";
 
 const LEASE_MS = 2 * 60 * 1000;
@@ -241,6 +242,19 @@ export async function runDueJobs({
           detail: { jobId: job.id },
           now: nowIso(),
         });
+        if (job.business_id) {
+          await notify({
+            platformStore,
+            env,
+            businessId: job.business_id,
+            category: "critical_error",
+            dedupeKey: `job:${job.id}:failed`,
+            title: "Avenoris — Background job failed",
+            body: `${job.kind} failed after ${attempts} attempt(s): ${message}`,
+            url: "/os/#monitoring",
+            severity: "critical",
+          }).catch(() => null);
+        }
         summary.errors.push({ jobId: job.id, code: error?.code || "JOB_FAILED", message });
       }
     }

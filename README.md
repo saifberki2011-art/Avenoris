@@ -23,6 +23,110 @@ new, light, same-origin interface built against the preserved API contract in
 [`docs/AVENORIS-BACKEND-API.md`](docs/AVENORIS-BACKEND-API.md). The old frontend
 remains available only in the backup described below.
 
+## Owner chat and the key folder
+
+The private desk at `/os/` puts one owner chat on Mission control. Claude is the
+brain: one message becomes an answer, one delegated agent task, or a plan. The
+chat reads only stored workspace data, and every write still waits for an
+owner approval.
+
+Keys can arrive two ways:
+
+1. the Keys panel, which seals them in D1, or
+2. `secrets/n8n-api-key.txt` and `secrets/claude-api-key.txt`, which are
+   deployed as Worker secrets. The folder is gitignored and never committed.
+
+A key in the deploy secrets is adopted by **Test n8n**, so it does not have to be
+retyped. `GET /api/business/n8n/reachability` checks the host from the Worker
+without sending a key. A failed check still stores the key and reports the
+network cause instead of hiding it.
+
+## Claude credit and free checks
+
+The dashboard reads the Kunavo wallet with the stored Claude key. It shows the
+available balance in USD, the tokens and cost for today and this month, the
+auto-recharge state and a quiet meter. At or below $1 it raises a warning on the
+Mission control page. The balance endpoint is free and read-only; a failure is
+shown as unavailable, never estimated. `GET /api/business/claude-wallet` is
+owner-only.
+
+One agent can be checked without a model call. **Run free check** in the agent
+inspector reads the stored agent, its effective state, provider readiness, task
+count and tenant instructions. It writes an event and reports 0 tokens. It
+does not run AI work.
+
+## Automation Center and phone notifications
+
+The owner-only **Automations** page lists every stored automation with the
+company name at the top. Each entry shows the service, schedule, enabled state,
+last run, next run, last success, the real error and whether it is operational.
+ON/OFF writes the backend flag and clears or sets the next run. A detail view
+holds the stored execution history and retry policy.
+
+Three actions are real read-only Google checks: important Gmail, today's
+Calendar and a combined morning brief. They use deterministic code, no model and
+no tokens. A fourth action triggers a mapped n8n workflow through the existing
+signed webhook path.
+
+The same page has a real n8n section. It reads the connected instance with the
+public API, shows the company, workflow name and n8n id, the trigger type, the
+active state, the last execution, the last success and the real error, and it
+keeps executions in D1. ON/OFF calls n8n immediately and shows n8n's own answer;
+a failed call never flips the stored switch. Reads are cached for 60 seconds and
+there is no polling timer. `POST /api/webhooks/n8n/executions/:id` accepts a
+signed failure event from the reporter workflow in
+`deploy/integrations/reporters/`. See `docs/AUTOMATIONS.md`.
+
+A server-resource panel shows RAM, swap, CPU, load, disk and the n8n unit state
+from a read-only snapshot. Create a metrics key in the panel and run
+`deploy/vps/avenoris-metrics.sh` from cron; without a snapshot the panel says so
+and shows no numbers.
+
+Schedules are server-side. The Worker `scheduled()` handler calls the same tick,
+and the owner can create a per-workspace scheduler key for a free external cron.
+The interface shows the last heartbeat and its source. Only a cron tick makes
+the scheduler **Live**; **None**, **Stale** or **Manual** is displayed instead of
+pretending schedules run. See `docs/AUTOMATIONS.md` for the exact cron and
+Google OAuth steps.
+
+Settings → **Phone notifications** sets up real Web Push: RFC 8291 payload
+encryption, RFC 8292 VAPID signing, sealed server keys, stored devices, a test
+notification, category preferences, deduplication and expired-subscription
+handling. On iPhone, add the PWA to the Home Screen first (iOS 16.4 or newer).
+
+Paid AI providers are blocked by default. A free provider runs first; a task
+that needs Claude pauses with `PAID_AI_APPROVAL_REQUIRED` and the owner can
+approve one run for 10 minutes. No paid call is made without that approval or
+an explicit `AI_ALLOW_PAID=true` server setting.
+
+## Chat attachments and speed
+
+The `/os/` chat accepts up to three photos or files per message. A photo is
+compressed in the browser, checked server-side and sent to Claude as a native
+base64 image block. Text, Markdown, CSV, JSON and text-bearing PDFs are
+extracted; a scanned PDF is refused because no OCR runtime exists. Attachments
+are tenant- and user-scoped (`assistant_attachments`, migration `0014`) and are
+kept for two days. The message and a waiting state appear at once, and the reply
+is appended without reloading the workspace. Enter sends, Shift+Enter adds a
+line. No provider call is made by the automated tests.
+
+## Installable app
+
+The same `/os/` client installs as an app. It has a manifest, generated 192, 512
+and maskable icons, an Apple touch icon and a scoped service worker at
+`/os/sw.js`.
+
+- iPhone: open the address in Safari, tap Share, then **Add to Home Screen**.
+- Windows: open it in Edge or Chrome, then choose **Install** in the address bar
+  or the browser menu. It opens in its own window and appears in the Start menu.
+- Settings → **Install Avenoris** shows the same steps and offers the browser
+  prompt when it is available.
+
+The worker caches only the interface. It never caches `/api/`, a mutation or
+another origin, and a navigation asks the network first so a new deployment is
+not hidden behind an old shell. It is a Progressive Web App, not a native
+Windows installer and not an App Store application.
+
 ## What is preserved
 
 - Central AI Engine with a provider registry, Cloudflare Workers AI binding/REST
@@ -62,6 +166,10 @@ remains available only in the backup described below.
 - Worker routes, owner administration and the legacy operator-only AI surface.
 - A read-only `/api/business/bot-city` projection based on real stored agent and
   task data. It does not invent movement, conversations, progress or activity.
+- Agent City renders that projection as a real 3D scene in `deploy/os/city3d.js`:
+  perspective camera, orbit and zoom, depth sorting, status lamps and figures
+  that move only while the stored status is `working`, with a reduced-motion and
+  a lean-quality mode.
 
 ## Surfaces
 
@@ -227,6 +335,8 @@ bun run check:workflows # 60 workflow execution, chaining, concurrency, stale-ru
 bun run check:orchestrator # 99 planner, per-step tool, approval, cancellation-race, exactly-once and isolation checks
 bun run check:platform  # 211 provider-chain, document, integration, n8n, tool, job, lease, SSRF, limit, CUA and account checks
 bun run check:n8n       # 177 static checks over the six importable n8n templates
+bun run check:n8n-api   # 171 n8n public-API, Automation Center, sync, reporter, metrics and assistant checks
+bun run check:pwa       # 63 installable-app, service-worker, 3D-scene and chat-composer checks
 bun run check:acceptance # 31 end-to-end business request and failure-path checks
 bun run check:ai        # 81 AI engine, provider adapter, allowlist, limits, approval and telemetry checks
 bun run typecheck       # backend integrity + Worker graph
@@ -253,7 +363,8 @@ bun deploy/check-live.mjs https://your-backend.example
 ```
 deploy/
   public/                   public website and workspace request form
-  os/                       Avenoris OS client (index.html, app.css, app.js, fonts)
+  os/                       Avenoris OS client (index.html, app.css, app.js, city3d.js,
+                            sw.js, manifest.webmanifest, icons, fonts)
   worker.js                 Worker entry, AI Engine, seven agent definitions
   tenant/auth.js            sessions, PBKDF2, CSRF, origin and validation
   tenant/routes.js          authenticated API handlers
@@ -273,7 +384,10 @@ deploy/
   tenant/platform-routes.js platform, owner and public webhook/OAuth routes
   tenant/local-d1.mjs       shared local SQLite D1 adapter (dev/tests only)
   empty-assets/             legacy sentinel, no longer used by the manifest
-  db/migrations/            0001 schema through 0007 platform tables, plus 0008 agent policy
+  check-pwa-city.mjs        installable-app, service-worker and 3D-scene checks
+  make-pwa-icons.mjs        generates the PNG app icons from an auditable script
+  db/migrations/            0001 through 0013: schema, platform, policy, execution,
+                            Agent Center, daily quota and assistant control mode
   integrations/n8n/         six importable n8n workflow templates (JSON)
   check-onboarding.mjs      end-to-end onboarding and access-boundary checks
   check-tenant.mjs          tenant/auth/API integration checks
@@ -318,7 +432,7 @@ sites.manifest.json         points at build/deploy after `bun run build:deploy`
 - `/app/` and `/agency/` are Worker-owned routes; the static `/os/` shell is not
   an authorization boundary.
 - Session cookies are HttpOnly/Secure/SameSite=Lax; only hashes are stored.
-- Mutations require CSRF and an exact `APP_ORIGIN`.
+- Mutations require CSRF and an origin on the exact allowlist: `APP_ORIGIN`, plus optional `CORS_ALLOWED_ORIGINS`.
 - AI provider credentials, D1 access and system prompts remain server-side.
 - Orchestrator plans are validated before execution; a step can only target an
   enabled agent and can only depend on earlier steps. Approval and tenant
@@ -327,8 +441,9 @@ sites.manifest.json         points at build/deploy after `bun run build:deploy`
   the checks above.
 - The Agency center is rendered only for `platform_owner`; the Worker enforces
   the same boundary server-side. Hiding navigation is not the access control.
-- There is no permissive CORS configuration. The client is served from the same
-  public origin as the API.
+- CORS is an exact allowlist, never `*`. Only `APP_ORIGIN` and
+  `CORS_ALLOWED_ORIGINS` get a preflight answer and readable replies; every other
+  origin gets 403 and no grant.
 
 ## Backup
 
@@ -355,9 +470,10 @@ That writes one self-contained `build/deploy/worker.js` (Browser/Workers target,
 no bare imports), `build/deploy/public/os/*` and a root redirect. The checked-in
 `sites.manifest.json` points at those generated paths, so deploy with that
 manifest after the build. The Worker itself has no `env.ASSETS` dependency; the
-hosting platform serves the client files on the same origin. No production
-deployment, remote D1 migration or production configuration change was performed
-from this workspace. The site at `avenoris-j8aoy3.freebuff.site` is owned by a
-different Freebuff account and is not in this workspace's Sites list, so it
-cannot be published from here. Any authorized deployment still needs the normal
-secret and migration review.
+hosting platform serves the client files on the same origin. The accessible
+production site is `https://avenoris-nxmlh0.freebuff.site` (site
+`646e50d9-3d79-4794-82dc-11d51b3434e8`); the newest deploy is recorded in
+`docs/MISSION-2026-12-10.md`. The site at `avenoris-j8aoy3.freebuff.site` is
+owned by a different Freebuff account and is not in this workspace's Sites list,
+so it cannot be published from here. The Worker applies unrecorded D1 migrations
+on its first API request; review that migration before an authorized deploy.

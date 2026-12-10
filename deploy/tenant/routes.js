@@ -28,7 +28,7 @@ import {
   validatePassword,
   verifyPassword,
 } from "./auth.js";
-import { TenantStore, agentIsEnabled } from "./store.js";
+import { TenantStore, agentIsEnabled, DEFAULT_BUSINESS_AGENTS } from "./store.js";
 import { buildBotCityProjection } from "./bot-city.js";
 import { memoryContext } from "./context.js";
 import {
@@ -44,6 +44,7 @@ import {
 import { PlatformStore } from "./platform-store.js";
 import { handlePlatformTenantRequest } from "./platform-routes.js";
 import { denyApprovedTool, executeApprovedTool } from "./tools.js";
+
 import {
   OrchestratorError,
   cancelOrchestrationRun,
@@ -56,6 +57,14 @@ import {
   startOrchestration,
 } from "./orchestrator.js";
 import { runDueJobs } from "./jobs.js";
+import {
+  decideN8nOperation,
+  handleAgentCenterRequest,
+} from "./agent-center-routes.js";
+import {
+  handleAutomationPublicRequest,
+  handleAutomationRequest,
+} from "./automation-routes.js";
 
 const authRateBuckets = new Map();
 const RATE_WINDOW_MS = 15 * 60 * 1000;
@@ -1515,9 +1524,44 @@ async function decideTask({ request, store, env, context, membership, task, opti
       };
     }
   }
+  /* An approved n8n API operation is dispatched here, once, after the decision
+     is persisted. A rejection is recorded without ever calling n8n. */
+  let n8nOperation = null;
+  try {
+    n8nOperation = await decideN8nOperation({
+      store,
+      platformStore,
+      env,
+      businessId: membership.business_id,
+      taskId: task.id,
+      decision,
+      userId: context.user.id,
+      now: nowIso(),
+    });
+  } catch (error) {
+    n8nOperation = error?.operation || null;
+    await store.addActivity({
+      businessId: membership.business_id,
+      actorUserId: context.user.id,
+      kind: "error",
+      detail: `n8n ${error?.code || "operation"} failed after approval.`,
+      now: nowIso(),
+    });
+    if (n8nOperation?.status === "failed") {
+      await store.setTaskStatus({
+        id: task.id,
+        businessId: membership.business_id,
+        status: "failed",
+        now: nowIso(),
+      });
+    }
+  }
   const finalStatus =
-    decision === "approve" && toolExecution?.status === "failed" ? "failed" : status;
-  return { status: finalStatus, workflowRun, orchestration, toolExecution };
+    (decision === "approve" && toolExecution?.status === "failed") ||
+    (n8nOperation && n8nOperation.status === "failed")
+      ? "failed"
+      : status;
+  return { status: finalStatus, workflowRun, orchestration, toolExecution, n8nOperation };
 }
 
 async function handleBusinessTaskDecision(request, store, context, taskId, options) {
@@ -1529,7 +1573,7 @@ async function handleBusinessTaskDecision(request, store, context, taskId, optio
   if (task.status !== "needs_approval") {
     throw new TenantError("TASK_NOT_AWAITING_APPROVAL", "This task is not awaiting approval.", 409);
   }
-  const { status, workflowRun, orchestration, toolExecution } = await decideTask({
+  const { status, workflowRun, orchestration, toolExecution, n8nOperation } = await decideTask({
     request,
     store,
     env: options.env,
@@ -1558,6 +1602,15 @@ async function handleBusinessTaskDecision(request, store, context, taskId, optio
           tool: toolExecution.tool,
           status: toolExecution.status,
           error: toolExecution.error || null,
+        }
+      : null,
+    n8nOperation: n8nOperation
+      ? {
+          id: n8nOperation.id,
+          kind: n8nOperation.kind,
+          status: n8nOperation.status,
+          error: n8nOperation.error || null,
+          result: n8nOperation.result || null,
         }
       : null,
   });
@@ -1707,7 +1760,7 @@ async function handleOwnerTaskDecision(request, store, context, businessId, task
     status: "active",
     permissions_json: JSON.stringify(permissionsForRole("owner")),
   };
-  const { status, workflowRun, orchestration, toolExecution } = await decideTask({
+  const { status, workflowRun, orchestration, toolExecution, n8nOperation } = await decideTask({
     request,
     store,
     env: options.env,
@@ -1736,6 +1789,14 @@ async function handleOwnerTaskDecision(request, store, context, businessId, task
           tool: toolExecution.tool,
           status: toolExecution.status,
           error: toolExecution.error || null,
+        }
+      : null,
+    n8nOperation: n8nOperation
+      ? {
+          id: n8nOperation.id,
+          kind: n8nOperation.kind,
+          status: n8nOperation.status,
+          error: n8nOperation.error || null,
         }
       : null,
   });
@@ -1815,6 +1876,87 @@ async function handleOwnerAudit(request, store, context) {
   });
 }
 
+async function handleSetupStatus(request, store) {
+  if (request.method !== "GET") return null;
+  const row = await store.first(
+    "SELECT COUNT(*) AS count FROM users WHERE platform_role = 'platform_owner' AND status = 'active'",
+  );
+  return json({ ok: true, needsOwner: Number(row?.count || 0) === 0 });
+}
+
+async function handleSetupOwner(request, env, store) {
+  if (request.method !== "POST") return null;
+  rateLimit(request, "setup", 5);
+  if (!env.SETUP_TOKEN) {
+    throw new TenantError("SETUP_DISABLED", "Owner setup is not configured on this server.", 503);
+  }
+  const body = await readJson(request);
+  if (String(body.setupToken || "") !== String(env.SETUP_TOKEN)) {
+    throw new TenantError("SETUP_DENIED", "The setup token is not correct.", 403);
+  }
+  const existing = await store.first(
+    "SELECT COUNT(*) AS count FROM users WHERE platform_role = 'platform_owner' AND status = 'active'",
+  );
+  if (Number(existing?.count || 0) > 0) {
+    throw new TenantError("SETUP_COMPLETE", "The owner account already exists. Sign in instead.", 409);
+  }
+  const email = normalizeEmail(body.email);
+  const password = typeof body.password === "string" ? body.password : "";
+  const displayName = validateDisplayName(body.name);
+  if (!validateEmail(email)) throw new TenantError("INVALID_EMAIL", "Enter a valid email address.", 400);
+  if (!validatePassword(password)) {
+    throw new TenantError("INVALID_PASSWORD", "Use a password of 12 to 128 characters.", 400);
+  }
+  if (!displayName) throw new TenantError("INVALID_NAME", "Enter your name.", 400);
+  if (await store.findUserByEmail(email)) {
+    throw new TenantError("EMAIL_IN_USE", "An account with this email already exists.", 409);
+  }
+  const businessName = validateBusinessName(body.businessName || "Avenoris");
+  if (!businessName) {
+    throw new TenantError("INVALID_BUSINESS", "Enter a workspace name of 2 to 100 characters.", 400);
+  }
+  const businessSlug = `${slugify(businessName)}-${crypto.randomUUID().slice(0, 8)}`;
+  const industry = normalizeIndustry(body.industry || INDUSTRIES[0]) || "Other";
+  const userId = crypto.randomUUID();
+  const businessId = crypto.randomUUID();
+  const membershipId = crypto.randomUUID();
+  const agentIds = DEFAULT_BUSINESS_AGENTS.map(() => crypto.randomUUID());
+  const token = randomToken(32);
+  const csrfToken = randomToken(32);
+  const tokenHash = await sha256(token);
+  const now = nowIso();
+  const passwordHash = await hashPassword(password);
+  await store.createAccount({
+    userId,
+    email,
+    displayName,
+    passwordHash,
+    businessId,
+    businessName,
+    businessSlug,
+    industry,
+    membershipId,
+    now,
+    tokenHash,
+    csrfToken,
+    expiresAt: sessionExpiry(),
+    agentIds,
+  });
+  await store.run("UPDATE users SET platform_role = 'platform_owner', updated_at = ? WHERE id = ?", now, userId);
+  await store.audit({
+    actorUserId: userId,
+    businessId,
+    action: "platform.owner_bootstrapped",
+    targetType: "user",
+    targetId: userId,
+    metadata: { businessId },
+    now,
+  });
+  const session = await store.getSession(tokenHash);
+  const context = { token, tokenHash, session, user: publicUser(session) };
+  return json(await mePayload(context, store), 201, { "set-cookie": sessionCookie(token) });
+}
+
 export async function handleTenantRequest(request, env, options = {}) {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -1822,7 +1964,9 @@ export async function handleTenantRequest(request, env, options = {}) {
     !path.startsWith("/api/auth/") &&
     !path.startsWith("/api/business/") &&
     !path.startsWith("/api/owner/") &&
-    !path.startsWith("/api/public/")
+    !path.startsWith("/api/public/") &&
+    !path.startsWith("/api/automations/") &&
+    !path.startsWith("/api/setup/")
   ) {
     return null;
   }
@@ -1844,6 +1988,8 @@ export async function handleTenantRequest(request, env, options = {}) {
   // Bind env for handlers that receive the shared option bag instead of env.
   options = { ...options, env };
   const methods = new Map([
+    ["/api/setup/status", ["GET"]],
+    ["/api/setup/owner", ["POST"]],
     ["/api/auth/register", ["POST"]],
     ["/api/auth/login", ["POST"]],
     ["/api/auth/logout", ["POST"]],
@@ -1858,7 +2004,8 @@ export async function handleTenantRequest(request, env, options = {}) {
     ["/api/business/overview", ["GET"]],
     ["/api/business/team", ["GET", "POST"]],
     ["/api/business/settings", ["PATCH"]],
-    ["/api/business/agents", ["GET"]],
+    ["/api/business/agents", ["GET", "POST"]],
+    ["/api/business/agents/switch", ["POST"]],
     ["/api/business/bot-city", ["GET"]],
     ["/api/business/tasks", ["GET"]],
     ["/api/business/activity", ["GET"]],
@@ -1913,8 +2060,16 @@ export async function handleTenantRequest(request, env, options = {}) {
   }
 
   try {
+    /* A cron has no Origin and no cookie. It authenticates with the stored
+       scheduler key for one workspace, so it runs before same-origin and
+       session checks. Every other route keeps both. */
+    const publicAutomation = await handleAutomationPublicRequest(request, env);
+    if (publicAutomation) return publicAutomation;
+
     requireSameOrigin(request, env);
 
+    if (path === "/api/setup/status") return await handleSetupStatus(request, store);
+    if (path === "/api/setup/owner") return await handleSetupOwner(request, env, store);
     if (path === "/api/auth/register") return await handleRegister(request, env, store);
     if (path === "/api/auth/login") return await handleLogin(request, store);
     if (path === "/api/auth/logout") return await handleLogout(request, store);
@@ -1929,6 +2084,25 @@ export async function handleTenantRequest(request, env, options = {}) {
     }
 
     const context = await requireSession(request, store);
+
+    /* Automation Center, push notification setup and the one-shot paid-AI
+       approval. Owner-only checks live in the handler. */
+    const automationResponse = await handleAutomationRequest(request, env, {
+      store,
+      context,
+      options,
+    });
+    if (automationResponse) return automationResponse;
+
+    /* Agent Center, live execution feed, the central assistant and the n8n
+       public-API surface run before the preserved routers so their paths cannot
+       be shadowed. Tenant, owner and CSRF checks are inside the handler. */
+    const agentCenterResponse = await handleAgentCenterRequest(request, env, {
+      store,
+      context,
+      options,
+    });
+    if (agentCenterResponse) return agentCenterResponse;
 
     // Platform completion routes live in their own module. They run after the
     // session is verified and never bypass tenant membership or CSRF checks.
