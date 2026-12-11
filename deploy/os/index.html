@@ -18,7 +18,7 @@
   <meta name="description" content="Avenoris is the operating surface for a company's AI specialists: agent status, task execution, approvals and runtime diagnostics in one place.">
   <title>Avenoris — AI operating system</title>
   <link rel="preload" href="/os/fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/os/app.css?v=20261212-21">
+  <link rel="stylesheet" href="/os/app.css?v=20261212-23">
 </head>
 <body>
   <a class="skip-link" href="#view">Skip to workspace</a>
@@ -192,6 +192,28 @@
       </div>
       <div id="error-banner" class="banner" role="alert" hidden><span id="error-text"></span><button id="retry" class="button ghost small" type="button">Retry</button></div>
       <main id="view" tabindex="-1"></main>
+      <nav id="mobile-tabs" class="mobile-tabs" aria-label="Primary navigation">
+        <button class="mobile-tab" type="button" data-route="command" data-mobile-route="command" aria-label="Mission control">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 12 16 8"/><circle cx="12" cy="12" r="1.4"/></svg>
+          <span>Home</span>
+        </button>
+        <button class="mobile-tab" type="button" data-route="leads" data-mobile-route="leads" aria-label="Potential customers">
+          <span class="mobile-tab-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><span id="mobile-lead-badge" class="mobile-badge" hidden>0</span></span>
+          <span>Leads</span>
+        </button>
+        <button class="mobile-tab" type="button" data-route="agents" data-mobile-route="agents" aria-label="Agents">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="3.5"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a3.5 3.5 0 0 1 0 7.75"/></svg>
+          <span>Agents</span>
+        </button>
+        <button class="mobile-tab" type="button" data-route="automations" data-mobile-route="automations" aria-label="Automations">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="M6 8v4a4 4 0 0 0 4 4h6M18 16v-4a4 4 0 0 0-4-4H8"/></svg>
+          <span>Automations</span>
+        </button>
+        <button class="mobile-tab" type="button" data-route="notifications" data-mobile-route="notifications" aria-label="Notifications">
+          <span class="mobile-tab-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z"/><path d="M4 13h4l2 3h4l2-3h4"/></svg><span id="mobile-notification-badge" class="mobile-badge" hidden>0</span></span>
+          <span>Notifications</span>
+        </button>
+      </nav>
     </div>
   </div>
 
@@ -205,7 +227,7 @@
   </aside>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/os/city3d.js?v=20261212-21" defer></script>
-  <script src="/os/app.js?v=20261212-21" defer></script>
+  <script src="/os/city3d.js?v=20261212-23" defer></script>
+  <script src="/os/app.js?v=20261212-23" defer></script>
 </body>
 </html>

@@ -19,6 +19,8 @@ import {
   verifySchedulerToken,
 } from "./automations.js";
 import {
+  markAllNotificationsRead,
+  markNotificationRead,
   notify,
   pushOverview,
   removePushSubscription,
@@ -295,6 +297,27 @@ export async function handleAutomationRequest(request, env, { store, context, op
           publicOrigin: env.APP_ORIGIN,
         })),
       });
+    }
+
+    if (path === "/api/business/notifications/read-all" && method === "POST") {
+      requireCsrf(request, context.session);
+      return json(
+        await markAllNotificationsRead({ platformStore, businessId, now: nowIso() }),
+      );
+    }
+
+    const notificationReadMatch =
+      /^\/api\/business\/notifications\/([A-Za-z0-9-]{1,64})\/read$/.exec(path);
+    if (notificationReadMatch && method === "POST") {
+      requireCsrf(request, context.session);
+      return json(
+        await markNotificationRead({
+          platformStore,
+          businessId,
+          notificationId: notificationReadMatch[1],
+          now: nowIso(),
+        }),
+      );
     }
 
     if (path === "/api/business/notifications/subscribe" && method === "POST") {

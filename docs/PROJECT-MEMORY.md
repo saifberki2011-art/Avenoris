@@ -3,7 +3,7 @@
 This file is the durable product memory for Avenoris. Read it at the start of
 every session, together with `AGENTS.md`, before changing code.
 
-Last recorded: 2026-12-10.
+Last recorded: 2026-12-12.
 
 ## What Avenoris is
 
@@ -147,6 +147,48 @@ As of 2026-12-06, on branch `mission/avenoris-execution`:
 - Google read-only integrations use minimal scopes
   (`gmail.readonly`, `calendar.readonly`). The full send/write entries remain
   available for later, separately approved work.
+
+### Potential customers and mobile owner workflow (2026-12-12)
+
+- Migration `0018_prospects_notifications.sql` adds `leads`, `lead_events`,
+  `lead_drafts`, `lead_research_runs` and `notifications.read_at`. It is additive.
+- Public research uses OpenStreetMap Nominatim under ODbL, with a bounded city
+  search, a policy contact in the User-Agent and one homepage read per
+  candidate (up to 10 stored leads and 20 candidates per run). Robots rules
+  are checked; private data is not collected. The result keeps the OSM source
+  URL, licence, retrieval time, observed homepage facts and confidence basis.
+- Only businesses with enough public evidence are stored as qualified. The
+  possible problem and service fit are labelled as assumptions; they are never
+  presented as verified internal facts. Duplicate detection uses the normalised
+  website domain, with a name/location fallback.
+- A research request creates a real Research agent task and a research run.
+  Deterministic code performs the lookup; it does not require Claude. The
+  Assistant recognises a bounded research instruction (including a bare industry
+  such as “Find 2 barbershops in Amsterdam”), a supplied public URL
+  (“Research this business: https://…”) and “prepare an email … but do not send
+  it”. A supplied website is read directly; it must be an owned HTTPS host, not
+  a social profile. These branches run before any provider call.
+- Every qualified lead stores a notification event before push delivery is
+  attempted. With no subscribed device the status is `no_subscription`, not a
+  false delivery claim. The inbox stores unread/read state and links to
+  `/os/#leads/<id>`; it is the fallback when push is unavailable.
+- Drafts are stored with status `draft`. There is no lead send endpoint. The
+  Dutch draft uses stored facts and an explicitly cautious problem sentence; the
+  owner sends from their own mail client. Preparing a draft also creates a real
+  completed Sales agent task with the review and draft reference; it never calls
+  a provider and never contacts the business.
+- The `/os/` client has a five-tab mobile bar (Home, Leads, Agents, Automations,
+  Notifications), a mobile lead report, status/notes, a draft panel and an inbox.
+  The notification fetch refreshes after research and when the inbox opens.
+- Qualified leads require a public email or phone plus a supporting fact; a
+  reachable website alone is stored only if it has a contact channel. Social and
+  shared-directory hosts are never used as the duplicate identity. The
+  notification body includes the short selection reason.
+- Verified with a real public-source probe on 2026-12-12: two qualified
+  Amsterdam businesses, verified homepages, real public phone/email, and an
+  exact duplicate skip on the second run. The local `/os/` flow at 390×844 also
+  created three real leads, stored notification events and prepared a draft.
+  Physical push delivery, production auth and a real phone remain unverified.
 
 ## Source of truth
 

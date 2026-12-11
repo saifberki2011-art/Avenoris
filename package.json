@@ -28,7 +28,8 @@
     "check:n8n": "bun deploy/check-n8n-templates.mjs",
     "check:acceptance": "bun deploy/check-acceptance.mjs",
     "check:pwa": "bun deploy/check-pwa-city.mjs",
-    "check": "bun run typecheck && bun run check:schema && bun run check:ai && bun run check:claude && bun run check:agents && bun run check:automations && bun run check:vps && bun run check:pwa && bun run check:n8n-api && bun run check:tenant && bun run check:onboarding && bun run check:workflows && bun run check:orchestrator && bun run check:platform && bun run check:n8n && bun run check:acceptance && bun run build && bun run check:dashboard"
+    "check:leads": "bun deploy/check-leads.mjs",
+    "check": "bun run typecheck && bun run check:schema && bun run check:ai && bun run check:claude && bun run check:agents && bun run check:automations && bun run check:leads && bun run check:vps && bun run check:pwa && bun run check:n8n-api && bun run check:tenant && bun run check:onboarding && bun run check:workflows && bun run check:orchestrator && bun run check:platform && bun run check:n8n && bun run check:acceptance && bun run build && bun run check:dashboard"
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0"

@@ -38,6 +38,7 @@ const migrations = [
   "0015_automations_push.sql",
   "0016_scheduler_source.sql",
   "0017_n8n_sync_metrics.sql",
+  "0018_prospects_notifications.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrations) {

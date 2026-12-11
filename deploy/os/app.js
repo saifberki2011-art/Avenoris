@@ -110,6 +110,8 @@ const NAV_GROUPS = [
     items: [
       { id: 'tasks', label: 'Tasks', icon: 'tasks', count: 'tasks' },
       { id: 'approvals', label: 'Approvals', icon: 'approvals', count: 'approvals' },
+      { id: 'leads', label: 'Potential customers', icon: 'search', count: 'leads' },
+      { id: 'notifications', label: 'Notifications', icon: 'inbox', count: 'unread' },
       { id: 'automations', label: 'Automations', icon: 'workflows' },
       { id: 'workflows', label: 'Workflows', icon: 'workflows' },
       { id: 'orchestrator', label: 'Orchestrator', icon: 'orchestra' }
@@ -159,6 +161,8 @@ const AGENCY_NAV_GROUPS = [
       { id: 'bot-city', label: 'Agent City', icon: 'city' },
       { id: 'tasks', label: 'Tasks', icon: 'tasks', count: 'tasks' },
       { id: 'approvals', label: 'Approvals', icon: 'approvals', count: 'approvals' },
+      { id: 'leads', label: 'Potential customers', icon: 'search', count: 'leads' },
+      { id: 'notifications', label: 'Notifications', icon: 'inbox', count: 'unread' },
       { id: 'automations', label: 'Automations', icon: 'workflows' },
       { id: 'workflows', label: 'Workflows', icon: 'workflows' },
       { id: 'orchestrator', label: 'Orchestrator', icon: 'orchestra' }
@@ -231,7 +235,17 @@ const state = {
   n8nExecutionDetail: null,
   metricsSecret: null,
   schedulerSecret: null,
-  pushBusy: false
+  pushBusy: false,
+  leadStatus: 'all',
+  leadQuery: '',
+  selectedLeadId: null,
+  leadDetail: null,
+  leadDetailId: null,
+  leadDetailLoading: false,
+  leadDetailRequest: 0,
+  leadsBusy: false,
+  notificationsBusy: false,
+  notificationsLoaded: false
 };
 let lastFocus = null;
 
@@ -682,7 +696,7 @@ async function loadWorkspace() {
       optional('/api/business/agent-center'),
       optional('/api/business/assistant/history')
     ]);
-    const [usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerAudit, ownerRequests] = await Promise.all([
+    const [usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerAudit, ownerRequests, leadsData, notificationsData] = await Promise.all([
       optional('/api/business/ai-usage'),
       optional('/api/business/usage-limits'),
       optional('/api/business/team'),
@@ -703,10 +717,12 @@ async function loadWorkspace() {
       optional('/api/business/errors'),
       isPlatformOwner() ? optional('/api/owner/overview') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/audit') : Promise.resolve(null),
-      isPlatformOwner() ? optional('/api/owner/requests') : Promise.resolve(null)
+      isPlatformOwner() ? optional('/api/owner/requests') : Promise.resolve(null),
+      optional('/api/business/leads'),
+      optional('/api/business/notifications')
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, agentCenter, assistantHistory, usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerRequests };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, agentCenter, assistantHistory, usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerRequests, leads: leadsData, notifications: notificationsData };
     state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
@@ -790,6 +806,8 @@ function renderNav() {
     if (item.count === 'tasks') return Number(counts.tasksActive || 0);
     if (item.count === 'approvals') return Number(counts.tasksApproval || 0);
     if (item.count === 'clients') return pendingRequests;
+    if (item.count === 'leads') return Number((state.data?.leads?.counts?.new || 0) + (state.data?.leads?.counts?.qualified || 0));
+    if (item.count === 'unread') return Number(state.data?.notifications?.unread || 0);
     return 0;
   };
   $('#nav-scroll').innerHTML = groups.map((group) => `<div class="nav-group">
@@ -802,6 +820,31 @@ function renderNav() {
       </button>`;
     }).join('')}
   </div>`).join('');
+  renderMobileNav();
+}
+
+function renderMobileNav() {
+  const tabs = $$('[data-mobile-route]');
+  if (!tabs.length) return;
+  const leadCount = Number((state.data?.leads?.counts?.new || 0) + (state.data?.leads?.counts?.qualified || 0));
+  const unread = Number(state.data?.notifications?.unread || 0);
+  tabs.forEach((tab) => {
+    const active = tab.dataset.mobileRoute === state.route;
+    tab.classList.toggle('active', active);
+    if (active) tab.setAttribute('aria-current', 'page');
+    else tab.removeAttribute('aria-current');
+  });
+  const leadBadge = document.getElementById('mobile-lead-badge');
+  if (leadBadge) { leadBadge.textContent = leadCount > 99 ? '99+' : String(leadCount); leadBadge.hidden = leadCount === 0; }
+  const notificationBadge = document.getElementById('mobile-notification-badge');
+  if (notificationBadge) { notificationBadge.textContent = unread > 99 ? '99+' : String(unread); notificationBadge.hidden = unread === 0; }
+}
+
+function openLead(id) {
+  if (!/^[A-Za-z0-9-]{1,64}$/.test(String(id || ''))) return;
+  closeInspector();
+  closeNav();
+  location.hash = `leads/${id}`;
 }
 
 function navigate(route) {
@@ -855,8 +898,14 @@ function syncBodyLock() {
 function renderPage() {
   if (!state.me || !state.data || !$('#app') || $('#app').hidden) return;
   const raw = location.hash.replace(/^#\/?/, '') || (isPlatformOwner() ? 'overview' : 'command');
-  let route = ROUTES.has(raw) ? raw : (isPlatformOwner() ? 'overview' : 'command');
+  const [rawRoute, rawDetail] = raw.split('/');
+  let route = ROUTES.has(rawRoute) ? rawRoute : (isPlatformOwner() ? 'overview' : 'command');
   if (!state.me.activeBusiness && !OWNER_ROUTES.has(route) && route !== 'settings') route = 'overview';
+  if (route === 'leads') {
+    state.selectedLeadId = rawDetail && /^[A-Za-z0-9-]{1,64}$/.test(rawDetail) ? rawDetail : null;
+  } else {
+    state.selectedLeadId = null;
+  }
   state.route = route;
   const crumbRoot = $('#crumb-root');
   if (crumbRoot) crumbRoot.textContent = isPlatformOwner() ? 'Agency' : 'Workspace';
@@ -868,6 +917,7 @@ function renderPage() {
     if (active) item.setAttribute('aria-current', 'page');
     else item.removeAttribute('aria-current');
   });
+  renderMobileNav();
 
   const pages = {
     overview: renderAgencyOverview,
@@ -879,6 +929,8 @@ function renderPage() {
     departments: renderDepartmentsPage,
     tasks: renderTasksPage,
     approvals: renderApprovalsPage,
+    leads: renderLeadsPage,
+    notifications: renderNotificationsPage,
     automations: renderAutomationsPage,
     workflows: renderWorkflowsPage,
     orchestrator: renderOrchestratorPage,
@@ -918,6 +970,15 @@ function renderPage() {
   window.scrollTo(0, 0);
   if (route === 'agents' || route === 'bot-city') startAgentPolling();
   else stopAgentPolling();
+  if (route === 'leads' && state.selectedLeadId && state.leadDetailId !== state.selectedLeadId && !state.leadDetailLoading) {
+    loadLeadDetail(state.selectedLeadId);
+  }
+  if (route === 'notifications' && !state.notificationsLoaded) {
+    state.notificationsLoaded = true;
+    refreshNotifications();
+  } else if (route !== 'notifications') {
+    state.notificationsLoaded = false;
+  }
 }
 
 function afterRender() {
@@ -929,6 +990,7 @@ function afterRender() {
     startAgentPolling();
   }
   if (state.route === 'bot-city') mountCity();
+  if (state.route === 'leads') applyLeadFilters();
 }
 
 function updateSyncState() {
@@ -1184,6 +1246,7 @@ function renderCommand() {
           ${panel('Approvals', `${approvalTasks.length} waiting`, `<div class="panel-body tight">${approvalTasks.length ? approvalTasks.slice(0, 4).map(taskListRow).join('') : empty('No approvals waiting', 'No human decision is queued.')}</div>`)}
           ${panel('Recent activity', plural((activity?.activity || []).length, 'event'), `<div class="panel-body tight">${activityList(activity?.activity || [], 5)}</div>`)}
         </div>
+        ${panel('New potential customers', leadCountLabel(), `<div class="panel-body tight">${homeLeadRows()}</div><div class="panel-foot"><button class="text-link" type="button" data-route="leads">Open potential customers ${icon('arrow')}</button><span class="panel-meta">${esc(leadSourceLabel())}</span></div>`)}
       </div>
 
       <div class="stack">
@@ -1198,6 +1261,7 @@ function renderCommand() {
           <div style="margin-top:12px">${notice(ai.reason || (ai.configured ? 'Provider and model are configured server-side.' : 'No provider credentials are present.'), ai.configured ? '' : 'warning')}</div>
           <button class="button secondary wide" style="margin-top:12px" type="button" data-route="ai-engine">Open AI engine</button>
         </div>`)}
+        ${panel('Notifications', notificationCountLabel(), `<div class="panel-body tight">${homeNotificationRows()}</div><div class="panel-foot"><button class="text-link" type="button" data-route="notifications">Open notifications ${icon('arrow')}</button><span class="panel-meta">${esc(notificationDeliveryLabel())}</span></div>`)}
         ${panel('Attention', failedTasks.length ? `${failedTasks.length} failed` : 'Clear', `<div class="panel-body tight">
           ${failedTasks.length ? failedTasks.slice(0, 3).map(taskListRow).join('') : `<div class="panel-body">${notice('No failed execution in the newest task rows.', '', 'check')}</div>`}
         </div>`)}
@@ -3259,8 +3323,8 @@ function renderPushSettingsPanel() {
                 ? 'attention'
                 : 'idle';
           const label = {
-            sent: 'Delivered',
-            partial: 'Partial',
+            sent: 'Push accepted',
+            partial: 'Partly accepted',
             failed: 'Failed',
             no_subscription: 'No device',
             suppressed: 'Category off',
@@ -4134,6 +4198,556 @@ function renderPlatformPage() {
         <div class="fact-row"><span>Configured</span><strong>${owner.ai?.configured ? 'yes' : 'no'}</strong></div>
       </div><p class="section-note" style="margin-top:12px">This surface is hidden from customers and public visitors. /agency/ and every platform endpoint enforce the platform_owner role server-side.</p></div>`)}
     </div>`;
+}
+
+/* — Potential customers and notifications — */
+const LEAD_STATUS_META = Object.freeze({
+  new: { label: 'New', tone: 'attention' },
+  researching: { label: 'Researching', tone: 'idle' },
+  qualified: { label: 'Qualified', tone: 'live' },
+  interesting: { label: 'Interesting', tone: 'attention' },
+  rejected: { label: 'Rejected', tone: 'failed' },
+  contacted: { label: 'Contacted', tone: 'paused' },
+  converted: { label: 'Converted', tone: 'live' }
+});
+
+const NOTIFICATION_CATEGORY_LABELS = Object.freeze({
+  lead_found: 'Potential customer found',
+  automation_failed: 'Automation failed',
+  automation_repeated_failure: 'Automation keeps failing',
+  integration_disconnected: 'Integration needs attention',
+  approval_needed: 'Approval needed',
+  agent_blocked: 'Agent blocked',
+  critical_error: 'System error',
+  task_completed: 'Task completed'
+});
+
+function leadStatusMeta(status) {
+  return LEAD_STATUS_META[status] || { label: String(status || 'Unknown').replaceAll('_', ' '), tone: 'idle' };
+}
+
+function leadsData() {
+  const data = state.data?.leads;
+  return data && !data.__unavailable ? data : null;
+}
+
+function notificationsData() {
+  const data = state.data?.notifications;
+  return data && !data.__unavailable ? data : null;
+}
+
+function leadSourceLabel() {
+  return leadsData()?.research?.sourceName || 'Public business records';
+}
+
+function leadCountLabel() {
+  const data = leadsData();
+  if (!data) return 'Unavailable';
+  const counts = data.counts || {};
+  return `${number(counts.new || 0)} new · ${number(counts.qualified || 0)} qualified`;
+}
+
+function notificationCountLabel() {
+  const data = notificationsData();
+  if (!data) return 'Unavailable';
+  const unread = Number(data.unread || 0);
+  return unread ? `${number(unread)} unread` : 'All read';
+}
+
+function notificationDeliveryLabel() {
+  const data = notificationsData();
+  if (!data) return 'Status unavailable';
+  if (!data.configured) return 'Push not configured';
+  return data.subscriptions?.length ? `${number(data.subscriptions.length)} push endpoint${data.subscriptions.length === 1 ? '' : 's'} on record` : 'No push endpoint on record';
+}
+
+function leadTone(confidence) {
+  return confidence === 'high' ? 'live' : confidence === 'medium' ? 'attention' : 'idle';
+}
+
+function leadFromList(id) {
+  return (leadsData()?.leads || []).find((lead) => lead.id === id) || null;
+}
+
+function leadContact(lead) {
+  return lead?.contact || {};
+}
+
+function leadContactVerified(lead) {
+  return Boolean(leadContact(lead).verified);
+}
+
+function safeExternalHref(url) {
+  const value = String(url || '').trim();
+  return /^https?:\/\//i.test(value) ? value : '#';
+}
+
+function safeInternalHref(url, fallback = '/os/#notifications') {
+  const value = String(url || '').trim();
+  return value === '/os/' || value.startsWith('/os/#') || value.startsWith('/os/') ? value : fallback;
+}
+
+function safeWebLink(url, label = '') {
+  const value = String(url || '').trim();
+  if (!/^https?:\/\//i.test(value)) return esc(label || value || '—');
+  return `<a href="${esc(value)}" target="_blank" rel="noopener noreferrer">${esc(label || value)}</a>`;
+}
+
+function leadRow(lead, compact = false) {
+  const meta = leadStatusMeta(lead.status);
+  const contact = leadContact(lead);
+  const reason = lead.whySelected || 'Stored public record; no selection reason was returned.';
+  return `<button class="lead-row${compact ? ' compact' : ''}" type="button" data-lead-open="${esc(lead.id)}" data-lead-row data-lead-filter-status="${esc(lead.status)}" data-lead-filter-text="${esc(`${lead.name || ''} ${lead.industryLabel || ''} ${lead.location || ''}`.toLowerCase())}">
+    <span class="lead-row-main">
+      <span class="lead-row-title"><strong>${esc(lead.name || 'Unnamed business')}</strong><span class="lead-state ${meta.tone}">${esc(meta.label)}</span></span>
+      <span class="lead-row-meta">${esc(lead.industryLabel || lead.industry || 'Industry unknown')} · ${esc(lead.location || 'Location unknown')}</span>
+      <span class="lead-row-why">${esc(short(reason, compact ? 96 : 150))}</span>
+      <span class="lead-row-tags">
+        <span class="lead-tag ${leadTone(lead.confidence)}">${esc(lead.confidence || 'low')} confidence</span>
+        <span class="lead-tag ${leadContactVerified(lead) ? 'live' : 'idle'}">${leadContactVerified(lead) ? 'Contact verified' : 'Contact unverified'}</span>
+        ${lead.domain ? `<span class="lead-tag">${esc(lead.domain)}</span>` : ''}
+      </span>
+    </span>
+    <span class="list-chevron">${icon('chevron')}</span>
+  </button>`;
+}
+
+function leadStatusFilter(status, label, count) {
+  const active = state.leadStatus === status;
+  return `<button class="filter-chip${active ? ' active' : ''}" type="button" data-lead-filter="${esc(status)}" aria-pressed="${active ? 'true' : 'false'}">${esc(label)} <span>${number(count || 0)}</span></button>`;
+}
+
+function leadFilteredCounts(data) {
+  const counts = data?.counts || {};
+  const total = Number(counts.total || (data?.leads || []).length || 0);
+  return { ...counts, total };
+}
+
+function leadListEmpty() {
+  return `<div class="lead-filter-empty" id="lead-filter-empty" hidden><div class="small-empty">No stored lead matches this filter.</div></div>`;
+}
+
+function renderLeadResearchForm() {
+  if (!isOwner()) return notice('Only the workspace owner can start customer research. Nothing was sent.', 'warning', 'lock');
+  return `<section class="panel lead-research-panel">
+    <div class="panel-head"><h2>Find potential customers</h2><span class="panel-meta">real public research · no paid AI</span></div>
+    <form id="lead-research-form" class="panel-body settings-form">
+      <div class="form-row lead-research-row">
+        <div class="field"><label for="lead-industry">Industry or search</label><input id="lead-industry" name="industry" maxlength="120" required placeholder="Barbershops, construction, restaurants" autocomplete="off"><datalist id="lead-industry-options"><option value="Barbershops"><option value="Construction"><option value="Restaurants"><option value="Cleaning"><option value="Plumbers"><option value="Accountants"><option value="Real estate"><option value="Dentists"></datalist></div>
+        <div class="field"><label for="lead-location">Location</label><input id="lead-location" name="location" maxlength="120" required placeholder="Amsterdam" autocomplete="off"></div>
+        <div class="field lead-count-field"><label for="lead-count">How many</label><select id="lead-count" name="count"><option value="1">1</option><option value="2">2</option><option value="3" selected>3</option><option value="4">4</option><option value="5">5</option><option value="10">10</option></select></div>
+      </div>
+      <div class="form-actions"><button class="button primary" type="submit" ${state.leadsBusy ? 'disabled' : ''}>${state.leadsBusy ? 'Researching public records…' : 'Research potential customers'}</button><span class="panel-meta" id="lead-research-status" role="status" aria-live="polite">${state.leadsBusy ? 'Reading public listings. This can take up to 35 seconds. Do not close the tab.' : 'A bounded public search. Sources are stored. No customer is contacted.'}</span></div>
+    </form>
+  </section>`;
+}
+
+function renderLeadsPage() {
+  if (state.selectedLeadId) return renderLeadDetailPage();
+  const data = leadsData();
+  const envelope = state.data?.leads;
+  const counts = leadFilteredCounts(data);
+  const rows = data?.leads || [];
+  const source = data?.research;
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Growth', 'Potential customers', 'Research real businesses, keep the evidence beside every claim, and decide personally who to contact.', `
+      <span class="head-meta">${data ? `${number(counts.total || 0)} stored` : 'Lead data unavailable'}</span>
+      <button class="button secondary" type="button" data-lead-refresh>${icon('refresh')} Refresh</button>
+    `)}
+    ${envelope?.__unavailable ? notice(envelope.message || 'The potential-customer API is unavailable. No lead data was inferred.', 'warning') : ''}
+    ${renderLeadResearchForm()}
+    ${data ? metrics([
+      { label: 'Total leads', count: Number(counts.total || 0), note: 'Stored in this workspace' },
+      { label: 'New', count: Number(counts.new || 0), note: 'Awaiting your review' },
+      { label: 'Qualified', count: Number(counts.qualified || 0), note: 'Enough public evidence' },
+      { label: 'Interesting', count: Number(counts.interesting || 0), note: 'Your shortlist' }
+    ]) : ''}
+    <div class="lead-workbench">
+      <section class="panel lead-list-panel">
+        <div class="panel-head"><h2>Stored prospects</h2><span class="panel-meta">${esc(source?.sourceName || 'No source loaded')}</span></div>
+        <div class="lead-toolbar">
+          <div class="field grow"><label for="lead-search">Search leads</label><input id="lead-search" type="search" placeholder="Business, industry or city" autocomplete="off" value="${esc(state.leadQuery || '')}"></div>
+          <div class="lead-filters" role="group" aria-label="Filter by lead status">
+            ${leadStatusFilter('all', 'All', counts.total)}
+            ${leadStatusFilter('new', 'New', counts.new)}
+            ${leadStatusFilter('researching', 'Researching', counts.researching)}
+            ${leadStatusFilter('qualified', 'Qualified', counts.qualified)}
+            ${leadStatusFilter('interesting', 'Interesting', counts.interesting)}
+            ${leadStatusFilter('contacted', 'Contacted', counts.contacted)}
+            ${leadStatusFilter('rejected', 'Rejected', counts.rejected)}
+            ${leadStatusFilter('converted', 'Converted', counts.converted)}
+          </div>
+        </div>
+        <div class="lead-list">
+          ${rows.length
+            ? rows.map((lead) => leadRow(lead)).join('')
+            : envelope?.__unavailable
+              ? `<div class="panel-body">${notice('Lead records are unavailable. No empty result is inferred from a failed request.', 'warning')}</div>`
+              : `<div class="panel-body">${empty('No potential customers yet', isOwner() ? 'Start a bounded research task above. Only real public records are stored; nothing is contacted.' : 'The owner has not stored a potential customer yet.', 'search')}</div>`}
+          ${leadListEmpty()}
+        </div>
+      </section>
+      <aside class="panel lead-source-panel">
+        <div class="panel-head"><h2>Research source</h2><span class="panel-meta">public data</span></div>
+        <div class="panel-body">
+          <p class="lead-source-copy">${esc(source?.sourceName || 'OpenStreetMap Nominatim')} returns public business listings. Avenoris fetches the business homepage only when robots rules allow it. No private data is collected.</p>
+          <div class="fact-list">
+            <div class="fact-row"><span>Source</span><strong>${source?.sourceUrl ? safeWebLink(source.sourceUrl, 'OpenStreetMap') : 'Not loaded'}</strong></div>
+            <div class="fact-row"><span>Licence</span><strong>${esc(source?.license || 'OpenStreetMap ODbL')}</strong></div>
+            <div class="fact-row"><span>Request limit</span><strong>${number(source?.maxCount || 10)} leads per task</strong></div>
+          </div>
+          <p class="section-note lead-source-foot">Facts come from the listing and, when fetched, the public homepage. The suggested problem is an assumption until you verify it. No email is sent from Avenoris.</p>
+        </div>
+      </aside>
+    </div>`;
+}
+
+function renderLeadDetailPage() {
+  const detail = state.leadDetail;
+  const listLead = leadFromList(state.selectedLeadId);
+  if (detail?.__error) {
+    $('#view').innerHTML = `${pageHead('Workspace / Growth', 'Lead report', 'The stored report could not be loaded.')}
+      ${notice(detail.__error, 'warning')}<div class="form-actions"><button class="button secondary" type="button" data-lead-retry>${icon('refresh')} Try again</button><button class="button ghost" type="button" data-lead-back>${icon('arrowUp')} Back to potential customers</button></div>`;
+    return;
+  }
+  if (!detail || state.leadDetailId !== state.selectedLeadId) {
+    $('#view').innerHTML = `${pageHead('Workspace / Growth', 'Lead report', 'Reading the stored report and its sources.')}
+      ${panel('Stored report', 'loading', `<div class="panel-body">${notice('Reading the stored lead from the backend. No detail is inferred from the list row.', '', 'clock')}</div>`)}`;
+    return;
+  }
+  const lead = detail.lead || listLead;
+  if (!lead) {
+    $('#view').innerHTML = `${pageHead('Workspace / Growth', 'Lead report', 'This lead is not stored in the workspace.')}
+      ${notice('The requested lead was not found. No report is shown.', 'warning')}<button class="button secondary" type="button" data-lead-back>${icon('arrowUp')} Back to potential customers</button>`;
+    return;
+  }
+  const meta = leadStatusMeta(lead.status);
+  const contact = leadContact(lead);
+  const sources = Array.isArray(lead.sources) ? lead.sources : [];
+  const services = Array.isArray(lead.suggestedServices) ? lead.suggestedServices : [];
+  const events = detail.events || [];
+  const drafts = detail.drafts || [];
+  const verifiedContact = leadContactVerified(lead);
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Growth', 'Lead report', `${lead.industryLabel || lead.industry || 'Industry unknown'} · ${lead.location || 'Location unknown'}`, `<button class="button secondary" type="button" data-lead-back>${icon('arrowUp')} All prospects</button>`)}
+    <div class="lead-report-head">
+      <div><p class="eyebrow">Potential customer report</p><h2 class="lead-report-title">${esc(lead.name || 'Unnamed business')}</h2><p class="lead-report-sub">${esc(lead.whySelected || 'No selection reason was stored.')}</p></div>
+      <div class="lead-report-badges"><span class="lead-state ${meta.tone}">${esc(meta.label)}</span><span class="lead-tag ${leadTone(lead.confidence)}">${esc(lead.confidence || 'low')} confidence</span><span class="lead-tag ${verifiedContact ? 'live' : 'idle'}">${verifiedContact ? 'Contact verified' : 'Contact unverified'}</span></div>
+    </div>
+    ${notice(lead.problemIsAssumption ? 'The possible problem is a research assumption, not a verified fact. Check it before you use it.' : 'The stored problem is supported by the listed evidence. Check the source before outreach.', lead.problemIsAssumption ? 'warning' : '', 'alert')}
+    <div class="lead-report-grid">
+      <div class="stack">
+        ${panel('Verified facts', 'public listing + homepage', `<div class="panel-body">
+          <div class="fact-list lead-fact-list">
+            <div class="fact-row"><span>Business</span><strong>${esc(lead.name || 'Unknown')} <span class="lead-verified">${icon('check')} listed</span></strong></div>
+            <div class="fact-row"><span>Industry</span><strong>${esc(lead.industryLabel || lead.industry || 'Unknown')}</strong></div>
+            <div class="fact-row"><span>Location</span><strong>${esc(lead.location || 'Unknown')}${lead.address ? `<small>${esc(lead.address)}</small>` : ''}</strong></div>
+            <div class="fact-row"><span>Website</span><strong>${lead.website ? safeWebLink(lead.website, lead.domain || lead.website) : 'Unknown / unverified'}${lead.observed?.websiteVerified ? ' <span class="lead-verified">verified fetch</span>' : ''}</strong></div>
+            <div class="fact-row"><span>Public email</span><strong>${contact.email ? `<a href="mailto:${esc(contact.email)}">${esc(contact.email)}</a>${contact.verified ? '' : ' <span class="lead-assumption">unverified</span>'}` : 'Unknown / unverified'}</strong></div>
+            <div class="fact-row"><span>Public phone</span><strong>${contact.phone ? `<a href="tel:${esc(contact.phone.replace(/[^+\d]/g, ''))}">${esc(contact.phone)}</a>${contact.verified ? '' : ' <span class="lead-assumption">unverified</span>'}` : 'Unknown / unverified'}</strong></div>
+            <div class="fact-row"><span>Research date</span><strong>${esc(date(lead.researchDate))}</strong></div>
+          </div>
+          <p class="section-note lead-source-foot">A listing is a public directory record, not a guarantee that the business is still trading. Contact details are only shown when a public source provided them.</p>
+        </div>`)}
+        ${panel('Possible problem', lead.problemIsAssumption ? 'assumption to validate' : 'evidence noted', `<div class="panel-body"><p class="lead-problem">${esc(lead.possibleProblem || 'No possible problem was stored.')}</p><div class="lead-evidence"><span class="lead-assumption">${lead.problemIsAssumption ? 'Assumption' : 'Evidence'}</span><p>${esc(lead.problemEvidence || 'No evidence was recorded.')}</p></div></div>`)}
+        ${panel('Suggested Avenoris services', `${services.length} suggestions`, `<div class="panel-body">${services.length ? `<ul class="lead-services">${services.map((service) => `<li>${icon('check')}<span>${esc(typeof service === 'string' ? service : service.name || 'Service')}</span></li>`).join('')}</ul>` : empty('No service suggestion', 'The research task did not store a suggested service. Do not invent one.', 'workflows')}</div>`)}
+        ${panel('Why this company', 'selection basis', `<div class="panel-body"><p class="lead-why">${esc(lead.whySelected || 'No selection basis was stored.')}</p><div class="lead-confidence"><span class="lead-tag ${leadTone(lead.confidence)}">${esc(lead.confidence || 'low')} confidence</span><p>${esc(lead.confidenceBasis || 'No confidence basis was recorded.')}</p></div></div>`)}
+        ${panel('Sources', `${sources.length} records`, `<div class="panel-body">${sources.length ? `<div class="lead-sources">${sources.map((source) => `<a class="lead-source-link" href="${esc(safeExternalHref(source.url))}" target="_blank" rel="noopener noreferrer">${icon('external')}<span><strong>${esc(source.name || 'Public source')}</strong><small>${esc(source.retrievedAt ? relative(source.retrievedAt) : '')}${source.license ? ` · ${esc(source.license)}` : ''}</small></span></a>`).join('')}</div>` : empty('No sources stored', 'Do not treat this report as verified without a source.', 'alert')}</div>`)}
+      </div>
+      <div class="stack">
+        ${panel('Contact', verifiedContact ? 'verified public contact' : 'unverified', `<div class="panel-body"><p class="section-note" style="margin-top:0">${verifiedContact ? 'At least one public contact detail was present in the listing or fetched homepage.' : 'No public contact detail is verified. Do not guess an email address or phone number.'}</p><div class="lead-contact-list"><div><span>Email</span><strong>${contact.email ? esc(contact.email) : 'Unknown'}</strong></div><div><span>Phone</span><strong>${contact.phone ? esc(contact.phone) : 'Unknown'}</strong></div><div><span>Website</span><strong>${lead.website ? safeWebLink(lead.website, lead.domain || 'Open website') : 'Unknown'}</strong></div><div><span>Source</span><strong>${esc(contact.source || 'Public listing')}</strong></div></div></div>`)}
+        ${panel('Your decision', isOwner() ? 'stored in this workspace' : 'owner only', isOwner() ? `<form id="lead-update-form" data-lead-id="${esc(lead.id)}" class="panel-body settings-form">
+          <div class="field"><label for="lead-status">Lead status</label><select id="lead-status" name="status">${Object.entries(LEAD_STATUS_META).map(([value, item]) => `<option value="${value}"${lead.status === value ? ' selected' : ''}>${esc(item.label)}</option>`).join('')}</select></div>
+          <div class="field"><label for="lead-notes">Notes</label><textarea id="lead-notes" name="notes" maxlength="2000" rows="4" placeholder="What did you verify? What do you want to do next?">${esc(lead.notes || '')}</textarea></div>
+          <div class="form-actions"><button class="button primary" type="submit">Save lead</button><span class="panel-meta">No message is sent</span></div>
+        </form>` : `<div class="panel-body">${notice('Only the owner can change a lead status or add notes.', 'warning', 'lock')}</div>`)}
+        ${panel('Outreach draft', 'draft only', `<div class="panel-body">
+          <p class="section-note" style="margin-top:0">Avenoris prepares a draft from stored facts. It has no send action for leads. You decide whether to contact the business.</p>
+          ${isOwner() ? `<form id="lead-draft-form" data-lead-id="${esc(lead.id)}" class="lead-draft-form"><div class="field"><label for="lead-draft-tone">Tone</label><select id="lead-draft-tone" name="tone"><option value="professional">Professional</option><option value="friendly">Friendly</option></select></div><button class="button secondary" type="submit">${icon('edit')} Prepare draft</button></form>` : ''}
+          ${!contact.email ? notice('No verified email is stored. The draft can be prepared, but there is no recipient to send it to.', 'warning', 'lock') : ''}
+          ${drafts.length ? `<div class="lead-drafts">${drafts.map((draft) => `<article class="lead-draft"><div class="lead-draft-head"><strong>${esc(draft.subject || 'Outreach draft')}</strong><span>${esc(date(draft.createdAt))}</span></div><pre>${esc(draft.body || '')}</pre><p class="lead-draft-note">${icon('lock')} Draft only — nothing sent</p></article>`).join('')}</div>` : ''}
+        </div>`)}
+        ${panel('History', `${events.length} events`, `<div class="panel-body tight">${events.length ? `<div class="lead-history">${events.map((event) => `<div class="lead-history-row"><span class="lead-history-mark">${statusDot(event.kind === 'status_change' ? 'active' : 'idle')}</span><span><strong>${esc(String(event.kind || 'event').replaceAll('_', ' '))}</strong><small>${esc(event.detail || '')}${event.actorName ? ` · ${esc(event.actorName)}` : ''}</small></span><time>${esc(relative(event.createdAt))}</time></div>`).join('')}</div>` : `<div class="panel-body"><p class="section-note">No lead history has been stored yet.</p></div>`}</div>`)}
+      </div>
+    </div>`;
+}
+
+async function loadLeadDetail(id, force = false) {
+  if (!id) return;
+  if (!force && state.leadDetailId === id && state.leadDetail && !state.leadDetail.__error) return;
+  const requestToken = (state.leadDetailRequest = Number(state.leadDetailRequest || 0) + 1);
+  state.leadDetailLoading = true;
+  if (state.route === 'leads' && state.selectedLeadId === id) renderPage();
+  try {
+    const data = await api(`/api/business/leads/${encodeURIComponent(id)}`);
+    if (state.selectedLeadId !== id) return;
+    state.leadDetail = data;
+    state.leadDetailId = id;
+  } catch (error) {
+    if (state.selectedLeadId !== id) return;
+    state.leadDetail = { __error: error.message };
+    state.leadDetailId = id;
+  } finally {
+    if (state.leadDetailRequest !== requestToken) return;
+    state.leadDetailLoading = false;
+    if (state.route === 'leads' && state.selectedLeadId === id) renderPage();
+  }
+}
+
+async function refreshLeads() {
+  try {
+    const data = await api('/api/business/leads');
+    state.data.leads = data;
+    renderNav();
+    if (state.route === 'leads') renderPage();
+    return data;
+  } catch (error) {
+    toast(error.message);
+    return null;
+  }
+}
+
+async function refreshNotifications({ render = true } = {}) {
+  try {
+    const data = await api('/api/business/notifications');
+    state.data.notifications = data;
+    state.notificationsLoaded = true;
+    renderNav();
+    if (render && state.route === 'notifications') renderPage();
+    return data;
+  } catch (error) {
+    state.data.notifications = { __unavailable: true, message: error.message, events: [], unread: 0, subscriptions: [], configured: false };
+    state.notificationsLoaded = true;
+    renderNav();
+    if (render && state.route === 'notifications') renderPage();
+    return null;
+  }
+}
+
+function applyLeadFilters() {
+  const search = document.getElementById('lead-search');
+  if (!search) return;
+  const query = String(search.value || '').trim().toLowerCase();
+  state.leadQuery = query;
+  let visible = 0;
+  $$('[data-lead-row]').forEach((row) => {
+    const statusMatch = state.leadStatus === 'all' || row.dataset.leadFilterStatus === state.leadStatus;
+    const textMatch = !query || String(row.dataset.leadFilterText || '').includes(query);
+    const show = statusMatch && textMatch;
+    row.hidden = !show;
+    if (show) visible += 1;
+  });
+  const empty = document.getElementById('lead-filter-empty');
+  if (empty) empty.hidden = visible > 0 || !$$('[data-lead-row]').length;
+}
+
+async function submitLeadResearch(form) {
+  if (state.leadsBusy) return;
+  const button = form.querySelector('button[type="submit"]');
+  const status = document.getElementById('lead-research-status');
+  const industry = form.elements.industry?.value.trim() || '';
+  const location = form.elements.location?.value.trim() || '';
+  const count = Number(form.elements.count?.value || 3);
+  if (!industry || !location) {
+    toast('Enter an industry and a city or region.');
+    return;
+  }
+  state.leadsBusy = true;
+  if (button) button.disabled = true;
+  if (button) button.textContent = 'Researching public records…';
+  if (status) status.textContent = 'Reading public listings. This can take up to 35 seconds. Do not close the tab.';
+  try {
+    const result = await api('/api/business/leads/research', {
+      method: 'POST',
+      headers: csrfJson(),
+      body: JSON.stringify({ industry, location, count })
+    });
+    state.leadsBusy = false;
+    await refreshLeads();
+    await refreshNotifications({ render: false });
+    const created = Number(result.created || 0);
+    const duplicates = Number(result.duplicates || 0);
+    const events = Array.isArray(result.notifications) ? result.notifications.length : 0;
+    const pushed = Array.isArray(result.notifications) ? result.notifications.filter((event) => event.status === 'sent').length : 0;
+    toast(created
+      ? `${created} new potential customer${created === 1 ? '' : 's'} stored${duplicates ? ` · ${duplicates} duplicate${duplicates === 1 ? '' : 's'} skipped` : ''}${events ? ` · ${events} notification event${events === 1 ? '' : 's'} recorded` : ''}${pushed ? ` · ${pushed} push accepted` : ''}.`
+      : `Research completed. No new qualified lead was stored${duplicates ? `; ${duplicates} duplicate${duplicates === 1 ? '' : 's'} skipped` : ''}.`);
+  } catch (error) {
+    toast(error.message);
+    if (status) status.textContent = error.message;
+  } finally {
+    state.leadsBusy = false;
+    if (button?.isConnected) button.disabled = false;
+    if (button?.isConnected) button.textContent = 'Research potential customers';
+  }
+}
+
+async function submitLeadUpdate(form) {
+  const id = form.dataset.leadId;
+  const button = form.querySelector('button[type="submit"]');
+  if (!id || !button) return;
+  button.disabled = true;
+  try {
+    const result = await api(`/api/business/leads/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: csrfJson(),
+      body: JSON.stringify({
+        status: form.elements.status?.value || 'new',
+        notes: form.elements.notes?.value || ''
+      })
+    });
+    if (state.leadDetail?.lead) state.leadDetail.lead = result.lead;
+    await refreshLeads();
+    await loadLeadDetail(id, true);
+    toast('Lead saved. No message was sent.');
+  } catch (error) {
+    toast(error.message);
+    if (button.isConnected) button.disabled = false;
+  }
+}
+
+async function submitLeadDraft(form) {
+  const id = form.dataset.leadId;
+  const button = form.querySelector('button[type="submit"]');
+  if (!id || !button) return;
+  button.disabled = true;
+  try {
+    const result = await api(`/api/business/leads/${encodeURIComponent(id)}/drafts`, {
+      method: 'POST',
+      headers: csrfJson(),
+      body: JSON.stringify({ tone: form.elements.tone?.value || 'professional' })
+    });
+    if (state.leadDetail) state.leadDetail.drafts = [result.draft, ...(state.leadDetail.drafts || [])];
+    renderPage();
+    toast(result.warning || 'Draft prepared. It was not sent.');
+  } catch (error) {
+    toast(error.message);
+    if (button.isConnected) button.disabled = false;
+  }
+}
+
+function homeLeadRows() {
+  const data = leadsData();
+  if (!data) return `<div class="small-empty">Lead data is unavailable. Nothing is inferred.</div>`;
+  const leads = (data.leads || []).slice(0, 3);
+  return leads.length ? leads.map((lead) => leadRow(lead, true)).join('') : `<div class="small-empty">No potential customer is stored yet. Start research from the potential-customer page.</div>`;
+}
+
+function homeNotificationRows() {
+  const data = notificationsData();
+  if (!data) return `<div class="small-empty">Notification data is unavailable. Nothing is inferred.</div>`;
+  const events = (data.events || []).filter((event) => !event.readAt).slice(0, 3);
+  return events.length ? events.map((event) => `<a class="notification-mini" href="${esc(safeInternalHref(event.url))}"><span class="notification-mini-mark">${statusDot(event.severity === 'critical' ? 'failed' : event.severity === 'info' ? 'active' : 'attention')}</span><span><strong>${esc(event.title || 'Notification')}</strong><small>${esc(short(event.body || '', 72))}</small></span><time>${esc(relative(event.createdAt))}</time></a>`).join('') : `<div class="small-empty">No unread notification. The backend record is visible on the notification page.</div>`;
+}
+
+function notificationStatusMeta(event) {
+  const status = String(event.status || 'pending');
+  const labels = {
+    sent: 'Push accepted',
+    partial: 'Partly accepted',
+    failed: 'Delivery failed',
+    pending: 'Pending',
+    no_subscription: 'No device',
+    suppressed: 'Muted'
+  };
+  return { label: labels[status] || status, tone: status === 'sent' ? 'live' : status === 'failed' ? 'failed' : 'attention' };
+}
+
+function notificationEventRow(event) {
+  const meta = notificationStatusMeta(event);
+  const category = NOTIFICATION_CATEGORY_LABELS[event.category] || String(event.category || 'Notification').replaceAll('_', ' ');
+  return `<article class="notification-row${event.readAt ? '' : ' unread'}" data-notification-row="${esc(event.id)}">
+    <span class="notification-mark">${statusDot(event.severity === 'critical' ? 'failed' : meta.tone)}</span>
+    <div class="notification-main">
+      <div class="notification-head"><span class="notification-category">${esc(category)}</span><span class="notification-state ${meta.tone}">${esc(meta.label)}</span></div>
+      <strong>${esc(event.title || 'Avenoris notification')}</strong>
+      <p>${esc(event.body || 'No message body was stored.')}</p>
+      <div class="notification-meta"><span>${esc(relative(event.createdAt))}</span>${event.delivered !== undefined ? `<span>${number(event.delivered || 0)} / ${number(event.attempted || 0)} devices</span>` : ''}${event.error ? `<span class="notification-error">${esc(event.error)}</span>` : ''}</div>
+    </div>
+    <div class="notification-actions">
+      <a class="button small secondary" href="${esc(safeInternalHref(event.url))}">Open</a>
+      ${event.readAt ? '<span class="notification-read">Read</span>' : `<button class="button small ghost" type="button" data-notification-read="${esc(event.id)}">Mark read</button>`}
+    </div>
+  </article>`;
+}
+
+function renderNotificationsPage() {
+  const data = notificationsData();
+  const envelope = state.data?.notifications;
+  const events = data?.events || [];
+  const unread = Number(data?.unread || 0);
+  const failed = events.filter((event) => ['failed', 'partial'].includes(event.status)).length;
+  const subscriptions = data?.subscriptions || [];
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Signals', 'Notifications', 'Stored push events, delivery outcomes and the alerts that need your attention.', `
+      <span class="head-meta">${data ? `${number(unread)} unread` : 'Notification data unavailable'}</span>
+      ${data && unread ? `<button class="button secondary" type="button" data-notification-read-all>${icon('check')} Mark all read</button>` : ''}
+    `)}
+    ${envelope?.__unavailable ? notice(envelope.message || 'The notification API is unavailable. Nothing is shown as delivered.', 'warning') : ''}
+    ${data ? metrics([
+      { label: 'Stored events', count: events.length, note: 'From this workspace' },
+      { label: 'Unread', count: unread, note: 'Open one to act', signal: unread > 0 },
+      { label: 'Delivery problems', count: failed, note: 'Failed or partial attempts' },
+      { label: 'Push endpoints', count: subscriptions.length, note: 'Stored subscription records' }
+    ]) : ''}
+    <div class="notification-layout">
+      <section class="panel">
+        <div class="panel-head"><h2>Notification inbox</h2><span class="panel-meta">server stored</span></div>
+        <div class="notification-list">${events.length
+          ? events.map(notificationEventRow).join('')
+          : envelope?.__unavailable
+            ? `<div class="panel-body">${notice('Notification records are unavailable. No empty result is inferred from a failed request.', 'warning')}</div>`
+            : `<div class="panel-body">${empty('No notifications yet', 'A new qualified lead, a failed automation or an approval request will appear here. Push is not claimed unless the delivery record says so.', 'inbox')}</div>`}</div>
+      </section>
+      <aside class="stack">
+        ${panel('Push delivery', data?.configured ? 'configured' : 'not configured', `<div class="panel-body"><p class="section-note" style="margin-top:0">${esc(notificationDeliveryLabel())}. The inbox is the fallback when a device is not subscribed or a push fails.</p><div class="fact-list"><div class="fact-row"><span>Subscriptions</span><strong>${number(subscriptions.length)}</strong></div><div class="fact-row"><span>Active events</span><strong>${number(unread)} unread</strong></div></div><button class="button secondary wide" style="margin-top:12px" type="button" data-route="workspace-settings">${icon('settings')} Open notification settings</button></div>`)}
+        ${panel('What gets notified', 'stored categories', `<div class="panel-body"><p class="section-note" style="margin-top:0">Qualified potential customers, failed automations, blocked agents and pending approvals can create an event. A delivery attempt is recorded; Avenoris never marks a device delivery as successful without the push service response.</p><button class="text-link" type="button" data-route="leads">Open potential customers ${icon('arrow')}</button></div>`)}
+      </aside>
+    </div>`;
+}
+
+async function markNotificationRead(id) {
+  if (!id || state.notificationsBusy) return;
+  state.notificationsBusy = true;
+  try {
+    const result = await api(`/api/business/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'POST', headers: csrfJson(), body: '{}'
+    });
+    const data = notificationsData();
+    const event = data?.events?.find((row) => row.id === id);
+    if (event) event.readAt = new Date().toISOString();
+    if (data) data.unread = Number(result.unread || 0);
+    renderNav();
+    renderPage();
+    toast('Notification marked read.');
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    state.notificationsBusy = false;
+  }
+}
+
+async function markAllNotificationsRead() {
+  if (state.notificationsBusy) return;
+  state.notificationsBusy = true;
+  try {
+    const result = await api('/api/business/notifications/read-all', {
+      method: 'POST', headers: csrfJson(), body: '{}'
+    });
+    const data = notificationsData();
+    if (data) {
+      const now = new Date().toISOString();
+      (data.events || []).forEach((event) => { if (!event.readAt) event.readAt = now; });
+      data.unread = Number(result.unread || 0);
+    }
+    renderNav();
+    renderPage();
+    toast('All notifications marked read.');
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    state.notificationsBusy = false;
+  }
 }
 
 function renderFallback() {
@@ -5810,6 +6424,17 @@ function init() {
     if (n8nLoad) { event.preventDefault(); loadMoreN8n(n8nLoad.dataset.n8nLoad); return; }
     const n8nExecAction = target.closest('[data-n8n-exec-action]');
     if (n8nExecAction) { event.preventDefault(); requestN8nExecutionAction(n8nExecAction.dataset.n8nExecAction, n8nExecAction.dataset.n8nExecId); return; }
+    const leadOpen = target.closest('[data-lead-open]');
+    if (leadOpen) { event.preventDefault(); openLead(leadOpen.dataset.leadOpen); return; }
+    const leadBack = target.closest('[data-lead-back]');
+    if (leadBack) { event.preventDefault(); location.hash = 'leads'; return; }
+    if (target.closest('[data-lead-retry]')) { event.preventDefault(); loadLeadDetail(state.selectedLeadId, true); return; }
+    const leadFilter = target.closest('[data-lead-filter]');
+    if (leadFilter) { event.preventDefault(); state.leadStatus = leadFilter.dataset.leadFilter || 'all'; renderPage(); return; }
+    if (target.closest('[data-lead-refresh]')) { event.preventDefault(); refreshLeads(); return; }
+    const notificationRead = target.closest('[data-notification-read]');
+    if (notificationRead) { event.preventDefault(); markNotificationRead(notificationRead.dataset.notificationRead); return; }
+    if (target.closest('[data-notification-read-all]')) { event.preventDefault(); markAllNotificationsRead(); return; }
     const clientFilter = target.closest('[data-client-filter]');
     if (clientFilter) {
       event.preventDefault();
@@ -5929,6 +6554,9 @@ function init() {
     if (event.target.id === 'tool-run-form') { event.preventDefault(); runTool(event.target); }
     if (event.target.id === 'automation-create-form') { event.preventDefault(); createAutomationFromForm(event.target); }
     if (event.target.id === 'push-preferences-form') { event.preventDefault(); savePushPreferences(event.target); }
+    if (event.target.id === 'lead-research-form') { event.preventDefault(); submitLeadResearch(event.target); }
+    if (event.target.id === 'lead-update-form') { event.preventDefault(); submitLeadUpdate(event.target); }
+    if (event.target.id === 'lead-draft-form') { event.preventDefault(); submitLeadDraft(event.target); }
   });
 
   $('#view').addEventListener('input', (event) => {
@@ -5936,6 +6564,7 @@ function init() {
     if (event.target.id === 'task-search') applyTaskFilters();
     if (event.target.id === 'memory-search') applyMemoryFilter();
     if (event.target.id === 'client-search') applyClientFilters();
+    if (event.target.id === 'lead-search') applyLeadFilters();
   });
 
   $('#view').addEventListener('change', (event) => {

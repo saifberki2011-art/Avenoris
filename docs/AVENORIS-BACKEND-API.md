@@ -1568,6 +1568,44 @@ workspace. The site at `avenoris-j8aoy3.freebuff.site` is not in this
 workspace's Sites list, so publication from here is not possible. See
 `README.md`.
 
+## 15a. Potential customers and notifications
+
+All routes below require an authenticated **owner** session. The tenant comes
+from the session; a request body cannot select another business. Mutations also
+require the CSRF header.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/business/leads` | List stored leads, counts and the public research source |
+| POST | `/api/business/leads/research` | Run bounded public research; body: `industry`, `location`, `count` (1–10) |
+| GET | `/api/business/leads/:id` | Full report, sources, events and drafts |
+| PATCH | `/api/business/leads/:id` | Change status and/or notes |
+| POST | `/api/business/leads/:id/drafts` | Prepare a stored draft; body: `tone` (`professional` or `friendly`) |
+| GET | `/api/business/notifications` | Stored notification events, unread count and push subscriptions |
+| POST | `/api/business/notifications/:id/read` | Mark one event read |
+| POST | `/api/business/notifications/read-all` | Mark all events read |
+
+There is deliberately **no send route** for a lead or draft. A draft response
+has status `draft`; the owner must send it from their own mail client.
+
+Research limits: at most 10 leads per request, 3 research requests per 10 minutes,
+20 candidates per run, one homepage read per candidate and a 1.1 s pause between
+Nominatim calls. The source is OpenStreetMap Nominatim (ODbL); the business
+homepage is read only when robots rules allow it. The possible business problem
+is an assumption, and the report marks it as such.
+
+A qualified lead stores a notification event before delivery. A missing device
+is recorded as `no_subscription`; `sent` means the push service accepted the
+request, not that a human saw it. The stored inbox is the fallback and can be
+opened at `/os/#notifications`. The event includes a short selection reason.
+
+The Assistant also accepts “Research this business: https://…” for one owned
+public website. That path reads only the supplied homepage, stores the supplied
+site as the source, and never invents a directory listing. A social profile or
+shared directory is rejected; a missing public email or phone produces an
+unqualified report without a notification. Preparing a draft creates a real,
+completed Sales task with the draft reference; no provider call is made.
+
 ---
 
 ## 16. Frontend integration checklist
@@ -1615,3 +1653,8 @@ workspace's Sites list, so publication from here is not possible. See
 - Bot City has no movement/conversation/runtime state by design.
 - Session cookies require HTTPS in production.
 - No remote D1 migration or deployment is performed by this repository task.
+- Web Push delivery to a physical phone is not verified in this workspace. A
+  local no-subscription event proves the stored fallback, not device delivery.
+- Lead research depends on the public Nominatim service and the business's own
+  homepage. A missing listing, robots refusal or thin public evidence produces
+  a skipped candidate, not an invented lead.

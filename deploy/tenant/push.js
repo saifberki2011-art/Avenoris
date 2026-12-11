@@ -19,6 +19,11 @@ const PUSH_TTL_SECONDS = 3600;
 const RECORD_SIZE = 4096;
 
 export const NOTIFICATION_CATEGORIES = Object.freeze({
+  lead_found: {
+    label: "New potential customer",
+    description: "Public research found a qualified business that may need automation.",
+    default: true,
+  },
   automation_failed: {
     label: "Automation failed",
     description: "A scheduled or manual automation run failed.",
@@ -453,6 +458,7 @@ export function notificationView(row) {
     delivered: Number(row.delivered || 0),
     attempted: Number(row.attempted || 0),
     error: row.error || null,
+    readAt: row.read_at || null,
     createdAt: row.created_at,
     sentAt: row.sent_at,
   };
@@ -549,7 +555,24 @@ export async function notify({
       ),
     };
   }
-  const vapid = await ensureVapidSettings({ platformStore, env, businessId, now });
+  let vapid;
+  try {
+    vapid = await ensureVapidSettings({ platformStore, env, businessId, now });
+  } catch (error) {
+    await platformStore.run(
+      "UPDATE notification_events SET status = 'failed', error = ? WHERE id = ?",
+      String(error?.message || "Push signing is not configured.").slice(0, 400),
+      id,
+    );
+    return {
+      duplicate: false,
+      delivered: 0,
+      attempted: 0,
+      event: notificationView(
+        await platformStore.first("SELECT * FROM notification_events WHERE id = ? LIMIT 1", id),
+      ),
+    };
+  }
   const payload = {
     title: String(title || "Avenoris").slice(0, 120),
     body: String(body || "").slice(0, 400),
@@ -647,7 +670,7 @@ export async function pushOverview({ platformStore, env, businessId, userId, pub
   } catch (error) {
     keyError = error?.message || "Push is not configured.";
   }
-  const [subscriptions, events, preferences, scheduler] = await Promise.all([
+  const [subscriptions, events, preferences, scheduler, unreadRow] = await Promise.all([
     platformStore.all(
       `SELECT id, endpoint, user_agent, status, last_success_at, last_failure_at, last_error, created_at
          FROM push_subscriptions WHERE business_id = ? ORDER BY created_at DESC`,
@@ -660,6 +683,10 @@ export async function pushOverview({ platformStore, env, businessId, userId, pub
     getNotificationPreferences({ platformStore, businessId, userId }),
     platformStore.first(
       "SELECT * FROM automation_scheduler WHERE business_id = ? LIMIT 1",
+      businessId,
+    ),
+    platformStore.first(
+      "SELECT COUNT(*) AS count FROM notification_events WHERE business_id = ? AND read_at IS NULL",
       businessId,
     ),
   ]);
@@ -688,6 +715,7 @@ export async function pushOverview({ platformStore, env, businessId, userId, pub
     preferences: preferences.categories,
     categories: preferences.available,
     events: events.map(notificationView),
+    unread: Number(unreadRow?.count || 0),
     scheduler: scheduler
       ? {
           tokenIssuedAt: scheduler.token_issued_at,
@@ -707,6 +735,46 @@ export async function pushOverview({ platformStore, env, businessId, userId, pub
           lastError: null,
           tickUrl: `${String(publicOrigin || "").replace(/\/+$/, "")}/api/automations/tick`,
         },
+  };
+}
+
+async function unreadCount(platformStore, businessId) {
+  const row = await platformStore.first(
+    "SELECT COUNT(*) AS count FROM notification_events WHERE business_id = ? AND read_at IS NULL",
+    businessId,
+  );
+  return Number(row?.count || 0);
+}
+
+export async function markNotificationRead({
+  platformStore,
+  businessId,
+  notificationId,
+  now = nowIso(),
+}) {
+  const result = await platformStore.run(
+    `UPDATE notification_events SET read_at = COALESCE(read_at, ?)
+      WHERE business_id = ? AND id = ?`,
+    now,
+    businessId,
+    notificationId,
+  );
+  if (Number(result?.meta?.changes || 0) === 0) {
+    throw new PushError("NOTIFICATION_NOT_FOUND", "Notification not found.", 404);
+  }
+  return { ok: true, unread: await unreadCount(platformStore, businessId) };
+}
+
+export async function markAllNotificationsRead({ platformStore, businessId, now = nowIso() }) {
+  const result = await platformStore.run(
+    "UPDATE notification_events SET read_at = ? WHERE business_id = ? AND read_at IS NULL",
+    now,
+    businessId,
+  );
+  return {
+    ok: true,
+    marked: Number(result?.meta?.changes || 0),
+    unread: await unreadCount(platformStore, businessId),
   };
 }
 

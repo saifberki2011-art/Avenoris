@@ -73,6 +73,7 @@ for (const name of [
   "0011_agent_daily_usage.sql",
   "0012_owner_secrets.sql",
   "0017_n8n_sync_metrics.sql",
+  "0018_prospects_notifications.sql",
 ]) {
   ok(recorded.has(name), `version is recorded: ${name}`);
 }

@@ -22,6 +22,7 @@ import {
 import { buildBotCityProjection } from "./bot-city.js";
 import { createAutomation } from "./automations.js";
 import { handleN8nAssistantIntent } from "./n8n-assistant.js";
+import { handleLeadAssistantIntent } from "./leads.js";
 import { memoryContext } from "./context.js";
 import { base64Decode, extractDocumentText } from "./documents.js";
 import { startOrchestration } from "./orchestrator.js";
@@ -637,6 +638,30 @@ export async function handleAssistantInstruction({
         `I could not create the automation: ${String(error?.message || "the stored definition failed.").slice(0, 200)} Nothing was created.`,
       );
     }
+  }
+
+  /* Deterministic potential-customer commands. Public research, the stored
+     lead list and a draft email need no model call. A draft is never sent. */
+  try {
+    const leadReply = await handleLeadAssistantIntent({
+      store,
+      platformStore,
+      env,
+      membership,
+      user,
+      instruction: cleanInstruction,
+      now,
+    });
+    if (leadReply?.answer) {
+      const { answer, ...extra } = leadReply;
+      return reply(answer, extra);
+    }
+  } catch (error) {
+    return reply(
+      `I could not complete the potential-customer request: ${String(
+        error?.message || "unknown error",
+      ).slice(0, 300)} Nothing was invented, sent or charged.`,
+    );
   }
 
   if (typeof options.executeBusinessAi !== "function") {

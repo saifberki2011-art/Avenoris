@@ -103,6 +103,10 @@ tick and does not replace a cron.
   event is stored as `no_subscription` or `suppressed`. It stays visible under
   Settings → Phone notifications → **Recent notification attempts**, together
   with delivered, partial and failed attempts.
+- Qualified potential customers use the `lead_found` category. The event is
+  stored before delivery and links to `/os/#leads/<id>`; the Notifications tab
+  shows unread/read state and is the fallback when no device is subscribed.
+  There is no send action for a lead or its draft.
 
 ### iPhone
 

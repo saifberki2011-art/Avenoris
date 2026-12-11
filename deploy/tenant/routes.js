@@ -65,6 +65,7 @@ import {
   handleAutomationPublicRequest,
   handleAutomationRequest,
 } from "./automation-routes.js";
+import { handleLeadRequest } from "./lead-routes.js";
 
 const authRateBuckets = new Map();
 const RATE_WINDOW_MS = 15 * 60 * 1000;
@@ -2084,6 +2085,15 @@ export async function handleTenantRequest(request, env, options = {}) {
     }
 
     const context = await requireSession(request, store);
+
+    /* Potential-customer research and reports. The active business comes from
+       the verified session; no request field can select a tenant. */
+    const leadResponse = await handleLeadRequest(request, env, {
+      store,
+      context,
+      options,
+    });
+    if (leadResponse) return leadResponse;
 
     /* Automation Center, push notification setup and the one-shot paid-AI
        approval. Owner-only checks live in the handler. */
