@@ -17,6 +17,7 @@ import {
   N8nError,
   networkReason,
   serverN8nCredentials,
+  serverN8nKeyFor,
   signN8nPayload,
 } from "./n8n.js";
 import { notify } from "./push.js";
@@ -80,15 +81,16 @@ async function connectionFor(platformStore, env, businessId) {
   }
   const stored = row.api_key_enc ? await openJson(env, row.api_key_enc).catch(() => null) : null;
   const server = serverN8nCredentials(env);
-  const apiKey = server.apiKey || stored?.apiKey || "";
+  const serverKey = serverN8nKeyFor(env, businessId, row.base_url || server.baseUrl);
+  const apiKey = stored?.apiKey || serverKey;
   if (!apiKey) {
     throw new N8nSyncError(
       "N8N_KEY_MISSING",
-      "No n8n API key is available. Save one in the panel or add N8N_API_KEY.",
+      "No n8n API key is available. Save an API key for this connection.",
       409,
     );
   }
-  return { row, apiKey, base: await apiBase(row.base_url || server.baseUrl) };
+  return { row, apiKey, base: await apiBase(row.base_url || (serverKey ? server.baseUrl : "")) };
 }
 
 function sanitize(text) {
@@ -706,7 +708,11 @@ export async function n8nWorkCenter({ platformStore, env, businessId, refresh = 
   ).catch(() => null);
   let syncError = null;
 
-  const hasKey = Boolean(connection?.api_key_enc || serverN8nCredentials(env).apiKey);
+  const server = serverN8nCredentials(env);
+  const hasKey = Boolean(
+    connection?.api_key_enc ||
+      serverN8nKeyFor(env, businessId, connection?.base_url || server.baseUrl),
+  );
   if (connection && hasKey) {
     try {
       const result = await syncN8nWorkspace({

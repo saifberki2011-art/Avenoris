@@ -65,10 +65,10 @@ ok(html.includes('rel="apple-touch-icon"'), "iOS gets a touch icon");
 ok(html.includes('name="apple-mobile-web-app-capable" content="yes"'), "iOS can launch full screen");
 ok(html.includes('name="apple-mobile-web-app-title" content="Avenoris"'), "iOS shows the app name");
 ok(html.includes("city3d.js"), "the 3D scene module is loaded");
-ok(html.includes("20261210-20"), "the client assets carry the current revision");
+ok(html.includes("20261212-21"), "the client assets carry the current revision");
 
 const sw = read("deploy/os/sw.js");
-ok(sw.includes('const VERSION = "avenoris-os-v20"'), "the shell cache has an explicit version");
+ok(sw.includes('const VERSION = "avenoris-os-v21"'), "the shell cache has an explicit version");
 ok(sw.includes('addEventListener("push"'), "the worker receives real push messages");
 ok(sw.includes('showNotification'), "a push becomes a device notification");
 ok(sw.includes('addEventListener("notificationclick"'), "a notification opens the relevant Avenoris screen");

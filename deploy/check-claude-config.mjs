@@ -28,9 +28,12 @@ const {
   PROVIDER_CATALOG,
   PROVIDER_IDS,
   composeSystemPrompt,
-  resolveProviderChain,
+  resolveProviderChain: resolveProviderChainWithApproval,
 } = await import("./tenant/providers.js");
 const { TOOL_CATALOG, AGENT_TOOL_DEFAULTS } = await import("./tenant/tools.js");
+/* This file checks provider configuration, not the paid gate. The gate is
+   covered by check-automations.mjs; the explicit option here is test-only. */
+const resolveProviderChain = (env) => resolveProviderChainWithApproval(env, { allowPaid: true });
 
 let passed = 0;
 function assert(condition, label) {
@@ -88,7 +91,6 @@ const aliases = {
 };
 const baseEnv = {
   AI_PROVIDER: "anthropic",
-  AI_ALLOW_PAID: "true",
   ANTHROPIC_BASE_URL: "https://api.kunavo.com",
   ANTHROPIC_API_KEY: "configured-placeholder-not-a-key",
   ...aliases,
@@ -124,7 +126,6 @@ assert(resolved.disabledAgents.length === 7, "all seven agents are disabled by p
 
 const noPolicy = resolveProviderChain({
   AI_PROVIDER: "anthropic",
-  AI_ALLOW_PAID: "true",
   ANTHROPIC_BASE_URL: "https://api.kunavo.com",
   ANTHROPIC_API_KEY: "configured-placeholder-not-a-key",
   ...aliases,
@@ -222,7 +223,6 @@ assert(localBase.primary.ready === true, "loopback HTTP is allowed for local dev
 
 const noKey = resolveProviderChain({
   AI_PROVIDER: "anthropic",
-  AI_ALLOW_PAID: "true",
   ANTHROPIC_BASE_URL: "https://api.kunavo.com",
   ANTHROPIC_MODEL: "claude-sonnet-5",
 });
@@ -236,7 +236,6 @@ assert(
 
 const baseOnly = resolveProviderChain({
   AI_PROVIDER: "anthropic",
-  AI_ALLOW_PAID: "true",
   ANTHROPIC_API_KEY: "configured-placeholder-not-a-key",
   ANTHROPIC_MODEL: "claude-sonnet-5",
 });

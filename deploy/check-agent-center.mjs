@@ -47,7 +47,6 @@ const env = {
   APP_ORIGIN: appOrigin,
   EXECUTION_MODE: "inline",
   AI_PROVIDER: "anthropic",
-  AI_ALLOW_PAID: "true",
   AI_RETRY_PER_PROVIDER: "0",
   AI_DISABLED_AGENTS: "",
   ANTHROPIC_BASE_URL: "https://api.kunavo.test",
@@ -281,10 +280,40 @@ function assert(condition, label) {
 }
 
 let sequence = 0;
+let paidApprovalScope = null;
+/* The Agent Center test uses a mocked paid provider for many tasks. Seed one
+   real single-use approval per owner task; the production gate still decides
+   whether the provider is usable. */
+async function seedPaidApprovalForTask(path, { method, cookie } = {}) {
+  if (!paidApprovalScope || method !== "POST" || cookie !== paidApprovalScope.cookie) return;
+  if (!/^\/api\/business\/(agents\/[^/]+\/tasks|assistant|command|tasks\/[^/]+\/retry)/.test(path)) return;
+  const now = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  /* A few endpoints make more than one paid call (classification + task). Seed
+     several single-use approvals; the production gate still consumes one per
+     actual provider call. */
+  for (let index = 0; index < 6; index += 1) {
+    await d1
+      .prepare(
+        `INSERT INTO paid_ai_approvals
+           (id, business_id, provider, approved_by, created_at, expires_at, used_at)
+         VALUES (?, ?, 'anthropic', ?, ?, ?, NULL)`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        paidApprovalScope.businessId,
+        paidApprovalScope.userId,
+        now,
+        expiresAt,
+      )
+      .run();
+  }
+}
 async function request(
   path,
   { method = "GET", body, cookie, csrf, origin = appOrigin, requestEnv = env } = {},
 ) {
+  await seedPaidApprovalForTask(path, { method, cookie });
   const headers = {
     origin,
     "cf-connecting-ip": `agent-center-test-${++sequence}`,
@@ -390,6 +419,7 @@ const a = await seedTenant({
   businessName: "Northwind Studio",
   industry: "Professional Services",
 });
+paidApprovalScope = { businessId: a.business.id, userId: a.user.id, cookie: a.cookie };
 const b = await seedTenant({
   email: "owner@agent-b.test",
   name: "Agent Owner B",

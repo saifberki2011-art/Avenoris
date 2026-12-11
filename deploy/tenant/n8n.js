@@ -272,7 +272,24 @@ async function request(url, options = {}) {
 export function serverN8nCredentials(env) {
   const apiKey = cleanN8nCredential(env?.N8N_API_KEY || "");
   const baseUrl = typeof env?.N8N_BASE_URL === "string" ? env.N8N_BASE_URL.trim() : "";
-  return { apiKey, baseUrl };
+  const businessId =
+    typeof env?.N8N_SERVER_BUSINESS_ID === "string" ? env.N8N_SERVER_BUSINESS_ID.trim() : "";
+  return { apiKey, baseUrl, businessId };
+}
+
+/* The deploy key is usable only for the single business named in
+   N8N_SERVER_BUSINESS_ID and only against the configured N8N_BASE_URL. Any
+   other business, or any custom base URL, must supply its own key. */
+export function serverN8nKeyFor(env, businessId, baseUrl) {
+  const server = serverN8nCredentials(env);
+  if (!server.apiKey || !server.businessId || server.businessId !== businessId) return "";
+  try {
+    if (!server.baseUrl) return "";
+    if (normalizeN8nBaseUrl(baseUrl) !== normalizeN8nBaseUrl(server.baseUrl)) return "";
+  } catch {
+    return "";
+  }
+  return server.apiKey;
 }
 
 /* A tiny, non-identifying summary for the public health route: whether any n8n
@@ -385,8 +402,9 @@ export async function testN8nConnection({ env, baseUrl, apiKey }) {
       checkedAt: new Date().toISOString(),
       status: result.status,
       note: "n8n answered the workflow API.",
-      workflowCount:
-        typeof result.data?.count === "number" ? result.data.count : Array.isArray(result.data?.data) ? result.data.data.length : null,
+      /* n8n 2.x does not return a total count on this endpoint. A page size is
+         not a workflow count, so an unknown total stays null. */
+      workflowCount: typeof result.data?.count === "number" ? result.data.count : null,
     };
   }
   if (result.status === 401 || result.status === 403) {
@@ -422,11 +440,11 @@ export async function saveN8nConnection({
       503,
     );
   }
-  /* A key can arrive from the panel or from the deploy secrets. The server key
-     is used only when the panel sends none, so a typed key always wins. */
+  /* A typed key always wins. The deploy key is a fallback only for the one
+     business and base URL bound in N8N_SERVER_BUSINESS_ID. */
   const server = serverN8nCredentials(env);
   const normalized = normalizeN8nBaseUrl(String(baseUrl || "").trim() || server.baseUrl);
-  const cleanKey = cleanN8nCredential(apiKey) || server.apiKey;
+  const cleanKey = cleanN8nCredential(apiKey) || serverN8nKeyFor(env, businessId, normalized);
   if (cleanKey.length > 512) {
     throw new N8nError("N8N_KEY_INVALID", "The API key is too long.", 400);
   }
@@ -435,11 +453,13 @@ export async function saveN8nConnection({
     throw new N8nError("N8N_SECRET_INVALID", "The webhook secret is too long.", 400);
   }
   const existing = await platformStore.getN8nConnection(businessId).catch(() => null);
+  const sameHost = Boolean(existing?.base_url && existing.base_url === normalized);
   /* Never rotate the webhook secret or discard the API key on a plain update.
-     The secret is generated once, when the connection is first created. */
+     A base URL change must not carry the old host's key or webhook secret to
+     the new host; a new key and secret are required for the new connection. */
   const secret = suppliedSecret || base64url(crypto.getRandomValues(new Uint8Array(32)));
   let keyForCheck = cleanKey;
-  if (!keyForCheck && existing?.api_key_enc) {
+  if (!keyForCheck && sameHost && existing?.api_key_enc) {
     keyForCheck = (await openJson(env, existing.api_key_enc)).apiKey || "";
   }
   const health = keyForCheck
@@ -451,11 +471,15 @@ export async function saveN8nConnection({
       };
   const credentialEnc = cleanKey
     ? await sealJson(env, { apiKey: cleanKey })
-    : existing?.api_key_enc || null;
+    : sameHost
+      ? existing?.api_key_enc || null
+      : "";
   const secretEnc = suppliedSecret
     ? await sealJson(env, { webhookSecret: secret })
-    : existing?.webhook_secret_enc || (await sealJson(env, { webhookSecret: secret }));
-  const webhookSecretIssued = !existing?.webhook_secret_enc && !suppliedSecret;
+    : sameHost
+      ? existing?.webhook_secret_enc || (await sealJson(env, { webhookSecret: secret }))
+      : await sealJson(env, { webhookSecret: secret });
+  const webhookSecretIssued = !suppliedSecret && (!sameHost || !existing?.webhook_secret_enc);
   const row = await platformStore.upsertN8nConnection({
     id: crypto.randomUUID(),
     businessId,
@@ -492,11 +516,12 @@ export async function recheckN8nConnection({
   now = new Date().toISOString(),
 }) {
   const row = await platformStore.getN8nConnection(businessId);
-  /* A server key that the owner has not opened yet is adopted here, so one
-     click on "Test n8n" finishes the connection without retyping. */
+  /* The bound server key is adopted here for its one business, so the first
+     Test click can finish that connection without retyping. */
   if (!row) {
     const server = serverN8nCredentials(env);
-    if (!server.baseUrl || !server.apiKey) {
+    const serverKey = serverN8nKeyFor(env, businessId, server.baseUrl);
+    if (!server.baseUrl || !serverKey) {
       throw new N8nError("N8N_NOT_CONNECTED", "No n8n connection is configured.", 404);
     }
     const adopted = await saveN8nConnection({
@@ -505,7 +530,7 @@ export async function recheckN8nConnection({
       businessId,
       userId,
       baseUrl: server.baseUrl,
-      apiKey: server.apiKey,
+      apiKey: serverKey,
       now,
     });
     return {
@@ -515,22 +540,20 @@ export async function recheckN8nConnection({
       webhookSecret: adopted.webhookSecret,
     };
   }
-  const server = serverN8nCredentials(env);
   const storedKey = row.api_key_enc ? (await openJson(env, row.api_key_enc)).apiKey : "";
-  if (!server.apiKey && !storedKey) {
+  const serverKey = serverN8nKeyFor(env, businessId, row.base_url);
+  if (!serverKey && !storedKey) {
     throw new N8nError("N8N_KEY_MISSING", "No API key is stored for this connection.", 409);
   }
-  /* The deploy secret is the latest deliberate change. Re-seal it over the
-     stored row so a corrected key file takes effect on the next test instead
-     of leaving the owner stuck with the old, rejected key. */
-  if (server.apiKey) {
+  /* A rotated deploy key applies only to its bound business and base URL. */
+  if (serverKey) {
     const saved = await saveN8nConnection({
       platformStore,
       env,
       businessId,
       userId,
       baseUrl: row.base_url,
-      apiKey: "",
+      apiKey: serverKey,
       now,
     });
     return {
@@ -572,16 +595,18 @@ export async function listN8nRemoteWorkflows({ platformStore, env, businessId })
   const row = await platformStore.getN8nConnection(businessId);
   const server = serverN8nCredentials(env);
   const storedKey = row?.api_key_enc ? (await openJson(env, row.api_key_enc)).apiKey : "";
-  const apiKey = server.apiKey || storedKey;
-  const baseUrl = row?.base_url || server.baseUrl;
-  if (!apiKey || !baseUrl) {
+  const baseUrl = row?.base_url || "";
+  const serverKey = serverN8nKeyFor(env, businessId, baseUrl || server.baseUrl);
+  const effectiveBase = baseUrl || (serverKey ? server.baseUrl : "");
+  const apiKey = storedKey || serverKey;
+  if (!apiKey || !effectiveBase) {
     throw new N8nError(
       "N8N_NOT_CONNECTED",
       "Connect n8n with an API key before listing remote workflows.",
       409,
     );
   }
-  const result = await request(`${baseUrl}/api/v1/workflows?limit=100`, {
+  const result = await request(`${effectiveBase}/api/v1/workflows?limit=100`, {
     headers: { "X-N8N-API-KEY": apiKey, accept: "application/json" },
   });
   if (!result.ok) {

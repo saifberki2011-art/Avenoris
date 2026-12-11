@@ -7,7 +7,7 @@
  * Every API call stays network-only; a failed API call is shown as a failed
  * API call, never as stale private data.
  */
-const VERSION = "avenoris-os-v20";
+const VERSION = "avenoris-os-v21";
 const SHELL = [
   "./",
   "./app.css",

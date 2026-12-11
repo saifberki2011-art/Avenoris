@@ -17,7 +17,7 @@
 
 import { openJson } from "./crypto.js";
 import { assertPublicHttpsUrl } from "./net.js";
-import { N8nError, networkReason, serverN8nCredentials } from "./n8n.js";
+import { N8nError, networkReason, serverN8nCredentials, serverN8nKeyFor } from "./n8n.js";
 
 const TIMEOUT_MS = 20000;
 const MAX_BODY_BYTES = 200 * 1024;
@@ -44,26 +44,34 @@ async function connectionFor(platformStore, env, businessId) {
   if (row?.status === "disabled") {
     throw new N8nApiError("N8N_DISABLED", "This n8n connection is disabled.", 409);
   }
-  /* A stored key wins. The deploy secret is the fallback for an owner who put
-     the key in the secrets folder instead of the panel. */
+  /* A typed per-tenant key wins. The deploy key is usable only for its bound
+     business and base URL; never combine it with a tenant-supplied URL. */
   const stored = row?.api_key_enc ? await openJson(env, row.api_key_enc).catch(() => null) : null;
   const server = serverN8nCredentials(env);
-  /* The deploy secret is the latest deliberate change, so it wins over an
-     older encrypted row. A key typed in the panel is stored by saveN8nConnection
-     before any API read, so it is already the newest. */
-  const apiKey = server.apiKey || stored?.apiKey;
-  const baseUrl = row?.base_url || server.baseUrl;
-  if (!baseUrl) {
+  const baseUrl = row?.base_url || "";
+  const serverKey = serverN8nKeyFor(env, businessId, baseUrl || server.baseUrl);
+  const effectiveBase = baseUrl || (serverKey ? server.baseUrl : "");
+  const apiKey = stored?.apiKey || serverKey;
+  if (!effectiveBase) {
     throw new N8nApiError("N8N_NOT_CONNECTED", "No n8n connection is configured.", 409);
   }
   if (!apiKey) {
     throw new N8nApiError(
       "N8N_KEY_MISSING",
-      "No n8n API key is available. Save one in the panel or add N8N_API_KEY.",
+      "No n8n API key is available. Save an API key for this connection.",
       409,
     );
   }
-  return { row, apiKey, base: cleanBase(baseUrl) };
+  return { row, apiKey, base: cleanBase(effectiveBase) };
+}
+
+function operationErrorText(error) {
+  const status = Number(error?.detail?.status || 0);
+  const said = String(error?.detail?.n8nMessage || "").trim();
+  let text = String(error?.message || "The n8n operation failed.");
+  if (status && !text.includes(`HTTP ${status}`)) text += ` (HTTP ${status})`;
+  if (said && !text.includes(said)) text += ` n8n said: ${said}`;
+  return text.replace(/\s+/g, " ").trim().slice(0, 320);
 }
 
 function sanitizeMessage(text) {
@@ -164,7 +172,9 @@ export async function n8nApiStatus({ platformStore, env, businessId }) {
     return {
       ...base,
       reachable: true,
-      workflowCount: Number.isFinite(count) ? count : Array.isArray(result.data?.data) ? result.data.data.length : null,
+      /* n8n 2.x omits count from the list response. Do not report the page
+         size as the total; an unknown count is shown as unknown. */
+      workflowCount: Number.isFinite(count) ? count : null,
       note: "n8n answered the workflow API.",
       capabilities: {
         workflows: true,
@@ -377,6 +387,20 @@ export async function requestN8nOperation({
   }
   const cleaned =
     kind === "create" || kind === "update" ? cleanWorkflowPayload(input) : cleanOperationInput(kind, input);
+  if (kind === "execute") {
+    /* Resolve the real destination before the approval task exists. A stale
+       node then fails here, not after the owner approved the run. */
+    const remote = await getRemoteWorkflowApi({
+      platformStore,
+      env,
+      businessId,
+      workflowId: String(remoteId || "").trim(),
+    });
+    const plan = executionPlan(remote.workflow, cleaned.destinationNode);
+    cleaned.destinationNode = plan.nodeName;
+    cleaned.triggerNode = plan.trigger?.name || "";
+    cleaned.triggerStart = plan.trigger?.start || "";
+  }
   if ((kind === "create" || kind === "update") && !cleaned.name) {
     throw new N8nApiError("N8N_WORKFLOW_NAME_REQUIRED", "A workflow name is required.", 400);
   }
@@ -421,7 +445,13 @@ export async function requestN8nOperation({
       operationId,
       action: kind,
       remoteId: String(remoteId || "") || null,
-      summary: `${label}${cleaned.name ? `: ${cleaned.name}` : ""}`,
+      summary: `${label}${cleaned.name ? `: ${cleaned.name}` : ""}${
+        kind === "execute" && cleaned.destinationNode
+          ? ` (${cleaned.triggerStart || "unknown"} start, run to ${cleaned.destinationNode}${
+              cleaned.payload && Object.keys(cleaned.payload).length ? ", with input" : ""
+            })`
+          : ""
+      }`,
       policy:
         kind === "execute" || kind === "retry" || kind === "activate"
           ? "Workflow execution and publication can cause external effects and always need owner approval."
@@ -452,9 +482,21 @@ export async function requestN8nOperation({
 function cleanOperationInput(kind, input) {
   const body = input && typeof input === "object" ? input : {};
   if (kind === "execute") {
+    const rawPayload = body.payload;
+    if (
+      rawPayload !== undefined &&
+      (rawPayload === null || typeof rawPayload !== "object" || Array.isArray(rawPayload))
+    ) {
+      throw new N8nApiError("N8N_PAYLOAD_INVALID", "payload must be a JSON object.", 400);
+    }
+    const payload = rawPayload || {};
+    if (JSON.stringify(payload).length > 64 * 1024) {
+      throw new N8nApiError("N8N_PAYLOAD_TOO_LARGE", "The run payload is larger than 64 KiB.", 413);
+    }
     return {
       destinationNode: typeof body.destinationNode === "string" ? body.destinationNode.trim().slice(0, 200) : "",
-      note: "n8n starts a manual execution of the saved workflow version. It does not wait for completion.",
+      payload,
+      note: "n8n starts a manual run of the saved workflow and stops at the destination node. It does not wait for the run to finish.",
     };
   }
   if (kind === "retry") {
@@ -464,6 +506,161 @@ function cleanOperationInput(kind, input) {
     return { reason: typeof body.reason === "string" ? body.reason.slice(0, 200) : "owner request" };
   }
   return {};
+}
+
+/* n8n's public run API needs a destination node. Pick the end of a linear
+   workflow; otherwise ask for a node instead of guessing a branch and silently
+   skipping the other one. */
+function nodeTypeName(node) {
+  return String(node?.type || "").split(".").pop() || "";
+}
+
+function isTriggerNode(node) {
+  const short = nodeTypeName(node);
+  return /Trigger$/.test(short) || ["webhook", "start", "cron", "manual"].includes(short);
+}
+
+function reachableNodes(startName, outgoing) {
+  const reached = new Set();
+  const queue = [startName];
+  while (queue.length) {
+    const name = queue.shift();
+    if (reached.has(name)) continue;
+    reached.add(name);
+    for (const next of outgoing.get(name) || []) if (!reached.has(next)) queue.push(next);
+  }
+  return reached;
+}
+
+function triggerStart(node) {
+  const short = nodeTypeName(node);
+  if (short === "manualTrigger") return "manual";
+  if (short === "webhook") return "webhook";
+  return "event";
+}
+
+function triggerView(node) {
+  if (!node) return null;
+  return {
+    name: String(node.name),
+    start: triggerStart(node),
+    method: String(node.parameters?.httpMethod || "POST").toUpperCase(),
+  };
+}
+
+function executionPlan(workflow, requestedNode = "") {
+  const allNodes = Array.isArray(workflow?.nodes) ? workflow.nodes : [];
+  const nodes = allNodes.filter(
+    (node) => node?.name && !node.disabled && !/stickyNote/i.test(String(node.type || "")),
+  );
+  const names = nodes.map((node) => String(node.name));
+  if (!names.length) {
+    throw new N8nApiError("N8N_WORKFLOW_EMPTY", "This workflow has no enabled nodes to run.", 400);
+  }
+  const known = new Set(names);
+  const outgoing = new Map(names.map((name) => [name, []]));
+  for (const [from, connections] of Object.entries(workflow?.connections || {})) {
+    if (!known.has(from)) continue;
+    for (const branches of Object.values(connections || {})) {
+      for (const branch of Array.isArray(branches) ? branches : []) {
+        for (const target of Array.isArray(branch) ? branch : []) {
+          if (known.has(target?.node)) outgoing.get(from).push(String(target.node));
+        }
+      }
+    }
+  }
+  /* Prefer a manual start, then a webhook: n8n can run both from the public
+     run API, while a schedule or app trigger needs an external event. */
+  const rank = (node) => {
+    const start = triggerStart(node);
+    return start === "manual" ? 0 : start === "webhook" ? 1 : 2;
+  };
+  const triggerNodes = nodes.filter(isTriggerNode).sort((a, b) => rank(a) - rank(b));
+  const reachSets = triggerNodes.map((node) => ({
+    node,
+    reached: reachableNodes(String(node.name), outgoing),
+  }));
+  const requested = String(requestedNode || "").trim();
+  if (requested) {
+    if (!names.includes(requested)) {
+      throw new N8nApiError(
+        "N8N_DESTINATION_UNKNOWN",
+        `n8n has no enabled node named "${requested}".`,
+        400,
+        { nodes: names.slice(0, 40) },
+      );
+    }
+    const trigger = reachSets.find((entry) => entry.reached.has(requested))?.node || null;
+    return { nodeName: requested, mode: "inclusive", trigger: triggerView(trigger) };
+  }
+  const reached = new Set();
+  if (reachSets.length) {
+    for (const entry of reachSets) for (const name of entry.reached) reached.add(name);
+  } else {
+    for (const name of names) reached.add(name);
+  }
+  const terminals = [...reached].filter((name) => (outgoing.get(name) || []).length === 0);
+  if (terminals.length === 1) {
+    const trigger = reachSets.find((entry) => entry.reached.has(terminals[0]))?.node || null;
+    return { nodeName: terminals[0], mode: "inclusive", trigger: triggerView(trigger) };
+  }
+  const candidates = (terminals.length ? terminals : [...reached]).slice(0, 40);
+  throw new N8nApiError(
+    "N8N_DESTINATION_REQUIRED",
+    terminals.length
+      ? `This workflow has several end nodes (${candidates.slice(0, 6).join(", ")}${candidates.length > 6 ? ", ..." : ""}). Send destinationNode with one node name.`
+      : "This workflow has no end node to run to. Send destinationNode with one node name.",
+    400,
+    { candidates },
+  );
+}
+
+/* A webhook trigger normally waits for an HTTP event. The official run API
+   accepts run data for that trigger instead, so the workflow executes inside
+   n8n with the same body/query shape and a real execution id. */
+function runDataForTrigger(trigger, payload) {
+  if (!trigger || trigger.start !== "webhook") return {};
+  const json = {
+    headers: {},
+    params: {},
+    query: trigger.method === "GET" ? payload : {},
+    body: trigger.method === "GET" ? {} : payload,
+  };
+  return {
+    [trigger.name]: [
+      {
+        startTime: Date.now(),
+        executionTime: 0,
+        source: [],
+        data: { main: [[{ json }]] },
+      },
+    ],
+  };
+}
+
+async function readExecutionSnapshot(base, apiKey, executionId) {
+  const result = await request(base, apiKey, {
+    path: `/executions/${encodeURIComponent(executionId)}?includeData=true`,
+  });
+  const execution = result.data || {};
+  const resultData = execution?.data?.resultData || execution?.resultData || {};
+  const error = resultData?.error || execution?.error || null;
+  return {
+    id: executionId,
+    workflowId: execution.workflowId ? String(execution.workflowId) : null,
+    status: execution.status ? String(execution.status) : null,
+    finished: Boolean(execution.finished),
+    mode: execution.mode || null,
+    startedAt: execution.startedAt || null,
+    stoppedAt: execution.stoppedAt || null,
+    lastNodeExecuted: resultData?.lastNodeExecuted || null,
+    error: error?.message
+      ? {
+          message: sanitizeMessage(error.message).slice(0, 400),
+          node: error?.node?.name ? String(error.node.name).slice(0, 120) : null,
+        }
+      : null,
+  };
 }
 
 function summariseInput(kind, input) {
@@ -542,21 +739,115 @@ async function dispatchOperation({ platformStore, env, businessId, operation }) 
       return { active: operation.kind === "activate", workflow: workflowSummary(result.data), status: result.status };
     }
     case "execute": {
-      const body = {};
-      if (input.destinationNode) body.destinationNode = input.destinationNode;
-      const result = await request(base, apiKey, {
-        method: "POST",
-        path: `/workflows/${encodeURIComponent(remoteId)}/run`,
-        body,
-        idempotencyKey: operation.id,
+      /* Read the definition at the write boundary: a node could have been
+         renamed between the approval request and the decision. */
+      const definition = await request(base, apiKey, {
+        path: `/workflows/${encodeURIComponent(remoteId)}`,
       });
-      return {
+      const plan = executionPlan(definition.data, input.destinationNode);
+      let result;
+      try {
+        result = await request(base, apiKey, {
+          method: "POST",
+          path: `/workflows/${encodeURIComponent(remoteId)}/run`,
+          body: {
+            runData: runDataForTrigger(plan.trigger, input.payload || {}),
+            destinationNode: { nodeName: plan.nodeName, mode: "inclusive" },
+          },
+          idempotencyKey: operation.id,
+        });
+      } catch (error) {
+        const upstream = Number(error?.detail?.status || 0);
+        const said = error?.detail?.n8nMessage ? ` n8n said: ${error.detail.n8nMessage}` : "";
+        if (error.code === "N8N_TIMEOUT" || (error.code === "N8N_UNREACHABLE" && /reset/i.test(String(error.detail?.reason || "")))) {
+          throw new N8nApiError(
+            "N8N_RUN_UNCONFIRMED",
+            "Avenoris did not get an answer from n8n. The run may have started; check n8n executions before you request another run.",
+            504,
+            { ...(error.detail || {}), mayHaveStarted: true, nodeName: plan.nodeName },
+          );
+        }
+        if (upstream === 409) {
+          throw new N8nApiError(
+            "N8N_TRIGGER_EVENT_REQUIRED",
+            `n8n refused the run (HTTP 409).${said} The trigger may need an external event, or another run conflicts with this request.`,
+            409,
+            { ...(error.detail || {}), nodeName: plan.nodeName },
+          );
+        }
+        if (upstream === 404) {
+          throw new N8nApiError(
+            "N8N_RUN_NOT_FOUND",
+            `n8n returned HTTP 404.${said} The workflow may have been removed, or this version has no run endpoint.`,
+            404,
+            { ...(error.detail || {}), nodeName: plan.nodeName },
+          );
+        }
+        if (upstream === 405) {
+          throw new N8nApiError(
+            "N8N_RUN_UNSUPPORTED",
+            `n8n returned HTTP 405.${said} This version does not support the public run API. Update n8n, or trigger the workflow through an authenticated webhook.`,
+            409,
+            { ...(error.detail || {}), nodeName: plan.nodeName },
+          );
+        }
+        throw error;
+      }
+      const executionId = result.data?.executionId ? String(result.data.executionId) : "";
+      if (!executionId) {
+        throw new N8nApiError(
+          "N8N_RUN_NOT_CONFIRMED",
+          "n8n accepted the request but returned no execution id, so Avenoris cannot confirm the run.",
+          502,
+          { status: result.status },
+        );
+      }
+      /* One fresh read, never a poll loop. A slow run stays "running" and the
+         owner can refresh from the console. */
+      const checkedAt = new Date().toISOString();
+      const snapshot = await readExecutionSnapshot(base, apiKey, executionId).catch((error) => ({
+        id: executionId,
+        status: null,
+        checkedAt,
+        readError: String(error?.message || "The execution status could not be read.").slice(0, 300),
+      }));
+      const runResult = {
         started: true,
-        executionId: result.data?.executionId ? String(result.data.executionId) : null,
-        response: result.data,
+        executionId,
+        destinationNode: plan.nodeName,
+        trigger: plan.trigger,
+        triggerDataProvided: plan.trigger?.start === "webhook",
+        executionStatus: snapshot.status || null,
+        execution: snapshot,
+        checkedAt,
         status: result.status,
-        note: "n8n accepted the manual run. It does not wait for the execution to finish.",
+        note:
+          plan.trigger?.start === "webhook"
+            ? "n8n started a manual run from the input data supplied to the webhook trigger. No external webhook call was made. The status comes from a fresh read."
+            : "n8n accepted the manual run. The status comes from a fresh read of the execution; it does not wait for the run to finish.",
       };
+      /* The start succeeded, but a run that already failed is not a success.
+         Keep the execution id and the real error on the failed operation. */
+      const terminalFailure = ["error", "crashed", "canceled", "failed"].includes(
+        String(runResult.executionStatus || "").toLowerCase(),
+      );
+      if (terminalFailure) {
+        const failure = new N8nApiError(
+          "N8N_EXECUTION_FAILED",
+          `n8n started execution ${executionId}, but it ended with status "${runResult.executionStatus}"${
+            snapshot?.error?.message ? `: ${snapshot.error.message}` : "."
+          }`,
+          409,
+          {
+            executionId,
+            executionStatus: runResult.executionStatus,
+            node: snapshot?.error?.node || null,
+          },
+        );
+        failure.result = runResult;
+        throw failure;
+      }
+      return runResult;
     }
     case "retry": {
       const result = await request(base, apiKey, {
@@ -662,7 +953,8 @@ export async function executeN8nOperation({
       businessId,
       id: operationId,
       status: "failed",
-      error: String(error?.message || "The n8n operation failed.").slice(0, 300),
+      ...(error?.result ? { result: error.result } : {}),
+      error: operationErrorText(error),
       finishedAt: now,
       now,
     });

@@ -236,10 +236,11 @@ const state = {
 let lastFocus = null;
 
 class ApiError extends Error {
-  constructor(message, status, code) {
+  constructor(message, status, code, detail = null) {
     super(message);
     this.status = status;
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -262,7 +263,7 @@ async function api(path, options = {}) {
       state.data = null;
       showAuth();
     }
-    throw new ApiError(payload?.error?.message || payload?.message || `Request failed (${response.status})`, response.status, payload?.error?.code || payload?.code);
+    throw new ApiError(payload?.error?.message || payload?.message || `Request failed (${response.status})`, response.status, payload?.error?.code || payload?.code, payload?.error?.detail || null);
   }
   return payload;
 }
@@ -5494,7 +5495,13 @@ function renderN8nOperations(payload) {
   box.innerHTML = `
     <div class="section-head" style="margin:0 0 8px"><div><h2 class="section-title" style="font-size:13px">n8n operation log</h2><p class="section-note">Stored requests. A pending row waits in Approvals and never reaches n8n before a decision.</p></div><span class="head-meta">${plural(operations.length, 'operation')}</span></div>
     <div class="table-wrap"><table><thead><tr><th>Operation</th><th>Status</th><th>Remote id</th><th>Requested</th><th></th></tr></thead><tbody>
-      ${operations.map((operation) => `<tr><td>${esc(operation.label)}${operation.error ? `<div class="panel-meta">${esc(short(operation.error, 70))}</div>` : ''}</td><td>${statusPill(operation.status)}</td><td class="mono">${esc(short(operation.remoteId || '—', 24))}</td><td>${esc(date(operation.createdAt))}</td><td>${operation.approvalTaskId ? `<button class="text-link" type="button" data-task="${esc(operation.approvalTaskId)}">Approval</button>` : '—'}</td></tr>`).join('') || '<tr><td colspan="5"><div class="small-empty">No n8n operations yet.</div></td></tr>'}
+      ${operations.map((operation) => {
+        const execution = operation.result?.execution;
+        const runLine = operation.kind === 'execute' && operation.result?.executionId
+          ? `execution ${esc(operation.result.executionId)} · ${esc(execution?.status || operation.result.executionStatus || 'status not read')}${execution?.error?.message ? ` · ${esc(short(execution.error.message, 60))}` : ''}${operation.result.execution?.readError ? ` · ${esc(short(operation.result.execution.readError, 60))}` : ''}`
+          : '';
+        return `<tr><td>${esc(operation.label)}${operation.error ? `<div class="panel-meta">${esc(short(operation.error, 70))}</div>` : ''}${runLine ? `<div class="panel-meta mono">${runLine}</div>` : ''}</td><td>${statusPill(operation.status)}</td><td class="mono">${esc(short(operation.remoteId || '—', 24))}</td><td>${esc(date(operation.createdAt))}</td><td>${operation.approvalTaskId ? `<button class="text-link" type="button" data-task="${esc(operation.approvalTaskId)}">Approval</button>` : '—'}</td></tr>`;
+      }).join('') || '<tr><td colspan="5"><div class="small-empty">No n8n operations yet.</div></td></tr>'}
     </tbody></table></div>`;
 }
 
@@ -5577,14 +5584,27 @@ async function loadMoreN8n(kind) {
   }
 }
 
-async function requestN8nApiAction(kind, remoteId, name = '') {
+async function requestN8nApiAction(kind, remoteId, name = '', extra = {}) {
   try {
-    let body = {};
+    let body = { ...extra };
     const labels = { create: 'Creation', update: 'Update', delete: 'Deletion', activate: 'Activation', deactivate: 'Deactivation', execute: 'Execution', retry: 'Retry', stop: 'Stop' };
     if (kind === 'delete') {
       const confirmed = window.prompt(`Type the exact workflow name to request deletion:\n${name}`);
       if (!confirmed) return;
       body = { confirmName: confirmed };
+    }
+    if (kind === 'execute' && extra.destinationNode === undefined && extra.payload === undefined) {
+      const raw = window.prompt('Optional JSON input for this run (sent as the webhook body). Leave {} for a manual workflow.', '{}');
+      if (raw === null) return;
+      if (raw.trim()) {
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch { toast('The run input must be valid JSON. Nothing was sent.'); return; }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          toast('The run input must be a JSON object. Nothing was sent.');
+          return;
+        }
+        body.payload = parsed;
+      }
     }
     const path = kind === 'delete'
       ? `/api/business/n8n/api/workflows/${encodeURIComponent(remoteId)}`
@@ -5595,6 +5615,18 @@ async function requestN8nApiAction(kind, remoteId, name = '') {
     await loadN8nApiSurface();
     await refreshAgentCenter({ render: false });
   } catch (error) {
+    /* A branching workflow has more than one end. Ask which node to run to
+       instead of choosing a branch the owner did not see. */
+    if (kind === 'execute' && !body.destinationNode && error.detail?.candidates?.length) {
+      const typed = window.prompt(`This workflow has several end nodes. Type the node name to run to:\n\n${error.detail.candidates.join('\n')}`);
+      if (typed?.trim()) {
+        await requestN8nApiAction(kind, remoteId, name, {
+          destinationNode: typed.trim(),
+          ...(body.payload !== undefined ? { payload: body.payload } : {})
+        });
+        return;
+      }
+    }
     toast(error.message);
   }
 }

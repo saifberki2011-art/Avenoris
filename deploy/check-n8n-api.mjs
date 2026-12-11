@@ -63,13 +63,22 @@ const n8n = {
   offline: false,
   redirectTo: null,
   runFails: false,
+  runNeedsEvent: false,
+  runUnsupported: false,
+  executionReadFails: false,
+  runAborts: false,
+  runResultStatus: null,
+  runSequence: 0,
   workflows: {
     "wf-1": {
       id: "wf-1",
       name: "Welcome flow",
       active: true,
-      nodes: [{ name: "Start", type: "n8n-nodes-base.manualTrigger", typeVersion: 1, position: [0, 0], parameters: {} }],
-      connections: {},
+      nodes: [
+        { name: "Start", type: "n8n-nodes-base.manualTrigger", typeVersion: 1, position: [0, 0], parameters: {} },
+        { name: "Compose", type: "n8n-nodes-base.set", typeVersion: 3.4, position: [200, 0], parameters: {} },
+      ],
+      connections: { Start: { main: [[{ node: "Compose", type: "main", index: 0 }]] } },
       settings: {},
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-02-01T00:00:00.000Z",
@@ -174,8 +183,43 @@ globalThis.fetch = async (input, init = {}) => {
       return jsonResponse({ message: "Unknown API endpoint" }, 404);
     }
     if (action === "run") {
+      let body = {};
+      try {
+        body = JSON.parse(init.body || "{}");
+      } catch {
+        body = {};
+      }
+      if (!body.runData || typeof body.runData !== "object") {
+        return jsonResponse({ message: "request/body/runData Must be an object" }, 400);
+      }
+      if (!body.destinationNode?.nodeName || !["inclusive", "exclusive"].includes(body.destinationNode?.mode)) {
+        return jsonResponse({ message: "request/body must have required property 'destinationNode'" }, 400);
+      }
+      const workflow = n8n.workflows[id];
+      if (!workflow) return jsonResponse({ message: "not found" }, 404);
+      if (n8n.runUnsupported) return jsonResponse({ message: "POST method not allowed" }, 405);
+      if (n8n.runNeedsEvent) return jsonResponse({ message: "Trigger event required" }, 409);
+      if (!(workflow.nodes || []).some((node) => node.name === body.destinationNode.nodeName)) {
+        return jsonResponse({ message: "destinationNode.nodeName is not a node in the workflow" }, 400);
+      }
+      if (n8n.runAborts) {
+        const error = new Error("aborted");
+        error.name = "AbortError";
+        throw error;
+      }
       if (n8n.runFails) return jsonResponse({ message: "mock run failed" }, 500);
-      return jsonResponse({ executionId: "exec-9" }, 201);
+      n8n.runSequence += 1;
+      const executionId = `exec-run-${n8n.runSequence}`;
+      n8n.executions.push({
+        id: executionId,
+        workflowId: id,
+        status: n8n.runResultStatus || "success",
+        mode: "manual",
+        startedAt: "2026-03-05T10:00:00.000Z",
+        stoppedAt: "2026-03-05T10:00:01.000Z",
+        finished: true,
+      });
+      return jsonResponse({ executionId });
     }
     if (!n8n.workflows[id]) return jsonResponse({ message: "not found" }, 404);
     n8n.workflows[id] = { ...n8n.workflows[id], active: action === "activate" };
@@ -190,6 +234,7 @@ globalThis.fetch = async (input, init = {}) => {
   }
   const executionDetailMatch = /^\/executions\/([^/]+)$/.exec(path);
   if (executionDetailMatch && method === "GET") {
+    if (n8n.executionReadFails) return jsonResponse({ message: "exchange failed" }, 500);
     const row = n8n.executions.find((entry) => String(entry.id) === executionDetailMatch[1]);
     if (!row) return jsonResponse({ message: "execution not found" }, 404);
     return jsonResponse({
@@ -348,7 +393,7 @@ assert(
 );
 const remoteDetail = await request("/api/business/n8n/api/workflows/wf-1", { cookie: a.cookie });
 assert(remoteDetail.response.status === 200, "a remote workflow definition is readable");
-assert(remoteDetail.payload.workflow?.nodes?.length === 1, "the workflow definition includes its nodes");
+assert(remoteDetail.payload.workflow?.nodes?.length === 2, "the workflow definition includes its nodes");
 
 const executions = await request("/api/business/n8n/api/executions", { cookie: a.cookie });
 assert(executions.response.status === 200, "remote execution history is readable");
@@ -443,6 +488,288 @@ assert(
   "a rejected execution never reaches n8n",
 );
 
+/* ------------------------------------------------------- approved run */
+
+const runRequest = await request("/api/business/n8n/api/workflows/wf-1/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+assert(runRequest.response.status === 202, "a run request is parked for approval");
+assert(
+  runRequest.payload.operation?.input?.destinationNode === "Compose",
+  "the approval names the real end node before any run starts",
+);
+const approvedRun = await request(`/api/business/tasks/${runRequest.payload.operation.approvalTaskId}/decision`, {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { decision: "approve" },
+});
+assert(approvedRun.payload.n8nOperation?.status === "completed", "the approved run reaches n8n");
+assert(
+  approvedRun.payload.n8nOperation?.result?.executionId === "exec-run-1",
+  "n8n returned the real execution id",
+);
+assert(
+  approvedRun.payload.n8nOperation?.result?.execution?.status === "success",
+  "the run result carries the real execution status",
+);
+assert(
+  approvedRun.payload.n8nOperation?.result?.destinationNode === "Compose",
+  "the run result names the destination node",
+);
+const runCall = [...n8n.calls]
+  .reverse()
+  .find((call) => call.method === "POST" && call.path === "/workflows/wf-1/run");
+const runBody = JSON.parse(runCall?.body || "{}");
+assert(
+  runBody.destinationNode?.nodeName === "Compose" && runBody.destinationNode?.mode === "inclusive",
+  "the run sends the documented destinationNode shape",
+);
+assert(
+  runBody.runData && Object.keys(runBody.runData).length === 0,
+  "an empty runData object starts from the saved trigger",
+);
+assert(Boolean(runCall?.headers["idempotency-key"]), "the run carries an idempotency key");
+
+/* A run that n8n starts but that ends in error is a failed operation, not a
+   completed one. The execution id and real error stay in the result. */
+n8n.runResultStatus = "error";
+const endedRequest = await request("/api/business/n8n/api/workflows/wf-1/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+const endedRun = await request(
+  `/api/business/tasks/${endedRequest.payload.operation.approvalTaskId}/decision`,
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: { decision: "approve" } },
+);
+n8n.runResultStatus = null;
+assert(endedRun.payload.task?.status === "failed", "an execution that ends in error fails the task");
+assert(endedRun.payload.n8nOperation?.status === "failed", "the operation is not marked completed");
+assert(Boolean(endedRun.payload.n8nOperation?.result?.executionId), "the failed run keeps its execution id");
+assert(
+  /ended with status "error"/.test(endedRun.payload.n8nOperation?.error || ""),
+  "the error names the real execution status",
+);
+assert(
+  /SMTP connection refused/.test(endedRun.payload.n8nOperation?.error || ""),
+  "the error carries n8n's real failure text",
+);
+
+/* An explicit destination must match a real node. */
+const explicitRequest = await request("/api/business/n8n/api/workflows/wf-1/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { destinationNode: "Start" },
+});
+assert(explicitRequest.response.status === 202, "an explicit destination is accepted");
+assert(
+  explicitRequest.payload.operation?.input?.destinationNode === "Start",
+  "the explicit destination is stored on the approval",
+);
+const explicitRun = await request(
+  `/api/business/tasks/${explicitRequest.payload.operation.approvalTaskId}/decision`,
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: { decision: "approve" } },
+);
+assert(
+  explicitRun.payload.n8nOperation?.result?.destinationNode === "Start",
+  "the explicit destination reaches the run result",
+);
+
+const unknownDestination = await request("/api/business/n8n/api/workflows/wf-1/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { destinationNode: "Not a real node" },
+});
+assert(unknownDestination.response.status === 400, "an unknown destination is refused");
+assert(
+  unknownDestination.payload.error?.code === "N8N_DESTINATION_UNKNOWN" &&
+    unknownDestination.payload.error?.detail?.nodes?.includes("Start"),
+  "the refusal lists real node names",
+);
+assert(!unknownDestination.payload.operation, "an unknown destination creates no approval task");
+
+const badPayload = await request("/api/business/n8n/api/workflows/wf-1/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { payload: [] },
+});
+assert(badPayload.response.status === 400, "a non-object payload is refused");
+assert(badPayload.payload.error?.code === "N8N_PAYLOAD_INVALID", "the payload error is explicit");
+
+/* A webhook trigger runs through the same API with real trigger data. */
+n8n.workflows["wf-hook"] = {
+  id: "wf-hook",
+  name: "Webhook intake",
+  active: true,
+  nodes: [
+    {
+      name: "Hook",
+      type: "n8n-nodes-base.webhook",
+      typeVersion: 2,
+      position: [0, 0],
+      parameters: { httpMethod: "POST", path: "avenoris-hook", authentication: "none" },
+    },
+    { name: "Handle", type: "n8n-nodes-base.set", typeVersion: 3.4, position: [200, 0], parameters: {} },
+  ],
+  connections: { Hook: { main: [[{ node: "Handle", type: "main", index: 0 }]] } },
+  settings: {},
+  createdAt: "2026-03-06T00:00:00.000Z",
+  updatedAt: "2026-03-06T00:00:00.000Z",
+};
+const hookRequest = await request("/api/business/n8n/api/workflows/wf-hook/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { payload: { probe: "yes" } },
+});
+assert(hookRequest.response.status === 202, "a webhook workflow is parked for approval");
+assert(
+  hookRequest.payload.operation?.input?.destinationNode === "Handle" &&
+    hookRequest.payload.operation?.input?.triggerStart === "webhook",
+  "the approval names the webhook trigger and end node",
+);
+const hookRun = await request(
+  `/api/business/tasks/${hookRequest.payload.operation.approvalTaskId}/decision`,
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: { decision: "approve" } },
+);
+delete n8n.workflows["wf-hook"];
+assert(hookRun.payload.n8nOperation?.status === "completed", "the webhook workflow really runs");
+assert(
+  hookRun.payload.n8nOperation?.result?.triggerDataProvided === true,
+  "the result states that trigger data was supplied",
+);
+const hookCall = [...n8n.calls]
+  .reverse()
+  .find((call) => call.method === "POST" && call.path === "/workflows/wf-hook/run");
+const hookRunBody = JSON.parse(hookCall?.body || "{}");
+assert(
+  hookRunBody.runData?.Hook?.[0]?.data?.main?.[0]?.[0]?.json?.body?.probe === "yes",
+  "the webhook payload reaches the trigger run data",
+);
+
+/* A started run is not a failed run when only the status read fails. */
+n8n.executionReadFails = true;
+const unreadableRequest = await request("/api/business/n8n/api/workflows/wf-1/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+const unreadableRun = await request(
+  `/api/business/tasks/${unreadableRequest.payload.operation.approvalTaskId}/decision`,
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: { decision: "approve" } },
+);
+n8n.executionReadFails = false;
+assert(
+  unreadableRun.payload.n8nOperation?.status === "completed",
+  "a started run stays completed when the status read fails",
+);
+assert(
+  Boolean(unreadableRun.payload.n8nOperation?.result?.execution?.readError),
+  "the unread status is reported, not hidden or invented",
+);
+
+/* A trigger that needs an external event is named, never faked. */
+n8n.runNeedsEvent = true;
+const eventRequest = await request("/api/business/n8n/api/workflows/wf-1/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+const eventRun = await request(
+  `/api/business/tasks/${eventRequest.payload.operation.approvalTaskId}/decision`,
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: { decision: "approve" } },
+);
+n8n.runNeedsEvent = false;
+assert(eventRun.payload.task?.status === "failed", "a run that n8n cannot start fails the task");
+assert(
+  /external event/.test(eventRun.payload.n8nOperation?.error || ""),
+  "the failure names the external-event limit and the webhook route",
+);
+
+/* A version without the run endpoint gets an honest answer. */
+n8n.runUnsupported = true;
+const unsupportedRequest = await request("/api/business/n8n/api/workflows/wf-1/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+const unsupportedRun = await request(
+  `/api/business/tasks/${unsupportedRequest.payload.operation.approvalTaskId}/decision`,
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: { decision: "approve" } },
+);
+n8n.runUnsupported = false;
+assert(unsupportedRun.payload.n8nOperation?.status === "failed", "an unsupported run endpoint is not reported as success");
+assert(
+  /public run API/.test(unsupportedRun.payload.n8nOperation?.error || ""),
+  "the old-version error names the missing run API",
+);
+
+/* A timeout is ambiguous: the run may already be executing. */
+n8n.runAborts = true;
+const timeoutRequest = await request("/api/business/n8n/api/workflows/wf-1/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+const timeoutRun = await request(
+  `/api/business/tasks/${timeoutRequest.payload.operation.approvalTaskId}/decision`,
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: { decision: "approve" } },
+);
+n8n.runAborts = false;
+assert(timeoutRun.payload.task?.status === "failed", "an unconfirmed run is not reported as success");
+assert(
+  /may have started/i.test(timeoutRun.payload.n8nOperation?.error || ""),
+  "the timeout warns that the run may have started",
+);
+
+/* Several ends: choose one, do not guess a branch. */
+n8n.workflows["wf-branch"] = {
+  id: "wf-branch",
+  name: "Branching flow",
+  active: false,
+  nodes: [
+    { name: "Start", type: "n8n-nodes-base.manualTrigger", typeVersion: 1, position: [0, 0], parameters: {} },
+    { name: "Path A", type: "n8n-nodes-base.set", typeVersion: 3.4, position: [200, -100], parameters: {} },
+    { name: "Path B", type: "n8n-nodes-base.set", typeVersion: 3.4, position: [200, 100], parameters: {} },
+  ],
+  connections: {
+    Start: { main: [[{ node: "Path A", type: "main", index: 0 }], [{ node: "Path B", type: "main", index: 0 }]] },
+  },
+  settings: {},
+  createdAt: "2026-03-04T00:00:00.000Z",
+  updatedAt: "2026-03-04T00:00:00.000Z",
+};
+const branchRequest = await request("/api/business/n8n/api/workflows/wf-branch/execute", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+delete n8n.workflows["wf-branch"];
+assert(branchRequest.response.status === 400, "an ambiguous run is refused before approval");
+assert(
+  branchRequest.payload.error?.code === "N8N_DESTINATION_REQUIRED",
+  "the refusal names the missing destination",
+);
+assert(
+  branchRequest.payload.error?.detail?.candidates?.includes("Path A") &&
+    branchRequest.payload.error?.detail?.candidates?.includes("Path B"),
+  "the refusal lists the real end nodes",
+);
+assert(!branchRequest.payload.operation, "an ambiguous run creates no approval task");
+
 /* ------------------------------------------------------- failed execution */
 
 n8n.runFails = true;
@@ -466,6 +793,10 @@ assert(
   `a failed approved run is reported as failed (${failedRun.payload.task?.status}/${failedRun.payload.n8nOperation?.status})`,
 );
 assert(failedRun.payload.n8nOperation?.status === "failed", "the n8n failure is stored");
+assert(
+  /mock run failed/.test(failedRun.payload.n8nOperation?.error || ""),
+  "the real n8n error message is stored, not only the HTTP status",
+);
 const failedTaskRow = await d1
   .prepare("SELECT status FROM tasks WHERE business_id = ? AND id = ?")
   .bind(a.business.id, failedRunRequest.payload.operation.approvalTaskId)
@@ -625,6 +956,7 @@ const c = await seedTenant({
   businessName: "Eastline Lab",
   industry: "Technology",
 });
+serverEnv.N8N_SERVER_BUSINESS_ID = c.business.id;
 
 async function requestWithEnv(path, environment, options = {}) {
   const headers = {
@@ -691,8 +1023,11 @@ const d = await seedTenant({
   businessName: "Westline Works",
   industry: "Logistics",
 });
+const unboundView = await requestWithEnv("/api/business/n8n", serverEnv, { cookie: d.cookie });
+assert(!unboundView.payload.connection, "an unbound business is not offered the deploy key");
+const offlineEnv = { ...serverEnv, N8N_SERVER_BUSINESS_ID: d.business.id };
 n8n.offline = true;
-const offline = await requestWithEnv("/api/business/n8n/connection/test", serverEnv, {
+const offline = await requestWithEnv("/api/business/n8n/connection/test", offlineEnv, {
   method: "POST",
   cookie: d.cookie,
   csrf: d.csrf,
@@ -735,6 +1070,23 @@ assert(
 assert(
   !n8n.calls.some((call) => call.url.startsWith("https://evil.test")),
   "the refused redirect never reaches the other host",
+);
+
+const customBase = await requestWithEnv("/api/business/n8n/connection", serverEnv, {
+  method: "POST",
+  cookie: c.cookie,
+  csrf: c.csrf,
+  body: { baseUrl: "https://other-n8n.test" },
+});
+assert(customBase.response.status === 201, "an owner can store a custom base URL");
+assert(
+  customBase.payload.connection?.hasApiKey === false,
+  "the deploy key is not carried to a custom base URL",
+);
+assert(Boolean(customBase.payload.webhookSecret), "a base URL change issues a new webhook secret");
+assert(
+  !n8n.calls.some((call) => call.url.startsWith("https://other-n8n.test")),
+  "the old key never reaches the custom host",
 );
 
 const audit = await d1

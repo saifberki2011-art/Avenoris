@@ -1287,7 +1287,6 @@ await d1.prepare("UPDATE users SET platform_role = 'platform_owner' WHERE id = ?
 const claudeEnv = {
   ...env,
   AI_PROVIDER: "anthropic",
-  AI_ALLOW_PAID: "true",
   ANTHROPIC_BASE_URL: "https://claude.test",
   ANTHROPIC_MODEL: "claude-sonnet-5",
   ANTHROPIC_MODELS: "claude-sonnet-5",

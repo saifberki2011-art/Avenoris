@@ -18,6 +18,20 @@ uname -sr
 uptime
 
 echo
+echo "== n8n version =="
+if [ -n "$N8N_CONTAINER" ] && command -v docker >/dev/null 2>&1; then
+  docker exec "$N8N_CONTAINER" n8n --version 2>/dev/null || true
+fi
+if command -v n8n >/dev/null 2>&1; then
+  n8n --version 2>/dev/null || true
+fi
+for file in /usr/lib/node_modules/n8n/package.json /usr/local/lib/node_modules/n8n/package.json; do
+  if [ -f "$file" ]; then
+    echo "package: $(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$file" | head -1)"
+  fi
+done
+
+echo
 echo "== Memory (MB) =="
 free -m
 

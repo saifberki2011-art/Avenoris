@@ -142,8 +142,8 @@ As of 2026-12-06, on branch `mission/avenoris-execution`:
   default `Europe/Amsterdam`). The Assistant refuses write-action automation
   instructions instead of silently storing a read-only substitute.
 - Paid providers are excluded from the automatic chain. One 10-minute,
-  single-use approval allows a Claude run; `AI_ALLOW_PAID=true` is the explicit
-  standing override. Free providers are tried first.
+  single-use approval allows a Claude run; there is no standing environment
+  override. Free providers are tried first.
 - Google read-only integrations use minimal scopes
   (`gmail.readonly`, `calendar.readonly`). The full send/write entries remain
   available for later, separately approved work.

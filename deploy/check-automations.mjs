@@ -844,6 +844,22 @@ const blockedChain = resolveProviderChain(
 assert(blockedChain.configured === false, "Claude alone is not selected without approval");
 assert(blockedChain.paidApprovalRequired === true, "the blocked paid provider is reported");
 assert(blockedChain.chain[0].paidBlocked === true, "the paid provider is visibly blocked");
+const envOverrideChain = resolveProviderChain(
+  {
+    AI_PROVIDER: "anthropic",
+    AI_ALLOW_PAID: "true",
+    ANTHROPIC_BASE_URL: "https://api.kunavo.test",
+    ANTHROPIC_API_KEY: "test",
+    ANTHROPIC_MODELS: "claude-sonnet-5",
+    AI_DISABLED_AGENTS: "",
+  },
+  {},
+);
+assert(envOverrideChain.paidAllowed === false, "AI_ALLOW_PAID is not a standing paid bypass");
+assert(
+  envOverrideChain.configured === false,
+  "a paid provider stays blocked without a per-run approval",
+);
 const approvedChain = resolveProviderChain(
   {
     AI_PROVIDER: "anthropic",

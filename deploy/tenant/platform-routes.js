@@ -49,6 +49,7 @@ import {
   registerN8nWorkflow,
   saveN8nConnection,
   serverN8nCredentials,
+  serverN8nKeyFor,
   updateN8nWorkflow,
 } from "./n8n.js";
 import {
@@ -846,8 +847,9 @@ export async function handlePlatformTenantRequest(request, env, { store, context
       const connection = await platformStore.getN8nConnection(businessId);
       const server = serverN8nCredentials(env);
       /* The deploy secrets can hold a base URL and key. Show them as a pending
-         connection so one Save or Test adopts them; never claim it is checked. */
-      const pendingFromServer = !connection && server.apiKey && server.baseUrl
+         connection only for the bound business and base URL; never claim it is
+         checked, and never offer it to another tenant. */
+      const pendingFromServer = !connection && serverN8nKeyFor(env, businessId, server.baseUrl) && server.baseUrl
         ? {
             id: null,
             baseUrl: server.baseUrl,

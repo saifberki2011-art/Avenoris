@@ -96,8 +96,8 @@ handling. On iPhone, add the PWA to the Home Screen first (iOS 16.4 or newer).
 
 Paid AI providers are blocked by default. A free provider runs first; a task
 that needs Claude pauses with `PAID_AI_APPROVAL_REQUIRED` and the owner can
-approve one run for 10 minutes. No paid call is made without that approval or
-an explicit `AI_ALLOW_PAID=true` server setting.
+approve one run for 10 minutes. No paid call is made without that approval;
+there is no standing environment override.
 
 ## Chat attachments and speed
 

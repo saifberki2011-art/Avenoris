@@ -176,8 +176,8 @@ delete or change mail or calendar data: only read-only definitions are stored.
   run**.
 - An approval is stored for 10 minutes, is single-use and is consumed only after
   a paid provider actually answered.
-- `AI_ALLOW_PAID=true` is an explicit standing policy. Without it, no paid call
-  is made.
+- There is no standing `AI_ALLOW_PAID` bypass. The stored per-run approval is
+  the only way a paid provider becomes usable.
 
 Read-only automations above never call a model, so they cost nothing.
 

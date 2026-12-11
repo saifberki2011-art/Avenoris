@@ -345,18 +345,17 @@ function resolveEntry(provider, env, isPrimary) {
 }
 
 /* Free providers run automatically. A paid provider (Claude, and any operator
-   gateway whose price Avenoris cannot verify) is excluded unless the owner
-   explicitly allowed it for this call or set AI_ALLOW_PAID=true as a standing
-   policy. A blocked provider stays visible in status; nothing is hidden. */
-function paidAllowed(env, allowPaid) {
-  if (allowPaid === true) return true;
-  return String(env?.AI_ALLOW_PAID || "").trim().toLowerCase() === "true";
+   gateway whose price Avenoris cannot verify) is excluded unless the caller
+   passed an explicit per-run approval. A blocked provider stays visible in
+   status; nothing is hidden. There is deliberately no env-wide bypass. */
+function paidAllowed(allowPaid) {
+  return allowPaid === true;
 }
 
 export function resolveProviderChain(env = {}, options = {}) {
   const requested = readString(env, "AI_PROVIDER") || "cloudflare-workers-ai";
   const fallbacks = readList(env, "AI_FALLBACK_PROVIDERS").filter((id) => id !== requested);
-  const allowPaid = paidAllowed(env, options.allowPaid);
+  const allowPaid = paidAllowed(options.allowPaid);
   /* Agent activation is an explicit opt-in for every provider, not only
      Claude. If the operator has not expressed a policy at all, fail closed for
      every agent rather than inheriting the older providers' default of "all
