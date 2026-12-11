@@ -2,7 +2,7 @@
 # Install the Avenoris VPS metrics push as a small systemd timer.
 #
 #   sudo bash deploy/vps/install-metrics.sh --url '<ingest URL>'
-#   bash deploy/vps/install-metrics.sh --check --url '<ingest URL>' --key '<key>'
+#   bash deploy/vps/install-metrics.sh --check --url '<ingest URL>'
 #
 # The key is read from AVENORIS_METRICS_KEY or prompted without echo. It is
 # written only to /etc/avenoris/metrics.env with mode 0600 and is never printed.
@@ -34,20 +34,24 @@ Install the Avenoris VPS metrics push.
 
 Options:
   --url <url>              Ingest URL from Automation Center -> Server resources
-  --check                  Validate only; print the workspace UUID; change nothing
+  --check                  Validate the URL and print the workspace UUID; no key needed
   --n8n-service <name>     systemd unit name (default: n8n)
   --n8n-container <name>   Docker container name, when n8n runs in Docker
   -h, --help               Show this help
 
-The metrics key is read from AVENORIS_METRICS_KEY or prompted without echo.
-The URL must contain ?workspace=<uuid>. The timer runs every five minutes and
-is enabled at boot. No existing service, including n8n, is restarted.
+The URL must contain ?workspace=<uuid>. A full install reads the key from
+AVENORIS_METRICS_KEY or prompts without echo. The timer runs every five minutes
+and is enabled at boot. No existing service, including n8n, is restarted.
 EOF
 }
 
 fail() {
   printf 'error: %s\n' "$1" >&2
   exit 1
+}
+
+validate_key() {
+  printf '%s' "$KEY" | grep -Eq '^[A-Za-z0-9_-]{20,256}$'
 }
 
 while [ "$#" -gt 0 ]; do
@@ -91,20 +95,8 @@ if [ -z "$URL" ]; then
   fi
 fi
 
-if [ -z "$KEY" ]; then
-  if [ -t 0 ]; then
-    read -r -s -p "Avenoris metrics key: " KEY
-    printf '\n'
-  else
-    fail "set AVENORIS_METRICS_KEY or run this command from a terminal"
-  fi
-fi
-
 if ! printf '%s' "$URL" | grep -Eq '^https://[^[:space:]]+/api/vps/metrics[?]workspace=[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; then
   fail "the URL must be https://<avenoris-host>/api/vps/metrics?workspace=<business-uuid>"
-fi
-if ! printf '%s' "$KEY" | grep -Eq '^[A-Za-z0-9_-]{20,256}$'; then
-  fail "the metrics key has an unexpected shape; copy the key shown once by Avenoris"
 fi
 case "$N8N_SERVICE" in
   *[!A-Za-z0-9_.@-]*) fail "the n8n service name contains an unsupported character" ;;
@@ -112,6 +104,23 @@ esac
 case "$N8N_CONTAINER" in
   *[!A-Za-z0-9_.-]*) fail "the n8n container name contains an unsupported character" ;;
 esac
+
+if [ -n "$KEY" ] && ! validate_key; then
+  fail "the metrics key has an unexpected shape; copy the key shown once by Avenoris"
+fi
+if [ "$CHECK_ONLY" = "0" ]; then
+  if [ -z "$KEY" ]; then
+    if [ -t 0 ]; then
+      read -r -s -p "Avenoris metrics key: " KEY
+      printf '\n'
+    else
+      fail "set AVENORIS_METRICS_KEY or run this command from a terminal"
+    fi
+  fi
+  if ! validate_key; then
+    fail "the metrics key has an unexpected shape; copy the key shown once by Avenoris"
+  fi
+fi
 
 WORKSPACE="${URL##*workspace=}"
 
@@ -122,15 +131,15 @@ MODE="systemd"
 if [ -n "$N8N_CONTAINER" ]; then
   MODE="docker"
 else
-  if ! command -v systemctl >/dev/null 2>&1 || ! systemctl cat "${N8N_SERVICE}.service" >/dev/null 2>&1; then
-    if command -v docker >/dev/null 2>&1; then
-      N8N_CONTAINER="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -i -m1 n8n || true)"
-    fi
-    if [ -n "$N8N_CONTAINER" ]; then
-      MODE="docker"
-    else
-      MODE="unknown"
-    fi
+  if command -v docker >/dev/null 2>&1; then
+    N8N_CONTAINER="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -i -m1 n8n || true)"
+  fi
+  if [ -n "$N8N_CONTAINER" ]; then
+    MODE="docker"
+  elif command -v systemctl >/dev/null 2>&1 && systemctl cat "${N8N_SERVICE}.service" >/dev/null 2>&1; then
+    MODE="systemd"
+  else
+    MODE="unknown"
   fi
 fi
 if [ "$MODE" = "docker" ] && ! command -v docker >/dev/null 2>&1; then
@@ -145,11 +154,15 @@ if [ "$CHECK_ONLY" = "1" ]; then
   elif [ "$MODE" = "systemd" ]; then
     printf 'n8n detection: systemd unit %s\n' "$N8N_SERVICE"
   else
-    printf 'n8n detection: not found; pass --n8n-service or --n8n-container\n'
+    printf 'n8n detection: not found; the install will stop. Pass --n8n-service or --n8n-container.\n'
   fi
   printf 'N8N_SERVER_BUSINESS_ID=%s\n' "$WORKSPACE"
   printf 'No changes made.\n'
   exit 0
+fi
+
+if [ "$MODE" = "unknown" ]; then
+  fail "n8n was not found. Pass --n8n-service <unit> or --n8n-container <name>, then run again."
 fi
 
 if [ "$(id -u)" -ne 0 ]; then

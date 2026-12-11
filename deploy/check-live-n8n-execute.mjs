@@ -417,7 +417,11 @@ try {
   assert(hookGone.ok, "the temporary webhook workflow is removed", `HTTP ${hookGone.status}`);
   hookWorkflowId = null;
 
-  console.log(`\nLive n8n execute checks passed: ${passed} assertions. Temporary workflows removed.`);
+  console.log(
+    `\nLive n8n execute checks passed: ${passed} assertions. Activation/deactivation: ${
+      activationVerified ? "verified" : "NOT VERIFIED"
+    }. Temporary workflows removed.`,
+  );
 } finally {
   if (workflowId) {
     const removed = await n8n(`/workflows/${encodeURIComponent(workflowId)}`, "DELETE").catch(() => null);
@@ -428,6 +432,15 @@ try {
     console.log(`cleanup: execution ${executionId} delete HTTP ${removed?.status ?? 0}`);
   }
   if (hookWorkflowId) {
+    /* If the test stopped before its own deactivation, stop the temporary
+       workflow through the stored connection before deleting it. This is
+       cleanup of a test object; it never touches a real workflow. */
+    await request(`/api/business/n8n/center/workflows/${encodeURIComponent(hookWorkflowId)}/active`, {
+      method: "POST",
+      cookie: auth.cookie,
+      csrf: auth.csrf,
+      body: { active: false },
+    }).catch(() => null);
     const removed = await n8n(`/workflows/${encodeURIComponent(hookWorkflowId)}`, "DELETE").catch(() => null);
     console.log(`cleanup: webhook workflow ${hookWorkflowId} delete HTTP ${removed?.status ?? 0}`);
   }
@@ -440,6 +453,12 @@ try {
   const listed = await n8n("/workflows?limit=100").catch(() => null);
   for (const workflow of listed?.data?.data || []) {
     if (!/^Avenoris live (execute|webhook) probe /.test(String(workflow.name))) continue;
+    await request(`/api/business/n8n/center/workflows/${encodeURIComponent(workflow.id)}/active`, {
+      method: "POST",
+      cookie: auth.cookie,
+      csrf: auth.csrf,
+      body: { active: false },
+    }).catch(() => null);
     const removed = await n8n(`/workflows/${encodeURIComponent(workflow.id)}`, "DELETE").catch(() => null);
     console.log(`cleanup: swept workflow ${workflow.id} delete HTTP ${removed?.status ?? 0}`);
   }

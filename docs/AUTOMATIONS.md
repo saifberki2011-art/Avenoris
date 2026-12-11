@@ -282,10 +282,13 @@ The installer prompts for the key without echo. It validates the URL and key,
 installs `/usr/local/bin/avenoris-metrics.sh`, writes a root-only
 `/etc/avenoris/metrics.env`, adds `avenoris-metrics.service` and a five-minute
 `avenoris-metrics.timer`, enables the timer at boot, and sends one snapshot. It
-detects a systemd n8n unit or a Docker n8n container. It does not start, stop or
-restart n8n. No daemon, agent, database or container is added.
+detects a running Docker n8n container before a systemd unit, so a stale unit
+does not win. If no n8n is found, the install stops; pass `--n8n-service <unit>`
+or `--n8n-container <name>`. It does not start, stop or restart n8n. No daemon,
+agent, database or container is added.
 
-A read-only preflight prints the workspace UUID and changes nothing:
+A read-only preflight prints the workspace UUID and changes nothing. It does not
+require the metrics key:
 
 ```bash
 bash deploy/vps/install-metrics.sh --check --url '<ingest URL>'
