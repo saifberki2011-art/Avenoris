@@ -632,3 +632,31 @@ real backend, real data, real execution, real control and real results.
   device test, no forced password change, no authenticated n8n call, and the
   public root still serves the public website. The detailed report is
   `docs/MISSION-2026-12-10.md`.
+
+## 2026-12-12 — Infrastructure configuration checkpoint
+
+- The live product frontend is `avenoris-nxmlh0.freebuff.site` (site
+  `646e50d9-3d79-4794-82dc-11d51b3434e8`, production environment
+  `73efc86d-4fc1-4dc5-863b-5dd8a2260402`). It serves the same-origin product and
+  returns `/api/health` with the database configured and one connected n8n
+  tenant. `avenoris-j8aoy3.freebuff.site` answers as backend-only and is not the
+  product frontend. The older note that named `j8aoy3` as the product frontend
+  is superseded by this live check.
+- Production has `N8N_API_KEY` and `N8N_BASE_URL`, but no
+  `N8N_SERVER_BUSINESS_ID` at this checkpoint. The deploy key is therefore not
+  offered to any business; the owner's stored per-tenant n8n connection is the
+  connected path. The exact owner workspace UUID is still required. Do not
+  guess it: the metrics key URL contains the exact value after `?workspace=`.
+- No VPS SSH key was authorized from this development machine. All common SSH
+  users returned `Permission denied`. A dedicated Ed25519 key was generated in
+  `secrets/` (ignored); until its public key is added to an authorized sudo
+  user, the metrics script cannot be installed or verified. No VPS RAM, CPU,
+  disk or n8n memory number exists in Avenoris.
+- Added `deploy/vps/install-metrics.sh`: it validates the ingest URL/key, keeps
+  the key in `/etc/avenoris/metrics.env` (0600), installs a five-minute systemd
+  timer enabled at boot, sends one snapshot, and detects systemd or Docker n8n
+  without restarting it. `deploy/check-vps.mjs` checks the scripts and
+  validation locally; it does not contact the VPS.
+- The production health route reports the paid Claude provider configured and
+  `paidApprovalRequired: true`, `paidAllowed: false`. No paid AI call was made.
+  The n8n live approval/execution tests use no AI provider.

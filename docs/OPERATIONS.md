@@ -26,6 +26,7 @@ performed.
 | `ANTHROPIC_MODEL` + `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` | for Claude | model alias allowlist |
 | `ANTHROPIC_MODELS` | optional | explicit allowlist that overrides the alias list |
 | `ANTHROPIC_AUTH_STYLE` | optional | `both` (default), `x-api-key` or `bearer` |
+| `N8N_BASE_URL` + `N8N_API_KEY` + `N8N_SERVER_BUSINESS_ID` | for server n8n | The deploy key is offered only to this exact owner business UUID and base URL. Omit the ID and the key is offered to no business. Never guess the ID. |
 | `AI_PRICE_<PROVIDER>_INPUT_PER_MTOK` / `..._OUTPUT_PER_MTOK` | optional | USD per 1M tokens; without it cost is `null` |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | for Google OAuth | callback `${APP_ORIGIN}/api/integrations/callback` |
 | `HUBSPOT_CLIENT_ID` / `HUBSPOT_CLIENT_SECRET` | for HubSpot OAuth | same callback |
@@ -181,6 +182,17 @@ bunx wrangler d1 export <database> --remote --output=backup-$(date +%F).sql
 - Test the restore procedure on a staging database before relying on it.
 - There is no down-migration. Roll back by restoring the export and deploying the
   previous Worker bundle.
+
+## VPS resource metrics
+
+The Worker cannot read the host. Create a metrics key in Automation Center →
+Server resources, then run `deploy/vps/install-metrics.sh` on the VPS with the
+shown ingest URL. It writes `/etc/avenoris/metrics.env` (0600), installs a
+five-minute systemd timer enabled at boot, sends one snapshot, and never
+restarts n8n. The installer's `--check` mode prints the workspace UUID from the
+URL and changes nothing. The `workspace` UUID is the exact owner value for
+`N8N_SERVER_BUSINESS_ID`. `docs/AUTOMATIONS.md` has the full steps and the cron
+alternative.
 
 ## Monitoring
 

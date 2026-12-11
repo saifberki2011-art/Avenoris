@@ -78,9 +78,11 @@ signed failure event from the reporter workflow in
 `deploy/integrations/reporters/`. See `docs/AUTOMATIONS.md`.
 
 A server-resource panel shows RAM, swap, CPU, load, disk and the n8n unit state
-from a read-only snapshot. Create a metrics key in the panel and run
-`deploy/vps/avenoris-metrics.sh` from cron; without a snapshot the panel says so
-and shows no numbers.
+from a read-only snapshot. Create a metrics key in the panel, then run
+`sudo bash deploy/vps/install-metrics.sh --url '<ingest URL>'` on the VPS. The
+installer keeps the key in a root-only file, adds a five-minute systemd timer
+that survives a reboot, sends one snapshot, and never restarts n8n. Without a
+snapshot the panel says so and shows no numbers.
 
 Schedules are server-side. The Worker `scheduled()` handler calls the same tick,
 and the owner can create a per-workspace scheduler key for a free external cron.

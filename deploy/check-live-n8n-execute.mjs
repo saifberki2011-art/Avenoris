@@ -335,6 +335,52 @@ try {
   hookWorkflowId = hookCreated.payload.n8nOperation?.result?.workflow?.id || null;
   assert(Boolean(hookWorkflowId), "the temporary webhook workflow is created", hookCreated.payload.n8nOperation?.error || "no id");
 
+  /* Real publication. The API key may lack workflow:activate/deactivate; that
+     is reported, not hidden. A completed activation is checked against n8n. */
+  let activationVerified = false;
+  const hookActivate = await request(
+    `/api/business/n8n/api/workflows/${encodeURIComponent(hookWorkflowId)}/activate`,
+    { method: "POST", cookie: auth.cookie, csrf: auth.csrf, body: {} },
+  );
+  if (hookActivate.response.status === 202) {
+    const activateDecision = await request(
+      `/api/business/tasks/${hookActivate.payload.operation.approvalTaskId}/decision`,
+      { method: "POST", cookie: auth.cookie, csrf: auth.csrf, body: { decision: "approve" } },
+    );
+    const activateOperation = activateDecision.payload.n8nOperation;
+    if (activateOperation?.status === "completed") {
+      const activeRead = await n8n(`/workflows/${encodeURIComponent(hookWorkflowId)}`);
+      assert(activeRead.data?.active === true, "n8n reports the temporary webhook workflow active");
+      const hookDeactivate = await request(
+        `/api/business/n8n/api/workflows/${encodeURIComponent(hookWorkflowId)}/deactivate`,
+        { method: "POST", cookie: auth.cookie, csrf: auth.csrf, body: {} },
+      );
+      if (hookDeactivate.response.status === 202) {
+        const deactivateDecision = await request(
+          `/api/business/tasks/${hookDeactivate.payload.operation.approvalTaskId}/decision`,
+          { method: "POST", cookie: auth.cookie, csrf: auth.csrf, body: { decision: "approve" } },
+        );
+        const deactivateOperation = deactivateDecision.payload.n8nOperation;
+        if (deactivateOperation?.status === "completed") {
+          const inactiveRead = await n8n(`/workflows/${encodeURIComponent(hookWorkflowId)}`);
+          assert(inactiveRead.data?.active === false, "n8n reports the temporary webhook workflow inactive");
+          activationVerified = true;
+        } else {
+          console.log(`   note: deactivation not completed: ${deactivateOperation?.error || "no operation"}`);
+        }
+      } else {
+        console.log(`   note: deactivation request rejected: HTTP ${hookDeactivate.response.status}`);
+      }
+    } else {
+      console.log(`   note: activation not completed: ${activateOperation?.error || "no operation"}`);
+    }
+  } else {
+    console.log(`   note: activation request rejected: HTTP ${hookActivate.response.status}`);
+  }
+  if (!activationVerified) {
+    console.log("   note: activation/deactivation could not be verified with this API key");
+  }
+
   const hookRunRequest = await request(
     `/api/business/n8n/api/workflows/${encodeURIComponent(hookWorkflowId)}/execute`,
     { method: "POST", cookie: auth.cookie, csrf: auth.csrf, body: { payload: { probe: "avenoris-live" } } },

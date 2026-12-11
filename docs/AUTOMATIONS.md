@@ -266,21 +266,48 @@ a workflow if you need a success push immediately.
 
 ### Server resources
 
-The Worker cannot read the VPS memory directly, so it does not guess. Create a
-metrics key in the Automation Center and run `deploy/vps/avenoris-metrics.sh`
-from cron every five minutes:
+The Worker cannot read the VPS memory directly, so it does not guess. Press
+**Create metrics key** in Automation Center → Server resources. Avenoris shows
+the ingest URL and the key once. The URL contains the exact owner workspace UUID
+after `?workspace=`. That UUID is the value for `N8N_SERVER_BUSINESS_ID` when the
+deploy n8n key is used. Never copy a test id or another tenant's id.
+
+On the VPS, run:
+
+```bash
+sudo bash deploy/vps/install-metrics.sh --url '<ingest URL>'
+```
+
+The installer prompts for the key without echo. It validates the URL and key,
+installs `/usr/local/bin/avenoris-metrics.sh`, writes a root-only
+`/etc/avenoris/metrics.env`, adds `avenoris-metrics.service` and a five-minute
+`avenoris-metrics.timer`, enables the timer at boot, and sends one snapshot. It
+detects a systemd n8n unit or a Docker n8n container. It does not start, stop or
+restart n8n. No daemon, agent, database or container is added.
+
+A read-only preflight prints the workspace UUID and changes nothing:
+
+```bash
+bash deploy/vps/install-metrics.sh --check --url '<ingest URL>'
+```
+
+The script reads `/proc/meminfo`, `/proc/stat`, `/proc/loadavg`, `/proc/uptime`,
+`df -Pm /` and the n8n service state, posts one small JSON body and exits. The
+dashboard shows RAM, swap, CPU, load, disk, the n8n state, n8n RSS and the time
+of the last snapshot. A snapshot older than three minutes is **Stale**; older
+than thirty minutes is **Offline**. Without a snapshot the panel says so and
+shows no numbers.
+
+A cron entry remains an alternative when systemd is unavailable:
 
 ```
 */5 * * * * AVENORIS_METRICS_URL='<url>' AVENORIS_METRICS_KEY='<key>' /usr/local/bin/avenoris-metrics.sh >/dev/null 2>&1
 ```
 
-The script reads `/proc/meminfo`, `/proc/stat`, `/proc/loadavg`, `/proc/uptime`,
-`df -Pm /` and `systemctl is-active n8n`, posts one small JSON body and exits.
-It needs no daemon, package, database or extra container. The dashboard shows
-RAM, swap, CPU, load, disk, the n8n unit state, n8n RSS and the time of the last
-snapshot. A snapshot older than three minutes is **Stale**; older than thirty
-minutes is **Offline**. Without a snapshot the panel says so and shows no
-numbers.
+The installer is preferred: it keeps the key out of the crontab and starts the
+push after a reboot. Check it with `systemctl status avenoris-metrics.timer` and
+`journalctl -u avenoris-metrics.service -n 20`. A successful push makes the
+panel **Live** within a minute.
 
 The snapshot table keeps 288 rows per workspace (24 hours at five-minute
 intervals) and prunes on write.

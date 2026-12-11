@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 # Avenoris VPS metrics push.
 #
-# Reads four kernel files and one df line, posts a small JSON body to the
-# Avenoris Worker and exits. It needs no daemon, database, exporter or package.
-# Run it from cron every five minutes:
+# Reads four kernel files, one df line and the n8n service state, posts a small
+# JSON body to the Avenoris Worker and exits. It needs no daemon, database,
+# exporter or package.
+#
+# Recommended: install it with deploy/vps/install-metrics.sh, which creates a
+# root-only environment file and a five-minute systemd timer that survives a
+# reboot. A cron entry also works:
 #
 #   */5 * * * * AVENORIS_METRICS_URL='https://.../api/vps/metrics?workspace=...' \
 #               AVENORIS_METRICS_KEY='...' /usr/local/bin/avenoris-metrics.sh >/dev/null 2>&1
 #
-# The key is read from the environment and never written to disk or a log.
-# It only needs the permissions of the user that can read /proc and /.
+# The key is read from the environment and never written to a log. It needs
+# only the permissions of the user that can read /proc, df and the n8n unit.
+# Set N8N_CONTAINER when n8n runs in Docker; a running container is reported
+# as active, without starting, stopping or restarting it.
 
 set -eu
 umask 077
@@ -17,6 +23,7 @@ umask 077
 URL="${AVENORIS_METRICS_URL:-}"
 KEY="${AVENORIS_METRICS_KEY:-}"
 N8N_SERVICE="${N8N_SERVICE:-n8n}"
+N8N_CONTAINER="${N8N_CONTAINER:-}"
 DRY_RUN="${AVENORIS_METRICS_DRY_RUN:-0}"
 
 if [ -z "$URL" ] || [ -z "$KEY" ]; then
@@ -71,10 +78,20 @@ DISK_TOTAL_MB="${1:-0}"
 DISK_USED_MB="${2:-0}"
 DISK_AVAILABLE_MB="${3:-0}"
 
-N8N_STATE="$(systemctl is-active "$N8N_SERVICE" 2>/dev/null || true)"
-[ -n "$N8N_STATE" ] || N8N_STATE="unknown"
 N8N_RSS_MB="null"
-N8N_PID="$(systemctl show -p MainPID --value "$N8N_SERVICE" 2>/dev/null || echo 0)"
+if [ -n "$N8N_CONTAINER" ] && command -v docker >/dev/null 2>&1; then
+  N8N_STATE="$(docker inspect -f '{{.State.Status}}' "$N8N_CONTAINER" 2>/dev/null || true)"
+  case "$N8N_STATE" in
+    running) N8N_STATE="active" ;;
+    "") N8N_STATE="unknown" ;;
+    *) N8N_STATE="inactive" ;;
+  esac
+  N8N_PID="$(docker inspect -f '{{.State.Pid}}' "$N8N_CONTAINER" 2>/dev/null || echo 0)"
+else
+  N8N_STATE="$(systemctl is-active "$N8N_SERVICE" 2>/dev/null || true)"
+  [ -n "$N8N_STATE" ] || N8N_STATE="unknown"
+  N8N_PID="$(systemctl show -p MainPID --value "$N8N_SERVICE" 2>/dev/null || echo 0)"
+fi
 if [ -n "$N8N_PID" ] && [ "$N8N_PID" != "0" ] && [ -r "/proc/$N8N_PID/status" ]; then
   RSS_KB="$(awk '$1 == "VmRSS:" { print $2; exit }' "/proc/$N8N_PID/status")"
   if [ -n "$RSS_KB" ]; then
@@ -94,9 +111,15 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-# --fail turns a 4xx/5xx into a non-zero exit, so cron mail shows a real error
-# rather than a silent success. The response body is discarded.
+# The key goes through a short-lived, 0600 curl config instead of argv, so it
+# does not appear in a process list. --fail turns a 4xx/5xx into a non-zero
+# exit, so cron mail or the systemd journal shows a real error instead of a
+# silent success. The response body is discarded.
+CURL_CONFIG="$(mktemp "${TMPDIR:-/tmp}/avenoris-metrics-curl.XXXXXX")"
+chmod 0600 "$CURL_CONFIG"
+trap 'rm -f "$CURL_CONFIG"' EXIT
+printf 'header = "x-avenoris-metrics-key: %s"\n' "$KEY" > "$CURL_CONFIG"
 curl -fsS --max-time 10 -X POST "$URL" \
   -H 'content-type: application/json' \
-  -H "x-avenoris-metrics-key: $KEY" \
+  --config "$CURL_CONFIG" \
   --data-binary "$BODY" >/dev/null

@@ -158,7 +158,11 @@ the approval decision and the execution record.
 A key can also come from the deploy secrets (`N8N_BASE_URL`, `N8N_API_KEY`).
 That key is bound to the single business in `N8N_SERVER_BUSINESS_ID` and to
 `N8N_BASE_URL`; any other business or custom base URL must save its own key.
-It is never returned to the browser. `GET /api/business/n8n` shows it as a
+Set `N8N_SERVER_BUSINESS_ID` to the exact owner workspace UUID. The metrics key
+URL shows the same UUID after `?workspace=`; that is a safe source. If the ID is
+missing or names another business, the deploy key is not offered to any tenant,
+and the owner's per-tenant key remains the only path. Do not guess the ID or
+copy a test id. The key is never returned to the browser. `GET /api/business/n8n` shows it as a
 pending `source: "server"` connection for that bound business, and one
 `POST /connection/test` stores it encrypted and verifies it. `GET /api/business/n8n/reachability` performs a
 keyless probe and reports the HTTP status, the time and the network cause. A

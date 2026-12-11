@@ -2910,7 +2910,7 @@ function renderVpsResources(metrics) {
   const secret = state.metricsSecret;
   return `<section class="section" id="vps-resources">
     <div class="section-head"><div><h2 class="section-title">Server resources</h2><p class="section-note">Real numbers from the Hetzner VPS. They come from a read-only snapshot script, not from an estimate in the browser.</p></div><span class="state ${tone}"><span class="status-dot ${tone === 'live' ? 'live' : tone}" aria-hidden="true"></span>${esc(stateLabel)}</span></div>
-    ${!snapshot ? notice('No resource snapshot has arrived. Create a metrics key, then run the read-only script from cron on the VPS every five minutes.', 'warning') : `
+    ${!snapshot ? notice('No resource snapshot has arrived. Create a metrics key, then run deploy/vps/install-metrics.sh with the ingest URL on the VPS. It adds a five-minute timer and keeps the key in a root-only file.', 'warning') : `
       <div class="panel"><div class="panel-body">
         <div class="fact-list">
           <div class="fact-row"><span>RAM used</span><strong>${number(snapshot.ram.usedMb)} MB of ${number(snapshot.ram.totalMb)} MB (${snapshot.ram.percent === null ? 'unknown' : `${snapshot.ram.percent}%`})</strong></div>
@@ -2932,7 +2932,7 @@ function renderVpsResources(metrics) {
     </div>
     ${secret ? notice(`Metrics key (shown once): ${secret.token}`, 'warning', 'lock') : ''}
     ${secret ? `<pre class="automation-output">curl -fsS -X POST '${esc(secret.url)}' -H 'content-type: application/json' -H 'x-avenoris-metrics-key: ${esc(secret.token)}' --data @/tmp/avenoris-metrics.json</pre>` : ''}
-    <p class="section-note" style="margin-top:8px">The script <code>deploy/vps/avenoris-metrics.sh</code> reads /proc and df on the VPS, writes that JSON, and exits. It runs for a second and needs no daemon, database or extra service.</p>
+    <p class="section-note" style="margin-top:8px">The installer <code>deploy/vps/install-metrics.sh</code> runs <code>avenoris-metrics.sh</code> from a five-minute systemd timer. The script reads /proc and df, posts the JSON and exits. It adds no daemon, database or extra service and does not restart n8n.</p>
   </section>`;
 }
 
