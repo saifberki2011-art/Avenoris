@@ -1867,6 +1867,14 @@ export default {
 
   async handle(request, env, ctx) {
     const requestUrl = new URL(request.url);
+    /* The hosting platform reserves APP_ORIGIN and does not always provide it.
+       Without an origin the OAuth callback, the n8n webhook URL and the VPS
+       ingest URL would be relative and unusable. Derive the exact public
+       origin from the request that reached this Worker; an explicit
+       APP_ORIGIN still wins everywhere. */
+    if (!env?.APP_ORIGIN) {
+      env = { ...env, APP_ORIGIN: requestUrl.origin };
+    }
     /* A panel on another origin asks permission before it sends a JSON POST.
        Answer it here: no session, no database and no rate limit. */
     if (request.method === "OPTIONS" && requestUrl.pathname.startsWith("/api/")) {

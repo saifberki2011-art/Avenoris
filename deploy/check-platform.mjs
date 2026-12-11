@@ -453,6 +453,21 @@ assert(
   "the exact OAuth callback URL is returned",
 );
 
+/* The hosting platform reserves APP_ORIGIN and does not set it. The Worker
+   must derive the exact public origin from the request, or the Google
+   callback URL is empty and an owner can never connect an account. */
+const derivedCatalog = await request("/api/business/integrations", {
+  cookie: a.cookie,
+  requestEnv: { ...env, APP_ORIGIN: undefined },
+});
+const derivedGoogle = derivedCatalog.payload.catalog.find(
+  (entry) => entry.id === "google_calendar",
+);
+assert(
+  derivedGoogle.callbackUrl === `${appOrigin}/api/integrations/callback`,
+  "the OAuth callback is derived from the request when APP_ORIGIN is absent",
+);
+
 const oauthStart = await request("/api/business/integrations/google_calendar/connect", {
   method: "POST",
   cookie: a.cookie,

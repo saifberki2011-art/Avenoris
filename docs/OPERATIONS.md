@@ -9,7 +9,7 @@ performed.
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `DB` | yes | D1 binding for all tenant data |
-| `APP_ORIGIN` | yes | Exact public origin; origin checks and OAuth callback |
+| `APP_ORIGIN` | recommended | Exact public origin; origin checks, OAuth callback, n8n webhook and VPS ingest URLs. The hosting platform reserves this name and does not always set it, so the Worker derives the origin from the request when it is absent. Set it to pin one exact origin |
 | `CORS_ALLOWED_ORIGINS` | optional | Exact comma-separated origins of a separate owner panel. No wildcard: the session cookie is sent with credentials. The cookie is `SameSite=Lax`, so a panel on another registrable domain gets no session |
 | `INTEGRATION_ENCRYPTION_KEY` | for integrations | 32-byte base64/hex master key, or passphrase |
 | `FILES` | optional | R2 binding for documents above 1.2 MB |
