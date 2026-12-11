@@ -7,6 +7,7 @@
  * prints the key. Real installation is a separate, authorized server action.
  */
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -41,6 +42,20 @@ assert(installerSyntax.status === 0, "the installer parses", installerSyntax);
 
 const metricsSyntax = run(["-n", metrics]);
 assert(metricsSyntax.status === 0, "the metrics script parses", metricsSyntax);
+
+const metricsSource = readFileSync(metrics, "utf8");
+assert(
+  metricsSource.includes("memory.current") && metricsSource.includes("inactive_file"),
+  "container memory comes from the cgroup, not from the init process RSS",
+);
+assert(
+  !/N8N_PID="\$\(docker inspect/.test(metricsSource),
+  "the container namespace PID is never used as the n8n memory source",
+);
+assert(
+  /docker stats --no-stream/.test(metricsSource),
+  "a readable fallback exists when the cgroup path is unknown",
+);
 
 const valid = run([installer, "--check", "--url", url], { AVENORIS_METRICS_KEY: key });
 assert(valid.status === 0, "the installer accepts a valid ingest URL", valid);

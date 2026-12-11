@@ -687,13 +687,13 @@ real backend, real data, real execution, real control and real results.
 - Production has `N8N_API_KEY` and `N8N_BASE_URL`, but no
   `N8N_SERVER_BUSINESS_ID` at this checkpoint. The deploy key is therefore not
   offered to any business; the owner's stored per-tenant n8n connection is the
-  connected path. The exact owner workspace UUID is still required. Do not
-  guess it: the metrics key URL contains the exact value after `?workspace=`.
-- No VPS SSH key was authorized from this development machine. All common SSH
-  users returned `Permission denied`. A dedicated Ed25519 key was generated in
-  `secrets/` (ignored); until its public key is added to an authorized sudo
-  user, the metrics script cannot be installed or verified. No VPS RAM, CPU,
-  disk or n8n memory number exists in Avenoris.
+  connected path. The exact owner workspace UUID was recorded later on
+  2026-12-12; see the live VPS metrics entry below. Do not guess it: the metrics
+  key URL contains the exact value after `?workspace=`.
+- No VPS SSH key was authorized at that moment. A dedicated Ed25519 key was
+  generated in `secrets/` (ignored). **Superseded the same day:** the owner added
+  that public key for `root`, the installer ran, and real snapshots now arrive;
+  see the live VPS metrics entry at the end of this file.
 - Added `deploy/vps/install-metrics.sh`: it validates the ingest URL/key, keeps
   the key in `/etc/avenoris/metrics.env` (0600), installs a five-minute systemd
   timer enabled at boot, sends one snapshot, and detects systemd or Docker n8n
@@ -702,3 +702,57 @@ real backend, real data, real execution, real control and real results.
 - The production health route reports the paid Claude provider configured and
   `paidApprovalRequired: true`, `paidAllowed: false`. No paid AI call was made.
   The n8n live approval/execution tests use no AI provider.
+
+## 2026-12-12 — Live VPS metrics
+
+- SSH to the Hetzner VPS works with the dedicated Ed25519 key in `secrets/`
+  (ignored, mode 0600, never printed). The server is Ubuntu 24.04.5 with 1
+  vCPU, 3.8 GiB RAM, no swap and a 48 GB disk (4.4 GB used). Docker 29.10.1
+  runs `avenoris-n8n-n8n-1`, `avenoris-n8n-postgres-1` (healthy) and
+  `avenoris-caddy-caddy-1`, all up three days; `127.0.0.1:5678/healthz` is 200.
+  The n8n, PostgreSQL and Caddy services were not restarted, reinstalled,
+  deleted or modified.
+- The owner workspace UUID is `139dc7a8-b781-465d-a8ae-a730d3efa696`. It comes
+  from the authenticated `POST /api/business/vps/metrics/token` response, not
+  from a guess or a test id. It is also the value for
+  `N8N_SERVER_BUSINESS_ID` if the deploy n8n key is ever offered to a business;
+  the last configuration checkpoint recorded that production variable as unset,
+  and the stored per-tenant n8n connection remains the connected path.
+- `deploy/vps/install-metrics.sh` installed `/usr/local/bin/avenoris-metrics.sh`,
+  `/etc/avenoris/metrics.env` (0600 inside a 0700 directory) and
+  `avenoris-metrics.timer` (enabled at boot, active, every five minutes). The
+  first push succeeded. The key travelled in a 0600 file, was read from an
+  environment variable and was deleted from the VPS after the install.
+- The production dashboard Server resources panel shows **Live** with real
+  values: RAM 999 MB of 3,915 MB, 2,916 MB available, no swap, 1% CPU on one
+  core, disk 4,484 MB of 48,527 MB, n8n active, n8n memory 442 MB, host
+  `srv2255031`, snapshot 12 dec 14:01. The panel shows only the last four
+  characters of the key. The first key was rotated after that check and the
+  metrics timer was reinstalled with the new key; the panel stayed **Live**
+  with the new hint (`BPqA`) and n8n memory then read 445 MB.
+- Fixed a correctness bug: the script used `docker inspect .State.Pid` for n8n
+  memory. That PID is the container init (584 kB), so the dashboard showed
+  0 MB. It now reads the container cgroup `memory.current` minus `inactive_file`,
+  which matches `docker stats` (439-445 MB in the checks). A negative difference
+  is clamped to 0. `deploy/check-vps.mjs` guards the source and the fallback.
+- The installed `/usr/local/bin/avenoris-metrics.sh` is byte-identical to the
+  committed repository copy (SHA-256
+  `ef4b7f907705587856524f4a112a6067dbfbda246985c38a4e462d4e5215de03`), and
+  `systemd-analyze verify` accepts both units. The timer is enabled through
+  `timers.target.wants` and has `Persistent=true`, so a run missed during boot
+  runs afterwards. Boot persistence was verified by this configuration, not by
+  rebooting the server.
+- Isolation and secret checks against production: a valid key with a foreign
+  workspace returns 401 `METRICS_KEY_INVALID`; a wrong key and a missing key
+  return 401; no workspace returns 400; the dashboard without a session
+  returns 401; issuing a key without a session returns 403 `ORIGIN_REJECTED`
+  and without CSRF returns 403 `CSRF_REQUIRED`. The owner overview contains no
+  key and no hash, and the key never appears in the systemd journal.
+- Still open: `N8N_SERVER_BUSINESS_ID` cannot be read from this machine. The
+  last configuration checkpoint recorded it as unset, and this turn did not
+  change it. It is not needed for metrics: the owner workspace connects with
+  its own stored n8n key (`source: "stored"`, health 200, base URL
+  `https://n8n.avenoris.tech`). Set it only if the deploy n8n key should be
+  offered to this exact workspace; that is a production environment change and
+  needs owner approval. The metrics key is stored only as a SHA-256 hash
+  server-side.

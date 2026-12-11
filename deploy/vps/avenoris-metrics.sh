@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Avenoris VPS metrics push.
 #
-# Reads four kernel files, one df line and the n8n service state, posts a small
-# JSON body to the Avenoris Worker and exits. It needs no daemon, database,
-# exporter or package.
+# Reads four kernel files, one df line, the n8n service state and the container
+# cgroup memory, posts a small JSON body to the Avenoris Worker and exits. It
+# needs no daemon, database, exporter or package.
 #
 # Recommended: install it with deploy/vps/install-metrics.sh, which creates a
 # root-only environment file and a five-minute systemd timer that survives a
@@ -86,16 +86,46 @@ if [ -n "$N8N_CONTAINER" ] && command -v docker >/dev/null 2>&1; then
     "") N8N_STATE="unknown" ;;
     *) N8N_STATE="inactive" ;;
   esac
-  N8N_PID="$(docker inspect -f '{{.State.Pid}}' "$N8N_CONTAINER" 2>/dev/null || echo 0)"
+  # Docker's .State.Pid is the container's init process (often tini, a few
+  # hundred kB), not the n8n process, so /proc/<pid>/VmRSS would report a
+  # misleading 0 MB. The container cgroup holds the real total. Inactive file
+  # cache is subtracted the way `docker stats` does it.
+  CONTAINER_ID="$(docker inspect -f '{{.Id}}' "$N8N_CONTAINER" 2>/dev/null || true)"
+  if [ -n "$CONTAINER_ID" ]; then
+    for CGROUP in "/sys/fs/cgroup/system.slice/docker-$CONTAINER_ID.scope" "/sys/fs/cgroup/docker/$CONTAINER_ID"; do
+      [ -r "$CGROUP/memory.current" ] || continue
+      CURRENT_BYTES="$(cat "$CGROUP/memory.current" 2>/dev/null || echo 0)"
+      INACTIVE_BYTES="$(awk '$1 == "inactive_file" { print $2; exit }' "$CGROUP/memory.stat" 2>/dev/null || echo 0)"
+      if [ "${CURRENT_BYTES:-0}" -gt 0 ] 2>/dev/null; then
+        USED_BYTES=$(( CURRENT_BYTES - ${INACTIVE_BYTES:-0} ))
+        # A transient cache spike can make the difference negative; report 0
+        # instead of a negative number the API rejects.
+        if [ "$USED_BYTES" -lt 0 ]; then USED_BYTES=0; fi
+        N8N_RSS_MB=$(( USED_BYTES / 1048576 ))
+      fi
+      break
+    done
+  fi
+  # A host with another cgroup layout (cgroup v1 or the cgroupfs driver) has no
+  # readable path above. docker stats reports the same number the panel wants.
+  if [ "$N8N_RSS_MB" = "null" ]; then
+    N8N_RSS_MB="$(docker stats --no-stream --format '{{.MemUsage}}' "$N8N_CONTAINER" 2>/dev/null \
+      | awk 'NR == 1 { split($1, part, /[A-Za-z]+/); unit = $1; sub(/^[0-9.]+/, "", unit);
+              if (unit == "GiB") printf "%.0f", part[1] * 1024;
+              else if (unit == "MiB") printf "%.0f", part[1];
+              else if (unit == "KiB") printf "%.0f", part[1] / 1024;
+              else if (unit == "B") printf "%.0f", part[1] / 1048576 }' || true)"
+    [ -n "$N8N_RSS_MB" ] || N8N_RSS_MB="null"
+  fi
 else
   N8N_STATE="$(systemctl is-active "$N8N_SERVICE" 2>/dev/null || true)"
   [ -n "$N8N_STATE" ] || N8N_STATE="unknown"
   N8N_PID="$(systemctl show -p MainPID --value "$N8N_SERVICE" 2>/dev/null || echo 0)"
-fi
-if [ -n "$N8N_PID" ] && [ "$N8N_PID" != "0" ] && [ -r "/proc/$N8N_PID/status" ]; then
-  RSS_KB="$(awk '$1 == "VmRSS:" { print $2; exit }' "/proc/$N8N_PID/status")"
-  if [ -n "$RSS_KB" ]; then
-    N8N_RSS_MB="$(to_mb "$RSS_KB")"
+  if [ -n "$N8N_PID" ] && [ "$N8N_PID" != "0" ] && [ -r "/proc/$N8N_PID/status" ]; then
+    RSS_KB="$(awk '$1 == "VmRSS:" { print $2; exit }' "/proc/$N8N_PID/status")"
+    if [ -n "$RSS_KB" ]; then
+      N8N_RSS_MB="$(to_mb "$RSS_KB")"
+    fi
   fi
 fi
 

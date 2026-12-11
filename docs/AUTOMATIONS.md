@@ -299,10 +299,14 @@ bash deploy/vps/install-metrics.sh --check --url '<ingest URL>'
 ```
 
 The script reads `/proc/meminfo`, `/proc/stat`, `/proc/loadavg`, `/proc/uptime`,
-`df -Pm /` and the n8n service state, posts one small JSON body and exits. The
-dashboard shows RAM, swap, CPU, load, disk, the n8n state, n8n RSS and the time
-of the last snapshot. A snapshot older than three minutes is **Stale**; older
-than thirty minutes is **Offline**. Without a snapshot the panel says so and
+`df -Pm /` and the n8n service state, posts one small JSON body and exits. For a
+Docker n8n it reads the container cgroup `memory.current` minus `inactive_file`,
+which matches `docker stats`; the container's init PID is not the n8n process.
+If that cgroup file is not readable, it falls back to `docker stats --no-stream`
+and converts that value to MB.
+The dashboard shows RAM, swap, CPU, load, disk, the n8n state, n8n memory and
+the time of the last snapshot. A snapshot older than three minutes is **Stale**;
+older than thirty minutes is **Offline**. Without a snapshot the panel says so and
 shows no numbers.
 
 A cron entry remains an alternative when systemd is unavailable:
