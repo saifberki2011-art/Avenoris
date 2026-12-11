@@ -457,11 +457,53 @@ export function notificationView(row) {
     status: row.status,
     delivered: Number(row.delivered || 0),
     attempted: Number(row.attempted || 0),
+    confirmed: Boolean(row.confirmed_at),
+    confirmedAt: row.confirmed_at || null,
+    confirmedCount: Number(row.confirmed_count || 0),
     error: row.error || null,
     readAt: row.read_at || null,
     createdAt: row.created_at,
     sentAt: row.sent_at,
   };
+}
+
+/* The service worker calls this after it shows the notification. A receipt is
+   accepted only when the event and the device belong to one business and the
+   push service accepted the event. A repeated receipt increments the count but
+   keeps the first confirmation time. */
+export async function confirmNotificationReceipt({
+  platformStore,
+  eventId,
+  endpoint,
+  now = nowIso(),
+}) {
+  const id = String(eventId || "").trim();
+  const target = String(endpoint || "").trim();
+  if (!/^[0-9a-f-]{36}$/i.test(id) || !target.startsWith("https://")) {
+    return { confirmed: false };
+  }
+  const subscription = await platformStore.first(
+    "SELECT business_id FROM push_subscriptions WHERE endpoint = ? LIMIT 1",
+    target,
+  );
+  if (!subscription) return { confirmed: false };
+  const event = await platformStore.first(
+    "SELECT id, business_id, status FROM notification_events WHERE id = ? LIMIT 1",
+    id,
+  );
+  if (!event || event.business_id !== subscription.business_id) return { confirmed: false };
+  /* `pending` is accepted: the device can only know the event id from the push
+     that was just sent, and the row may not be marked `sent` yet. */
+  if (!["pending", "sent", "partial"].includes(event.status)) return { confirmed: false };
+  await platformStore.run(
+    `UPDATE notification_events
+        SET confirmed_at = COALESCE(confirmed_at, ?), confirmed_count = confirmed_count + 1
+      WHERE id = ? AND business_id = ?`,
+    now,
+    id,
+    event.business_id,
+  );
+  return { confirmed: true, confirmedAt: now };
 }
 
 export async function notify({
@@ -484,8 +526,8 @@ export async function notify({
   const inserted = await platformStore.run(
     `INSERT OR IGNORE INTO notification_events
        (id, business_id, category, dedupe_key, title, body, url, severity, status,
-        delivered, attempted, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?)`,
+        delivered, attempted, confirmed_count, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, 0, ?)`,
     id,
     businessId,
     category,
@@ -580,6 +622,7 @@ export async function notify({
     category,
     severity,
     tag: String(dedupeKey || id).slice(0, 120),
+    eventId: id,
     at: now,
   };
   let delivered = 0;

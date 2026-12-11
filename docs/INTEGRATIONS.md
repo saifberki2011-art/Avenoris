@@ -14,8 +14,14 @@ the automated suite; no live provider was called.
 | `pending` | Only used for an n8n connection row before a successful check. |
 
 The API never reports `connected` from the presence of a database row alone.
-`GET /api/business/integrations` returns the catalog, the tenant connections and
-the last 15 connection events.
+`GET /api/business/integrations` returns the catalog, the tenant connections,
+the last 15 connection events and a `usage` list. Each entry names an automation
+and the providers it depends on, so a connection is never disconnected without
+seeing which automations would stop. The Integrations page shows the same table.
+
+n8n workflow credentials need the `credential:create` scope on the n8n API key.
+A key without it returns 403; the Header Auth credential then has to be created
+once in the n8n interface. Avenoris reports that as a step, not as a success.
 
 ## Credential encryption
 
@@ -330,13 +336,54 @@ the signed callback it receives. The template's provider action is not
 simulated: if the provider credential is absent the n8n execution fails and no
 success is claimed.
 
+## Google Sheets data
+
+`google_sheets` is a separate connection with the `spreadsheets` scope. It uses
+the same Google OAuth app as Gmail and Calendar. The catalogue entry explains
+that the owner must enable the Google Sheets API and add the scope to the
+consent screen.
+
+After the connection succeeds, an owner can use two fixed actions:
+
+- `POST /api/business/integrations/google_sheets/read` with `spreadsheetId` and
+  an optional `range` returns rows.
+- `POST /api/business/integrations/google_sheets/append` with `spreadsheetId`, a
+  range and `values` appends rows.
+
+The health check calls Google's user info endpoint and requires the stored
+`spreadsheets` scope. A stored token alone is never shown as connected.
+
+Both actions are owner-only and CSRF protected. They accept a spreadsheet id
+and a range, never a URL. Values are limited to 100 rows and 26 columns; a cell
+above 1000 characters is refused, never truncated. A failed call returns
+`SHEETS_*` or `GOOGLE_*`; it never returns an empty sheet as success. The OAuth
+token stays on the server. The Integrations page shows the read and append form
+only while the Google Sheets connection is healthy.
+
+## n8n credentials: the safe setup
+
+Do not give Avenoris an n8n key with `credential:create` when a manual step is
+enough. The safe order is:
+
+1. In n8n, create one Header Auth credential named `x-avenoris-token` with a
+   long random value. Keep it in n8n; do not paste it into Avenoris.
+2. Attach that credential to the Webhook node of each imported template.
+3. Give Avenoris an API key with workflow scopes only. It creates, activates and
+deletes workflows, and learns the webhook path from n8n's response.
+
+A key with `credential:create` is only needed if Avenoris must create the
+credential itself. The live key used during the simulation did not have that
+scope (HTTP 403), and activating a workflow that needs a missing credential
+fails honestly. Avenoris never shows a credential value in a response.
+
 ## What is not implemented
 
-- Provider token revocation on disconnect.
+- Direct business creation from the owner dashboard. A business is created when
+  the owner approves a workspace request and the customer accepts the invite.
 - A scheduled token-refresh job (refresh happens lazily on use).
 - Inbound provider webhooks other than n8n.
 - Conflict handling for CRM updates (create-or-match only).
 - A visual n8n workflow editor. The remote API panel accepts a workflow name and
   JSON definition; it is not a canvas.
-- Live n8n verification. All remote API checks use a mocked n8n server until the
-owner connects a real HTTPS instance and key.
+- A built-in automation action that reads or appends Google Sheets. The
+  connection and the two data actions exist; no action template uses them yet.

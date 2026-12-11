@@ -18,6 +18,7 @@ import {
   verifyPassword,
 } from "./auth.js";
 import { PlatformStore } from "./platform-store.js";
+import { automationIntegrationUsage } from "./automations.js";
 import { processDocument, searchBusinessBrain, storeUpload } from "./documents.js";
 import { encryptionConfigured, sealJson } from "./crypto.js";
 import {
@@ -32,6 +33,7 @@ import {
   listIntegrationConnections,
   providerCatalogView,
 } from "./integrations.js";
+import { sheetsAppend, sheetsRead } from "./google-sheets.js";
 import { checkAnthropicCredential } from "./providers.js";
 import { resetOwnerSecretCache } from "./owner-secrets.js";
 import {
@@ -491,8 +493,49 @@ export async function handlePlatformTenantRequest(request, env, { store, context
         callbackUrl: integrationCallbackUrl(env),
         catalog: providerCatalogView(env),
         connections: await listIntegrationConnections({ platformStore, businessId }),
+        usage: await automationIntegrationUsage({ platformStore, businessId }),
         events: await platformStore.listIntegrationEvents(businessId, 15),
       });
+    }
+
+    /* Read and append are separate actions, not a generic proxy: only these
+       two Google Sheets calls exist and only an owner can make them. */
+    const sheetsMatch = /^\/api\/business\/integrations\/google_sheets\/(read|append)$/.exec(
+      path,
+    );
+    if (sheetsMatch) {
+      requireOwner(membership);
+      requireCsrf(request, context.session);
+      if (method !== "POST") {
+        throw new TenantError("METHOD_NOT_ALLOWED", "Use POST.", 405);
+      }
+      await limit(platformStore, `sheets:${businessId}`, 20, 60_000);
+      const body = await readJson(request, 32 * 1024);
+      try {
+        const result =
+          sheetsMatch[1] === "read"
+            ? await sheetsRead({
+                platformStore,
+                env,
+                businessId,
+                spreadsheetId: body?.spreadsheetId,
+                range: body?.range,
+              })
+            : await sheetsAppend({
+                platformStore,
+                env,
+                businessId,
+                spreadsheetId: body?.spreadsheetId,
+                range: body?.range,
+                values: body?.values,
+              });
+        return json({ ok: true, ...result });
+      } catch (error) {
+        if (String(error?.code || "").startsWith("SHEETS_") || String(error?.code || "").startsWith("GOOGLE_")) {
+          throw new TenantError(error.code, error.message, error.status || 400);
+        }
+        throw error;
+      }
     }
 
     const integrationMatch = /^\/api\/business\/integrations\/([a-z0-9_]{1,40})(?:\/(connect|health|disconnect))?$/.exec(
@@ -1266,6 +1309,12 @@ export async function handlePlatformPublicRequest(request, env) {
         code,
         now: nowIso(),
       });
+      if (result.status !== "connected") {
+        return Response.redirect(
+          `${appOrigin}/os/#integrations?error=integration_unverified&provider=${encodeURIComponent(result.provider)}`,
+          302,
+        );
+      }
       return Response.redirect(
         `${appOrigin}/os/#integrations?connected=${encodeURIComponent(result.provider)}`,
         302,

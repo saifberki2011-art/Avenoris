@@ -48,6 +48,18 @@ export const INTEGRATION_CATALOG = Object.freeze({
     setup:
       "Use the same Google OAuth app. Enable the Google Calendar API and add https://www.googleapis.com/auth/calendar.readonly to the consent screen. No write scope is requested here.",
   },
+  google_sheets: {
+    id: "google_sheets",
+    label: "Google Sheets",
+    category: "Data",
+    auth: "oauth2",
+    oauthApp: "google",
+    scopes: ["https://www.googleapis.com/auth/spreadsheets"],
+    capabilities: ["sheets.read", "sheets.append"],
+    docsUrl: "https://developers.google.com/sheets/api/scopes",
+    setup:
+      "Use the same Google OAuth app. Enable the Google Sheets API and add https://www.googleapis.com/auth/spreadsheets to the consent screen. After you connect, paste a spreadsheet id to read or append rows.",
+  },
   google_calendar: {
     id: "google_calendar",
     label: "Google Calendar",
@@ -463,7 +475,43 @@ export async function completeOAuth({
     detail: "OAuth token exchange completed.",
     now,
   });
-  return { businessId: state.business_id, provider: state.provider, userId: state.user_id };
+  /* A stored token is not a working connection. Ask the provider now and keep
+     the real result, so the dashboard never shows `connected` without a test. */
+  let checked;
+  try {
+    checked = await checkIntegrationHealth({
+      platformStore,
+      env,
+      businessId: state.business_id,
+      provider: state.provider,
+      now,
+    });
+  } catch {
+    /* Fail closed: a stored token whose test could not run is not connected. */
+    const health = {
+      verified: false,
+      checkedAt: now,
+      note: "The token was stored, but the provider test could not run. Check the connection again.",
+    };
+    await platformStore
+      .updateIntegration({
+        businessId: state.business_id,
+        provider: state.provider,
+        status: "error",
+        health,
+        lastCheckedAt: now,
+        now,
+      })
+      .catch(() => null);
+    checked = { status: "error", health };
+  }
+  return {
+    businessId: state.business_id,
+    provider: state.provider,
+    userId: state.user_id,
+    status: checked.status,
+    health: checked.health,
+  };
 }
 
 function requireField(entry, field, value) {
@@ -766,7 +814,7 @@ export async function checkIntegrationHealth({
           status: result.status,
           note: result.ok ? "Calendar API answered." : `Google returned HTTP ${result.status}.`,
         };
-      } else if (provider === "google_gmail") {
+      } else if (provider === "google_gmail" || provider === "google_gmail_read") {
         const result = await fetchJson("https://gmail.googleapis.com/gmail/v1/users/me/profile", {
           headers: { authorization: `Bearer ${token}` },
         });
@@ -775,6 +823,33 @@ export async function checkIntegrationHealth({
           checkedAt: now,
           status: result.status,
           note: result.ok ? "Gmail API answered." : `Google returned HTTP ${result.status}.`,
+        };
+      } else if (provider === "google_calendar_read") {
+        const result = await fetchJson(
+          "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=1",
+          { headers: { authorization: `Bearer ${token}` } },
+        );
+        health = {
+          verified: result.ok,
+          checkedAt: now,
+          status: result.status,
+          note: result.ok ? "Calendar API answered." : `Google returned HTTP ${result.status}.`,
+        };
+      } else if (provider === "google_sheets") {
+        const result = await fetchJson("https://www.googleapis.com/oauth2/v3/userinfo", {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        const scopes = safeJson(row.scopes_json, []);
+        const hasScope = scopes.includes("https://www.googleapis.com/auth/spreadsheets");
+        health = {
+          verified: result.ok && hasScope,
+          checkedAt: now,
+          status: result.status,
+          note: !result.ok
+            ? `Google returned HTTP ${result.status}.`
+            : hasScope
+              ? "Google token is valid and the Sheets scope is granted. Read a sheet to test data access."
+              : "Google token is valid, but the Sheets scope is missing. Reconnect and approve Sheets.",
         };
       } else if (provider === "hubspot") {
         const result = await fetchJson("https://api.hubapi.com/crm/v3/objects/contacts?limit=1", {

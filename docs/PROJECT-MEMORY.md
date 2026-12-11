@@ -756,3 +756,82 @@ real backend, real data, real execution, real control and real results.
   offered to this exact workspace; that is a production environment change and
   needs owner approval. The metrics key is stored only as a SHA-256 hash
   server-side.
+
+## 2026-12-12 — First-customer simulation and the activation gate
+
+- The n8n automation path had a real bug: `executeAction` read `trigger` from an
+  outer scope that did not exist, so every n8n automation run failed before the
+  HTTP call. It now receives the trigger and a manual run is stored as
+  `manual`.
+- Activation is gated. An automation cannot be switched on while its required
+  integration is missing: `409 INTEGRATION_NOT_CONNECTED` with `detail.missing`.
+  The combined Gmail + Calendar brief needs both channels, and an n8n automation
+  needs a mapped workflow that the last n8n sync reports as active; the synced
+  state overrides a stale local flag. Repointing an enabled automation to
+  another workflow is gated the same way. A refused activation stores nothing. The Integrations page now returns and shows `usage`, so the
+  owner sees which automations depend on a connection.
+- n8n automations may store a bounded JSON payload (4 KB). A scheduled run has
+  no browser, so the request body lives with the definition.
+- `deploy/simulate-first-customer.mjs` runs the real Worker, the real schema and
+  the live n8n instance in an isolated in-memory database. Final run: 80 of 80
+  checks passed. Test business `972e0ca4-85fd-4a04-97f8-95eef62cac64`
+  ("TEST — Avenoris simulation ejjasa"), real workflows `1YeLwZoEIRwUdzHI`
+  (inquiry), `PsAviPfOme4LGybp` (booking) and `KcIxgmxJcQsDNDgf` (controlled
+  failure), real n8n executions 34 (success), 35 (success, booking `BK-W7U9UO`)
+  and 36 (error). The actual inquiry `sanne.test@example.com`, the booking
+  confirmation and a Dutch reply draft came back from n8n; the failure stored
+  `automation_failed` with `no_subscription`; cross-tenant reads and runs
+  returned 404 and no n8n key or webhook secret appeared. The dashboard ON/OFF
+  route deactivated the live workflow, n8n confirmed it, and the route
+  reactivated it. All three workflows were deleted afterwards; n8n is back to
+  zero workflows.
+- The live n8n API key cannot create credentials (HTTP 403), so the TEST
+  workflows used an unguessable path instead of Header Auth. The production
+  templates keep Header Auth; provisioning it needs an n8n key with
+  `credential:create` or one manual step in the n8n interface.
+- Correlation gap: a workflow that echoes the Avenoris `executionId` makes
+  `n8n_executions.remote_execution_id` equal the local id, not n8n's id. The
+  sync mirror stores n8n's real ids. A later fix should return the n8n execution
+  id from the templates and prefer it.
+- VPS during the run: 1,009 MB RAM used of 3,915 MB (2,906 MB available), 1%
+  CPU, load 0.00, disk 9.2%, n8n 460 MB.
+- Not verified: physical phone push delivery (no subscribed device), Google
+  OAuth with a real app (no `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`), a real
+  calendar or CRM write, and the new gate in production (not deployed).
+
+### 2026-12-12 — second readiness pass
+
+- Google Sheets is a real connection (`spreadsheets` scope) with owner-only read
+  and append actions. A spreadsheet id and range are validated before any Google
+  call; no URL, no generic proxy, token stays server-side.
+- Push delivery receipts: the service worker posts `eventId` and its endpoint;
+  the server checks that the event and the device share a business, then sets
+  `confirmed_at` and increments `confirmed_count`. `sent` means the push service
+  accepted it; `confirmed` means the device reported it.
+- Tests: full `bun run check` exit 0; automations 171; onboarding 79; PWA 79;
+  second live simulation 80/80 with workflows `kAe1NbvGi3XHWumC`,
+  `oLRCOOIFvoOszxJ1`, `KwuUZZkF6ECi8bGd` and executions 37 (success), 38
+  (success, `BK-W7U9UO`) and 39 (error). All three workflows were deleted; n8n
+  is back to 0 workflows.
+- n8n credentials: use one pre-created Header Auth credential in n8n and a key
+  with workflow scopes only. The live key has no `credential:create` (403), and
+  no security was weakened to work around it.
+- Still not verified: a real Google account connection or Sheets call, a
+  physical phone receiving a push, and direct business creation from the owner
+  dashboard without the invitation flow.
+
+### 2026-12-12 — third readiness pass
+
+- The integration health check now covers Gmail read-only, Calendar read-only and
+  Google Sheets. Sheets is verified with Google user info plus the stored
+  `spreadsheets` scope; a token alone is never shown as connected.
+- An OAuth callback now runs the health check before it reports success. If the
+  provider test fails, the dashboard gets `integration_unverified`, not
+  `connected`.
+- The Integrations page shows the stored connection events and reports when
+  Google did not confirm a token revocation on disconnect.
+- Tests: full `bun run check` exit 0; automations 183; third live simulation
+  80/80 with workflows `0K9XRtveitZNrjVv`, `oYci9y2OfrAkjYtj`,
+  `1CZAvXrgIEz8cRkw` (executions 40–42), all deleted afterwards.
+- Still external: a real Google app and account, a physical phone push, and
+  deploy approval.

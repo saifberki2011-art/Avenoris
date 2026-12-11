@@ -7,7 +7,7 @@
  * Every API call stays network-only; a failed API call is shown as a failed
  * API call, never as stale private data.
  */
-const VERSION = "avenoris-os-v23";
+const VERSION = "avenoris-os-v24";
 const SHELL = [
   "./",
   "./app.css",
@@ -109,7 +109,26 @@ self.addEventListener("push", (event) => {
     requireInteraction: data.severity === "critical",
     data: { url: data.url || "/os/" },
   };
-  event.waitUntil(self.registration.showNotification(title, options));
+  event.waitUntil(
+    (async () => {
+      await self.registration.showNotification(title, options);
+      /* Tell the server that this device really received the push. The server
+         accepts the receipt only for this device's own business. */
+      if (!data.eventId) return;
+      try {
+        const subscription = await self.registration.pushManager.getSubscription();
+        if (!subscription) return;
+        await fetch("/api/notifications/receipt", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ eventId: data.eventId, endpoint: subscription.endpoint }),
+          keepalive: true,
+        });
+      } catch {
+        /* A missed receipt only leaves the event at `sent`; it is never deleted. */
+      }
+    })(),
+  );
 });
 
 self.addEventListener("notificationclick", (event) => {

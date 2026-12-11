@@ -96,6 +96,9 @@ const push = {
   mode: "ok",
   requests: [],
 };
+let lastWebhookBody = "";
+const sheetAppends = [];
+const sheetTestId = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
 
 globalThis.fetch = async (input, init = {}) => {
   const url = String(input);
@@ -140,6 +143,12 @@ globalThis.fetch = async (input, init = {}) => {
       { status: 200, headers: { "content-type": "application/json" } },
     );
   }
+  if (url.startsWith("https://www.googleapis.com/calendar/v3/users/me/calendarList")) {
+    return new Response(JSON.stringify({ items: [{ id: "primary", summary: "Owner" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }
   if (url.startsWith("https://www.googleapis.com/calendar/v3/calendars/primary/events")) {
     return new Response(
       JSON.stringify({
@@ -156,6 +165,40 @@ globalThis.fetch = async (input, init = {}) => {
       }),
       { status: 200, headers: { "content-type": "application/json" } },
     );
+  }
+  if (url.startsWith("https://www.googleapis.com/oauth2/v3/userinfo")) {
+    return new Response(JSON.stringify({ email: "owner@automation.test" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }
+  if (url.startsWith("https://sheets.googleapis.com/v4/spreadsheets/")) {
+    if (url.includes(":append")) {
+      sheetAppends.push(JSON.parse(String(init.body || "{}")));
+      return new Response(
+        JSON.stringify({
+          updates: { updatedRange: "Sheet1!A3:B3", updatedRows: 1, updatedCells: 2 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        range: "Sheet1!A1:B2",
+        values: [
+          ["Name", "Status"],
+          ["Test customer", "New"],
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }
+  if (url.startsWith("https://n8n.check.test/webhook/")) {
+    lastWebhookBody = String(init.body || "");
+    return new Response(JSON.stringify({ ok: true, executionId: "remote-check-1" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
   }
   if (url.startsWith("https://push.example.test/")) {
     push.requests.push({ url, headers: init.headers || {}, body: new Uint8Array(init.body) });
@@ -281,6 +324,30 @@ async function seedGoogle(businessId, now = new Date().toISOString()) {
       )
       .run();
   }
+}
+
+async function seedSheets(businessId, now = new Date().toISOString()) {
+  const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  await d1
+    .prepare(
+      `INSERT INTO integrations
+         (id, business_id, provider, status, config_json, credentials_enc, scopes_json,
+          created_at, updated_at)
+       VALUES (?, ?, 'google_sheets', 'connected', '{}', ?, ?, ?, ?)`,
+    )
+    .bind(
+      crypto.randomUUID(),
+      businessId,
+      await sealJson(env, {
+        accessToken: "access-google_sheets",
+        refreshToken: null,
+        expiresAt,
+      }),
+      JSON.stringify(["https://www.googleapis.com/auth/spreadsheets"]),
+      now,
+      now,
+    )
+    .run();
 }
 
 async function decryptPush(body, privateKey, clientPublic, authSecret) {
@@ -427,6 +494,30 @@ assert(detail.payload.runs.length === 1, "the execution history is persisted");
 assert(detail.payload.runs[0].summary.includes("Morning brief"), "the run history returns the stored summary");
 assert(detail.payload.companyName === undefined, "the detail uses the automation's company field");
 
+const integrationsView = await request("/api/business/integrations", { cookie: owner.cookie });
+assert(integrationsView.response.status === 200, "the integrations page loads for the owner");
+assert(
+  Array.isArray(integrationsView.payload.usage) &&
+    integrationsView.payload.usage.some((row) => row.automationId === automationId),
+  "the integrations page lists the automation that uses a provider",
+);
+
+const missingConnection = await request("/api/business/automations", {
+  method: "POST",
+  cookie: other.cookie,
+  csrf: other.csrf,
+  body: { name: "No mailbox yet", actionKind: "gmail_digest", enabled: true },
+});
+assert(missingConnection.response.status === 409, "an automation cannot start without its integration");
+assert(
+  missingConnection.payload.error.code === "INTEGRATION_NOT_CONNECTED",
+  "the missing-integration error names the reason",
+);
+assert(
+  (missingConnection.payload.error.detail?.missing || []).length > 0,
+  "the error says which connection is missing",
+);
+
 /* -------------------------------------------------------------- scheduling */
 
 const scheduled = await request("/api/business/automations", {
@@ -552,19 +643,43 @@ assert(failedDetail.payload.automation.lastError, "the error is visible on the a
 assert(failedDetail.payload.automation.consecutiveFailures === 1, "the failure count is stored");
 assert(failedDetail.payload.runs.length === 2, "the failed run is kept in the history");
 assert(failedDetail.payload.automation.operational === false, "a failing automation is not reported operational");
-const disconnectedRun = await request("/api/business/automations", {
+const refusedConnection = await request("/api/business/automations", {
   method: "POST",
   cookie: owner.cookie,
   csrf: owner.csrf,
   body: { name: "Calendar with no connection", actionKind: "calendar_agenda", enabled: true },
 });
+assert(refusedConnection.response.status === 409, "activation is refused while the integration is missing");
 assert(
-  disconnectedRun.payload.automation.status === "needs_connection",
-  "a Google automation with no connection is not called healthy",
+  refusedConnection.payload.error.code === "INTEGRATION_NOT_CONNECTED",
+  "the refusal names the missing integration",
 );
-assert(disconnectedRun.payload.automation.connectionMissing === true, "the missing connection is explicit");
+const refusedStored = await d1
+  .prepare("SELECT COUNT(*) AS count FROM automations WHERE business_id = ? AND name = ?")
+  .bind(owner.business.id, "Calendar with no connection")
+  .first();
+assert(Number(refusedStored.count) === 0, "a refused activation stores no automation definition");
+const disconnectedRun = await request("/api/business/automations", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+  body: { name: "Calendar with no connection", actionKind: "calendar_agenda", enabled: false },
+});
+assert(disconnectedRun.response.status === 201, "an automation can be stored while switched off");
+assert(
+  disconnectedRun.payload.automation.connectionMissing === true,
+  "the missing connection is explicit on a stored definition",
+);
 assert(disconnectedRun.payload.automation.operational === false, "a disconnected automation is not operational");
+const enableRefused = await request(`/api/business/automations/${disconnectedRun.payload.automation.id}`, {
+  method: "PATCH",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+  body: { enabled: true },
+});
+assert(enableRefused.response.status === 409, "switching on the same automation is refused later too");
 
+await seedGoogle(owner.business.id);
 const retryAuto = await request("/api/business/automations", {
   method: "POST",
   cookie: owner.cookie,
@@ -577,6 +692,10 @@ const retryAuto = await request("/api/business/automations", {
   },
 });
 const retryId = retryAuto.payload.automation.id;
+/* The definition was created while Gmail was connected. Dropping the
+   connection afterwards is what a revoked token looks like, and the retry path
+   must still work. */
+await d1.prepare("DELETE FROM integrations WHERE business_id = ?").bind(owner.business.id).run();
 await d1
   .prepare("UPDATE automations SET next_run_at = ? WHERE id = ?")
   .bind(new Date(Date.now() - 60_000).toISOString(), retryId)
@@ -738,6 +857,145 @@ const testEvent = await d1
   .first();
 assert(Boolean(testEvent), "the delivered notification is recorded");
 assert(testEvent.delivered === 1 && testEvent.attempted === 1, "the delivery counts are stored");
+assert(testEvent.confirmed_at === null, "a sent push is not yet confirmed by the device");
+
+const receipt = await request("/api/notifications/receipt", {
+  method: "POST",
+  body: { eventId: testEvent.id, endpoint: storedSub.endpoint },
+});
+assert(receipt.response.status === 200, "the service worker posts a delivery receipt");
+assert(receipt.payload.confirmed === true, "the server accepts the receipt from the subscribed device");
+const confirmedRow = await d1
+  .prepare("SELECT * FROM notification_events WHERE id = ?")
+  .bind(testEvent.id)
+  .first();
+assert(Boolean(confirmedRow.confirmed_at), "the event is marked as confirmed on the device");
+assert(confirmedRow.confirmed_count === 1, "the first receipt is counted once");
+const firstConfirmedAt = confirmedRow.confirmed_at;
+
+const repeatReceipt = await request("/api/notifications/receipt", {
+  method: "POST",
+  body: { eventId: testEvent.id, endpoint: storedSub.endpoint },
+});
+const repeatedRow = await d1
+  .prepare("SELECT * FROM notification_events WHERE id = ?")
+  .bind(testEvent.id)
+  .first();
+assert(repeatReceipt.payload.confirmed === true, "a repeated receipt is accepted without error");
+assert(repeatedRow.confirmed_count === 2, "a repeated receipt is counted separately");
+assert(repeatedRow.confirmed_at === firstConfirmedAt, "a repeated receipt keeps the first confirmation time");
+
+const foreignReceipt = await request("/api/notifications/receipt", {
+  method: "POST",
+  body: { eventId: testEvent.id, endpoint: "https://push.example.test/sub/other-device" },
+});
+assert(foreignReceipt.payload.confirmed === false, "a receipt from an unknown device is refused");
+const unknownEvent = await request("/api/notifications/receipt", {
+  method: "POST",
+  body: { eventId: "00000000-0000-4000-8000-000000000000", endpoint: storedSub.endpoint },
+});
+assert(unknownEvent.payload.confirmed === false, "a receipt for an unknown event is refused");
+
+const pendingId = crypto.randomUUID();
+await d1
+  .prepare(
+    `INSERT INTO notification_events
+       (id, business_id, category, dedupe_key, title, body, url, severity, status,
+        delivered, attempted, confirmed_count, created_at)
+     VALUES (?, ?, 'automation_failed', ?, 'Pending event', '', '/os/#automations',
+        'warning', 'pending', 0, 0, 0, ?)`,
+  )
+  .bind(pendingId, owner.business.id, `pending:${pendingId}`, new Date().toISOString())
+  .run();
+const earlyReceipt = await request("/api/notifications/receipt", {
+  method: "POST",
+  body: { eventId: pendingId, endpoint: storedSub.endpoint },
+});
+assert(earlyReceipt.payload.confirmed === true, "a receipt that arrives before the sent update is kept");
+const earlyRow = await d1
+  .prepare("SELECT * FROM notification_events WHERE id = ?")
+  .bind(pendingId)
+  .first();
+assert(Boolean(earlyRow.confirmed_at), "the early receipt still marks the event confirmed");
+
+/* --------------------------------------------------- Google Sheets data */
+
+const gmailHealthCheck = await request("/api/business/integrations/google_gmail_read/health", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+});
+assert(gmailHealthCheck.response.status === 200, "the owner runs a health check on the read-only Gmail connection");
+assert(gmailHealthCheck.payload.status === "connected", "the read-only Gmail connection is connected after a real API answer");
+assert(gmailHealthCheck.payload.health?.verified === true, "the Gmail health check is marked verified");
+const calendarHealthCheck = await request("/api/business/integrations/google_calendar_read/health", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+});
+assert(calendarHealthCheck.payload.status === "connected", "the read-only Calendar connection is connected after a real API answer");
+assert(calendarHealthCheck.payload.health?.verified === true, "the Calendar health check is marked verified");
+
+await seedSheets(owner.business.id);
+const sheetsHealthCheck = await request("/api/business/integrations/google_sheets/health", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+});
+assert(sheetsHealthCheck.response.status === 200, "the owner runs a health check on the Sheets connection");
+assert(sheetsHealthCheck.payload.status === "connected", "Sheets is connected only after the token and scope check passes");
+assert(sheetsHealthCheck.payload.health?.verified === true, "the Sheets health check is marked verified");
+const sheetScopes = JSON.stringify(["https://www.googleapis.com/auth/userinfo.email"]);
+await d1
+  .prepare("UPDATE integrations SET scopes_json = ? WHERE business_id = ? AND provider = 'google_sheets'")
+  .bind(sheetScopes, owner.business.id)
+  .run();
+const sheetsMissingScope = await request("/api/business/integrations/google_sheets/health", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+});
+assert(sheetsMissingScope.payload.status === "error", "a Sheets token without the Sheets scope is not connected");
+assert(sheetsMissingScope.payload.health?.verified === false, "the missing scope is reported as unverified");
+await d1
+  .prepare("UPDATE integrations SET scopes_json = ? WHERE business_id = ? AND provider = 'google_sheets'")
+  .bind(JSON.stringify(["https://www.googleapis.com/auth/spreadsheets"]), owner.business.id)
+  .run();
+const sheetRead = await request("/api/business/integrations/google_sheets/read", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+  body: { spreadsheetId: sheetTestId, range: "Sheet1!A1:B2" },
+});
+assert(sheetRead.response.status === 200, "the owner reads rows from a connected Google Sheet");
+assert(sheetRead.payload.rowCount === 2, "every returned sheet row is counted");
+assert(sheetRead.payload.rows[0][0] === "Name", "the sheet cells come back in order");
+const sheetAppend = await request("/api/business/integrations/google_sheets/append", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+  body: { spreadsheetId: sheetTestId, range: "Sheet1!A1", values: [["Test customer", "New"]] },
+});
+assert(sheetAppend.response.status === 200, "the owner appends a row to the connected sheet");
+assert(sheetAppend.payload.updatedRows === 1, "Google confirms the appended row");
+assert(sheetAppends.length === 1, "exactly one append request reached Google");
+assert(sheetAppends[0].values[0][1] === "New", "the append body carries only the owner's values");
+const badSheet = await request("/api/business/integrations/google_sheets/read", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+  body: { spreadsheetId: "https://evil.example/steal", range: "A1:B2" },
+});
+assert(badSheet.response.status === 400, "an invalid spreadsheet id is refused before any Google call");
+assert(sheetAppends.length === 1, "the refused request made no Google call");
+const longCell = await request("/api/business/integrations/google_sheets/append", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+  body: { spreadsheetId: sheetTestId, range: "Sheet1!A1", values: [["x".repeat(1001)]] },
+});
+assert(longCell.response.status === 400, "a cell above the limit is refused, not truncated");
+assert(sheetAppends.length === 1, "the long cell made no Google call");
 
 /* ---------------------------------------------------------- preferences */
 
@@ -750,13 +1008,15 @@ const prefs = await request("/api/business/notifications/preferences", {
 assert(prefs.response.status === 200, "the owner saves notification preferences");
 assert(prefs.payload.categories.automation_failed === false, "the disabled category is stored");
 
-await d1.prepare("DELETE FROM integrations WHERE business_id = ?").bind(owner.business.id).run();
 const secondFailing = await request("/api/business/automations", {
   method: "POST",
   cookie: owner.cookie,
   csrf: owner.csrf,
   body: { name: "Second failing automation", actionKind: "calendar_agenda", enabled: true },
 });
+assert(secondFailing.response.status === 201, "the second automation starts while Google is connected");
+/* Losing the connection after activation is the real revoked-token case. */
+await d1.prepare("DELETE FROM integrations WHERE business_id = ?").bind(owner.business.id).run();
 const secondRun = await request(`/api/business/automations/${secondFailing.payload.automation.id}/run`, {
   method: "POST",
   cookie: owner.cookie,
@@ -891,5 +1151,106 @@ const noOwnerApproval = await request("/api/business/ai/paid-approval", {
   csrf: member.csrf,
 });
 assert(noOwnerApproval.response.status === 403, "a member cannot approve paid AI");
+
+/* -------------------------------------------------- n8n automation path */
+
+const n8nNow = new Date().toISOString();
+await platformStore.upsertN8nConnection({
+  id: crypto.randomUUID(),
+  businessId: owner.business.id,
+  baseUrl: "https://n8n.check.test",
+  apiKeyEnc: await sealJson(env, { apiKey: "check-only-key" }),
+  webhookSecretEnc: await sealJson(env, { webhookSecret: "check-only-secret-value" }),
+  status: "connected",
+  health: { verified: true },
+  lastCheckedAt: n8nNow,
+  userId: owner.user.id,
+  now: n8nNow,
+});
+const checkWorkflow = await platformStore.createN8nWorkflow({
+  id: crypto.randomUUID(),
+  businessId: owner.business.id,
+  name: "Check workflow",
+  templateKey: "business-admin",
+  remoteId: "wf-check-1",
+  webhookPath: "test-automation",
+  mode: "webhook",
+  active: true,
+  config: {},
+  userId: owner.user.id,
+  now: n8nNow,
+});
+const n8nCreated = await request("/api/business/automations", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+  body: {
+    name: "n8n inquiry check",
+    actionKind: "n8n_workflow",
+    workflowId: checkWorkflow.id,
+    payload: { email: "check@example.test", message: "A real request body" },
+    enabled: true,
+  },
+});
+assert(n8nCreated.response.status === 201, "an active mapped n8n workflow can be switched on");
+const n8nRun = await request(`/api/business/automations/${n8nCreated.payload.automation.id}/run`, {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+});
+assert(n8nRun.payload.run?.status === "completed", "the n8n automation completes through the webhook");
+assert(n8nRun.payload.run?.trigger === "manual", "the n8n run records its trigger instead of failing");
+const n8nExecution = await d1
+  .prepare("SELECT * FROM n8n_executions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1")
+  .bind(owner.business.id)
+  .first();
+const n8nStored = JSON.parse(n8nExecution?.result_json || "{}");
+assert(n8nStored.status === 200, "the stored n8n execution keeps the real HTTP status");
+const n8nSent = JSON.parse(lastWebhookBody || "{}");
+assert(n8nSent.payload?.email === "check@example.test", "the stored payload reaches n8n");
+assert(n8nSent.executionId === n8nExecution?.id, "the trigger body carries the execution id");
+
+await platformStore.updateN8nWorkflow({
+  businessId: owner.business.id,
+  id: checkWorkflow.id,
+  active: false,
+  now: new Date().toISOString(),
+});
+const inactiveRefused = await request("/api/business/automations", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+  body: { name: "Paused workflow", actionKind: "n8n_workflow", workflowId: checkWorkflow.id, enabled: true },
+});
+assert(inactiveRefused.response.status === 409, "a paused mapping cannot be switched on");
+assert(inactiveRefused.payload.error.code === "N8N_WORKFLOW_INACTIVE", "the paused mapping has its own error");
+
+await platformStore.updateN8nWorkflow({
+  businessId: owner.business.id,
+  id: checkWorkflow.id,
+  active: true,
+  now: new Date().toISOString(),
+});
+await d1
+  .prepare(
+    "INSERT INTO n8n_remote_workflows (business_id, remote_id, name, active, synced_at) VALUES (?, ?, ?, 0, ?)",
+  )
+  .bind(owner.business.id, "wf-check-1", "Check workflow", new Date().toISOString())
+  .run();
+const liveRefused = await request("/api/business/automations", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+  body: { name: "Live state refused", actionKind: "n8n_workflow", workflowId: checkWorkflow.id, enabled: true },
+});
+assert(liveRefused.response.status === 409, "the live n8n state overrides a stale local flag");
+assert(/n8n reports/.test(liveRefused.payload.error.message), "the refusal quotes the live n8n state");
+const repoint = await request(`/api/business/automations/${n8nCreated.payload.automation.id}`, {
+  method: "PATCH",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+  body: { workflowId: checkWorkflow.id },
+});
+assert(repoint.response.status === 409, "an enabled automation cannot be repointed to a paused workflow");
 
 console.log(`\nAutomation and push checks: ${passed} passed, 0 failed.`);

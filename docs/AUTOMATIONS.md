@@ -33,6 +33,53 @@ change.
 The owner can press **Run now** even when an automation is off. That is an
 explicit manual action; it does not turn the schedule back on.
 
+## Push delivery states
+
+A notification event moves through explicit states:
+
+- `pending`: stored, not sent yet.
+- `sent`: the push service accepted the message (HTTP 2xx). This does not prove
+  that the phone showed it.
+- `confirmed`: the service worker on the device posted a receipt. The event and
+  the device must belong to the same business. A repeated receipt increments
+  `confirmed_count` and keeps the first `confirmed_at`.
+- `partial`, `failed`, `no_subscription`, `suppressed`: the reason is stored on
+  the event and shown in the notification inbox.
+
+A receipt from another device, another business or an event that was never sent
+is refused. The receipt route reveals nothing about why.
+
+## Activation needs a working connection
+
+Switching an automation on is refused while a required service is missing:
+
+- a Gmail action needs Gmail (read only);
+- a Calendar action needs Google Calendar (read only);
+- the combined brief needs both, because a partial read is stored as a failure;
+- an n8n action needs a mapped workflow that the last n8n sync reports as
+  active. Before the first sync the stored mapping is used; the refusal or
+  readiness says whether n8n confirmed it.
+
+The API answers `409 INTEGRATION_NOT_CONNECTED` with `detail.missing`, naming the
+connection to add. Nothing is stored for a refused activation. A definition can
+still be created while switched off; the interface marks it
+`needs_connection`. Losing a connection after activation fails the next run and
+creates the existing integration notification.
+
+An n8n automation may store a JSON payload of at most 4 KB. Scheduled runs have
+no browser, so the request body lives with the definition and is sent on every
+run. The payload is tenant data and must never contain credentials.
+
+## First-customer simulation
+
+`bun run simulate:first-customer` runs the real Worker and the real n8n instance
+in an isolated in-memory database. It creates a clearly labelled TEST business,
+two working n8n workflows and one controlled failure, runs them, checks tenant
+isolation and deletes its own n8n workflows afterwards. It needs
+`N8N_SIM_BASE_URL` and `N8N_SIM_API_KEY`. It never calls an AI provider and
+never touches production data. The script reports each check and exits nonzero
+on a failure.
+
 ## How a scheduled run happens
 
 1. A tick selects due rows and claims one with a conditional update that moves

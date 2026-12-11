@@ -64,6 +64,7 @@ import {
 import {
   handleAutomationPublicRequest,
   handleAutomationRequest,
+  handleNotificationReceipt,
 } from "./automation-routes.js";
 import { handleLeadRequest } from "./lead-routes.js";
 
@@ -1967,6 +1968,7 @@ export async function handleTenantRequest(request, env, options = {}) {
     !path.startsWith("/api/owner/") &&
     !path.startsWith("/api/public/") &&
     !path.startsWith("/api/automations/") &&
+    !path.startsWith("/api/notifications/") &&
     !path.startsWith("/api/setup/")
   ) {
     return null;
@@ -2066,6 +2068,8 @@ export async function handleTenantRequest(request, env, options = {}) {
        session checks. Every other route keeps both. */
     const publicAutomation = await handleAutomationPublicRequest(request, env);
     if (publicAutomation) return publicAutomation;
+    const receipt = await handleNotificationReceipt(request, env);
+    if (receipt) return receipt;
 
     requireSameOrigin(request, env);
 

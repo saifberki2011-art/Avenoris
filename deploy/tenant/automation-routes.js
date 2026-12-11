@@ -19,6 +19,7 @@ import {
   verifySchedulerToken,
 } from "./automations.js";
 import {
+  confirmNotificationReceipt,
   markAllNotificationsRead,
   markNotificationRead,
   notify,
@@ -87,6 +88,38 @@ async function audit(platformStore, { userId, businessId, action, targetId, meta
       nowIso(),
     )
     .catch(() => null);
+}
+
+/* Public delivery receipt. A service worker reports that it showed a push.
+   The endpoint is not a capability on its own: the event id and the device
+   endpoint must belong to the same business. The answer never says whether a
+   match existed, so the route cannot be used to probe tenants. */
+export async function handleNotificationReceipt(request, env) {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/notifications/receipt") return null;
+  if (request.method !== "POST") {
+    return json(
+      { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use POST." } },
+      405,
+      { allow: "POST" },
+    );
+  }
+  if (!env?.DB) return json({ ok: true, confirmed: false });
+  const platformStore = new PlatformStore(env.DB);
+  try {
+    const ip = request.headers.get("cf-connecting-ip") || "unknown";
+    await limit(platformStore, `notification-receipt:${ip}`, 120, 60_000);
+    const body = await readJson(request, 4096);
+    const result = await confirmNotificationReceipt({
+      platformStore,
+      eventId: body?.eventId,
+      endpoint: body?.endpoint,
+      now: nowIso(),
+    });
+    return json({ ok: true, confirmed: result.confirmed === true });
+  } catch {
+    return json({ ok: true, confirmed: false });
+  }
 }
 
 /* Public scheduler endpoint. No session and no cookie: a cron sends the key in

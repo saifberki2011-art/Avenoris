@@ -53,6 +53,29 @@ function clean(value, max) {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
 }
 
+/* A stored n8n automation may carry the request body it sends on every run.
+   Scheduled runs have no browser, so the input has to live with the definition.
+   It is bounded, must be a JSON object and is never a place for credentials. */
+function cleanPayload(value) {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new AutomationError(
+      "AUTOMATION_PAYLOAD_INVALID",
+      "The workflow payload must be a JSON object.",
+      400,
+    );
+  }
+  const text = JSON.stringify(value);
+  if (text.length > 4096) {
+    throw new AutomationError(
+      "AUTOMATION_PAYLOAD_TOO_LARGE",
+      "The workflow payload must be 4 KB or smaller.",
+      400,
+    );
+  }
+  return JSON.parse(text);
+}
+
 function base64url(bytes) {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -187,6 +210,124 @@ async function providerSet(platformStore, businessId) {
     businessId,
   );
   return new Set(rows.map((row) => row.provider));
+}
+
+/* A Google action reads real mail or calendar data. Switching it on while the
+   provider is missing stores a schedule that can only fail, so activation is
+   refused and the owner is told which connection to add. The brief needs both
+   channels because a partial read is recorded as a failed run. */
+const REQUIRED_PROVIDERS = Object.freeze({
+  gmail_digest: [{ label: "Gmail (read only)", any: ["google_gmail_read", "google_gmail"] }],
+  calendar_agenda: [
+    { label: "Google Calendar (read only)", any: ["google_calendar_read", "google_calendar"] },
+  ],
+  inbox_calendar_brief: [
+    { label: "Gmail (read only)", any: ["google_gmail_read", "google_gmail"] },
+    { label: "Google Calendar (read only)", any: ["google_calendar_read", "google_calendar"] },
+  ],
+});
+
+const PROVIDERS_BY_KIND = Object.freeze({
+  gmail_digest: ["google_gmail_read", "google_gmail"],
+  calendar_agenda: ["google_calendar_read", "google_calendar"],
+  inbox_calendar_brief: [
+    "google_gmail_read",
+    "google_gmail",
+    "google_calendar_read",
+    "google_calendar",
+  ],
+  n8n_workflow: ["n8n"],
+});
+
+export async function automationReadiness({ platformStore, businessId, actionKind, action }) {
+  if (actionKind === "n8n_workflow") {
+    const workflow = await platformStore
+      .getN8nWorkflow(businessId, action?.workflowId)
+      .catch(() => null);
+    if (!workflow) {
+      return {
+        ready: false,
+        code: "N8N_WORKFLOW_NOT_FOUND",
+        message: "Choose a stored n8n workflow.",
+        provider: "n8n",
+      };
+    }
+    if (!Number(workflow.active)) {
+      return {
+        ready: false,
+        code: "N8N_WORKFLOW_INACTIVE",
+        message: "The mapped n8n workflow is paused. Activate it in n8n before switching this automation on.",
+        provider: "n8n",
+      };
+    }
+    /* The local mapping flag is not proof. The last sync stores what n8n
+       actually reported; when a synced row exists it wins. Before the first
+       sync the mapping is used, and `confirmed` tells the caller so. */
+    const remote = workflow.remote_id
+      ? await platformStore
+          .first(
+            "SELECT active, remote_missing FROM n8n_remote_workflows WHERE business_id = ? AND remote_id = ? LIMIT 1",
+            businessId,
+            workflow.remote_id,
+          )
+          .catch(() => null)
+      : null;
+    if (remote && (Number(remote.active) !== 1 || Number(remote.remote_missing) === 1)) {
+      return {
+        ready: false,
+        code: "N8N_WORKFLOW_INACTIVE",
+        message:
+          "n8n reports this workflow as inactive or missing. Activate it in n8n, then sync again.",
+        provider: "n8n",
+        confirmed: true,
+      };
+    }
+    return { ready: true, providers: ["n8n"], confirmed: Boolean(remote) };
+  }
+  const groups = REQUIRED_PROVIDERS[actionKind] || [];
+  if (!groups.length) return { ready: true, providers: [] };
+  const connected = await providerSet(platformStore, businessId);
+  const missing = groups
+    .filter((group) => !group.any.some((provider) => connected.has(provider)))
+    .map((group) => group.label);
+  if (missing.length) {
+    return {
+      ready: false,
+      code: "INTEGRATION_NOT_CONNECTED",
+      message: `Connect ${missing.join(" and ")} in Integrations before switching this automation on.`,
+      missing,
+    };
+  }
+  return { ready: true, providers: groups.flatMap((group) => group.any) };
+}
+
+async function assertAutomationReady({ platformStore, businessId, actionKind, action }) {
+  const readiness = await automationReadiness({ platformStore, businessId, actionKind, action });
+  if (!readiness.ready) {
+    throw new AutomationError(readiness.code, readiness.message, 409, {
+      provider: readiness.provider || null,
+      missing: readiness.missing || [],
+      confirmed: readiness.confirmed ?? null,
+    });
+  }
+  return readiness;
+}
+
+/* Which stored automation depends on which provider. The Integrations page
+   uses this so a connection is never disconnected without seeing its users. */
+export async function automationIntegrationUsage({ platformStore, businessId }) {
+  const rows = await platformStore.all(
+    `SELECT id, name, action_kind, enabled, integration_label
+       FROM automations WHERE business_id = ? ORDER BY created_at DESC`,
+    businessId,
+  );
+  return rows.map((row) => ({
+    automationId: row.id,
+    name: row.name,
+    enabled: Number(row.enabled) === 1,
+    integrationLabel: row.integration_label,
+    providers: PROVIDERS_BY_KIND[row.action_kind] || [],
+  }));
 }
 
 export function automationView(
@@ -396,7 +537,7 @@ export async function createAutomation({
   const schedule = triggerKind === "schedule" ? validateSchedule(scheduleInput) : {};
   const action =
     actionKind === "n8n_workflow"
-      ? { workflowId: clean(input?.workflowId, 80) }
+      ? { workflowId: clean(input?.workflowId, 80), payload: cleanPayload(input?.payload) }
       : actionKind === "gmail_digest"
         ? { limit: Math.min(Math.max(Number(input?.limit) || 8, 1), 20) }
         : {};
@@ -405,6 +546,9 @@ export async function createAutomation({
   }
   const connection = await connectionLabel(platformStore, businessId, actionKind, action);
   const enabled = input?.enabled === true;
+  if (enabled) {
+    await assertAutomationReady({ platformStore, businessId, actionKind, action });
+  }
   const nextRunAt =
     enabled && triggerKind === "schedule" ? computeNextRun(schedule, new Date(now)) : null;
   const id = crypto.randomUUID();
@@ -481,11 +625,28 @@ export async function updateAutomation({
     values.push(enabled ? 1 : 0);
   }
   let action = parseJson(row.action_json, {});
-  if (input?.workflowId !== undefined && row.action_kind === "n8n_workflow") {
-    action = { workflowId: clean(input.workflowId, 80) };
+  if (
+    row.action_kind === "n8n_workflow" &&
+    (input?.workflowId !== undefined || input?.payload !== undefined)
+  ) {
+    action = {
+      workflowId:
+        input?.workflowId === undefined ? action.workflowId : clean(input.workflowId, 80),
+      payload: input?.payload === undefined ? action.payload || {} : cleanPayload(input.payload),
+    };
     const connection = await connectionLabel(platformStore, businessId, row.action_kind, action);
     updates.push("action_json = ?", "integration_label = ?");
     values.push(JSON.stringify(action), connection.label);
+  }
+  /* Enabling is gated, and so is repointing an enabled automation to another
+     workflow: otherwise a working switch could be moved onto a paused one. */
+  if ((enabled && input?.enabled === true) || input?.workflowId !== undefined) {
+    await assertAutomationReady({
+      platformStore,
+      businessId,
+      actionKind: row.action_kind,
+      action,
+    });
   }
   const nextRunAt =
     enabled && triggerKind === "schedule"
@@ -623,7 +784,7 @@ async function notifyFailure({ platformStore, env, row, error, attempt, now }) {
   }
 }
 
-async function executeAction({ platformStore, env, row, now }) {
+async function executeAction({ platformStore, env, row, now, trigger }) {
   const action = parseJson(row.action_json, {});
   if (row.action_kind === "n8n_workflow") {
     const workflow = await platformStore.getN8nWorkflow(row.business_id, action.workflowId);
@@ -638,7 +799,9 @@ async function executeAction({ platformStore, env, row, now }) {
       businessId: row.business_id,
       workflowId: workflow.id,
       trigger: trigger === "manual" ? "manual" : "schedule",
-      request: { payload: { automationId: row.id, automation: row.name } },
+      request: {
+        payload: { ...(action.payload || {}), automationId: row.id, automation: row.name },
+      },
       now,
     });
     const finished = await executeN8nTrigger({
@@ -742,7 +905,7 @@ export async function runAutomation({
   let outcome = null;
   let failure = null;
   try {
-    outcome = await executeAction({ platformStore, env, row, now });
+    outcome = await executeAction({ platformStore, env, row, now, trigger });
   } catch (error) {
     failure = error;
   }

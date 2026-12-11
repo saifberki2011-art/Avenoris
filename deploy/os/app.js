@@ -748,6 +748,30 @@ async function loadWorkspace() {
   }
 }
 
+/* The OAuth callback returns to #integrations?connected=... or ?error=... .
+   Show the real result once, then remove the query so a refresh is clean. */
+function showOAuthResult() {
+  const raw = String(location.hash || '');
+  const mark = raw.indexOf('?');
+  if (mark < 0) return;
+  const params = new URLSearchParams(raw.slice(mark + 1));
+  const connected = params.get('connected');
+  const error = params.get('error');
+  if (!connected && !error) return;
+  history.replaceState(null, '', `${location.pathname}${location.search}#integrations`);
+  const label = (value) => String(value || '').replaceAll('_', ' ');
+  if (connected) {
+    toast(`${label(connected)} connected and verified by the provider.`);
+  } else if (error === 'integration_unverified') {
+    toast(`${label(params.get('provider'))} did not pass the connection test. Nothing is shown as connected.`);
+  } else if (error === 'oauth_incomplete') {
+    toast('The sign-in did not return a code. Try again.');
+  } else {
+    toast(`The connection failed: ${label(error)}.`);
+  }
+  renderPage();
+}
+
 function showApp() {
   $('#boot').hidden = true;
   $('#auth-view').hidden = true;
@@ -769,6 +793,7 @@ function showApp() {
     if (client) client.textContent = state.me.activeBusiness ? state.me.activeBusiness.name : 'No active client workspace';
   }
   syncBodyLock();
+  showOAuthResult();
 }
 
 async function loadPlatformWorkspace() {
@@ -2486,6 +2511,9 @@ function renderIntegrationsPage() {
   const chain = ai.chain || [];
   const n8n = state.data.n8n && !state.data.n8n.__unavailable ? state.data.n8n : null;
   const connected = connections.filter((row) => row.status === 'connected').length;
+  const usage = envelope?.usage || [];
+  const sheetsConnected = byProvider.get('google_sheets')?.status === 'connected';
+  const providerLabels = new Map(catalog.map((entry) => [entry.id, entry.label]));
   const toolsEnvelope = state.data.tools && !state.data.tools.__unavailable ? state.data.tools : null;
   const toolCatalog = toolsEnvelope?.tools || [];
   const toolAgents = toolsEnvelope?.agents || [];
@@ -2509,7 +2537,21 @@ function renderIntegrationsPage() {
     <section class="section">
       <div class="section-head"><div><h2 class="section-title">Provider connections</h2><p class="section-note">OAuth tokens and API keys are encrypted with the server key before storage.</p></div><span class="head-meta">${catalog.length} providers</span></div>
       <div class="integration-grid">${catalog.map((entry) => integrationCard(entry, byProvider.get(entry.id))).join('') || '<div class="small-empty">No provider catalog returned.</div>'}</div>
+      ${usage.length ? `<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>Automation</th><th>Uses</th><th>State</th></tr></thead><tbody>${usage.map((row) => `<tr><td>${esc(row.name)}</td><td>${esc((row.providers || []).map((id) => providerLabels.get(id) || id).join(', ') || row.integrationLabel || '—')}</td><td>${row.enabled ? 'on' : 'off'}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      ${(envelope?.events || []).length ? `<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>Time</th><th>Provider</th><th>Event</th><th>Detail</th></tr></thead><tbody>${envelope.events.map((row) => `<tr><td>${esc(row.createdAt || row.created_at ? timeFormat.format(new Date(row.createdAt || row.created_at)) : '—')}</td><td>${esc(providerLabels.get(row.provider) || row.provider)}</td><td>${esc(String(row.kind || '').replaceAll('_', ' '))}</td><td>${esc(short(row.detail || '—', 90))}</td></tr>`).join('')}</tbody></table></div>` : ''}
     </section>
+    ${sheetsConnected ? `<section class="section">
+      <div class="section-head"><div><h2 class="section-title">Google Sheets data</h2><p class="section-note">Read or add rows with the connected Google account. Copy the id from the sheet URL, between /d/ and /edit.</p></div><span class="head-meta">connected</span></div>
+      <form id="sheets-form" class="panel"><div class="panel-body stack" style="gap:12px">
+        <div class="form-row">
+          <label class="field grow"><span>Spreadsheet id</span><input name="spreadsheetId" required maxlength="120" placeholder="1AbC..."></label>
+          <label class="field grow"><span>Range</span><input name="range" required maxlength="120" value="Sheet1!A1:E20"></label>
+        </div>
+        <label class="field"><span>Rows to append (JSON, optional)</span><textarea name="values" rows="3" placeholder='[["Test customer","New"]]'></textarea></label>
+        <div class="form-actions"><button class="button secondary" type="submit" data-sheets-action="read">Read rows</button><button class="button primary" type="submit" data-sheets-action="append">Append rows</button><span class="panel-meta">The token stays on the server. Nothing is written until you press Append.</span></div>
+      </div></form>
+      <div id="sheets-result" class="panel" hidden><div class="panel-body"></div></div>
+    </section>` : ''}
     <section class="section">
       <div class="section-head"><div><h2 class="section-title">Tool execution</h2><p class="section-note">Read tools run immediately. A write tool is parked as pending approval and runs exactly once after an owner decision.</p></div><span class="head-meta">${toolCatalog.length} tools</span></div>
       <form id="tool-run-form" class="panel"><div class="panel-body stack" style="gap:12px">
@@ -4642,6 +4684,7 @@ function homeNotificationRows() {
 
 function notificationStatusMeta(event) {
   const status = String(event.status || 'pending');
+  if (event.confirmed) return { label: 'Confirmed on device', tone: 'live' };
   const labels = {
     sent: 'Push accepted',
     partial: 'Partly accepted',
@@ -4662,7 +4705,7 @@ function notificationEventRow(event) {
       <div class="notification-head"><span class="notification-category">${esc(category)}</span><span class="notification-state ${meta.tone}">${esc(meta.label)}</span></div>
       <strong>${esc(event.title || 'Avenoris notification')}</strong>
       <p>${esc(event.body || 'No message body was stored.')}</p>
-      <div class="notification-meta"><span>${esc(relative(event.createdAt))}</span>${event.delivered !== undefined ? `<span>${number(event.delivered || 0)} / ${number(event.attempted || 0)} devices</span>` : ''}${event.error ? `<span class="notification-error">${esc(event.error)}</span>` : ''}</div>
+      <div class="notification-meta"><span>${esc(relative(event.createdAt))}</span>${event.delivered !== undefined ? `<span>${number(event.delivered || 0)} / ${number(event.attempted || 0)} devices</span>` : ''}${event.confirmedAt ? `<span>confirmed ${esc(relative(event.confirmedAt))}</span>` : ''}${event.error ? `<span class="notification-error">${esc(event.error)}</span>` : ''}</div>
     </div>
     <div class="notification-actions">
       <a class="button small secondary" href="${esc(safeInternalHref(event.url))}">Open</a>
@@ -5417,10 +5460,49 @@ async function checkIntegration(provider) {
   }
 }
 
+async function submitSheetsForm(form, action) {
+  const data = new FormData(form);
+  const body = {
+    spreadsheetId: String(data.get('spreadsheetId') || '').trim(),
+    range: String(data.get('range') || '').trim()
+  };
+  if (action === 'append') {
+    try {
+      body.values = JSON.parse(String(data.get('values') || ''));
+    } catch {
+      toast('The rows to append are not valid JSON.');
+      return;
+    }
+  }
+  try {
+    const result = await api(`/api/business/integrations/google_sheets/${action}`, {
+      method: 'POST', headers: csrfJson(), body: JSON.stringify(body)
+    });
+    const box = document.querySelector('#sheets-result');
+    const inner = box?.querySelector('.panel-body');
+    if (box && inner) {
+      box.hidden = false;
+      if (action === 'read') {
+        const rows = result.rows || [];
+        inner.innerHTML = `<div class="table-wrap"><table><thead><tr><th>#</th><th>Values</th></tr></thead><tbody>${rows.map((row, index) => `<tr><td>${index + 1}</td><td>${esc((row || []).join(' · '))}</td></tr>`).join('') || '<tr><td colspan="2"><div class="small-empty">The range is empty.</div></td></tr>'}</tbody></table></div>`;
+        toast(`${rows.length} row(s) read from ${result.range}.`);
+      } else {
+        inner.innerHTML = `<p class="section-note">Appended ${number(result.appended || 0)} row(s) to ${esc(result.updatedRange || body.range)}. Google confirmed ${number(result.updatedCells || 0)} cell(s).</p>`;
+        toast(`${result.updatedRows || 0} row(s) appended.`);
+      }
+    }
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 async function disconnectIntegration(provider) {
   try {
-    await api(`/api/business/integrations/${provider}/disconnect`, { method: 'POST', headers: csrfJson(), body: '{}' });
-    toast(`${provider} disconnected.`);
+    const result = await api(`/api/business/integrations/${provider}/disconnect`, { method: 'POST', headers: csrfJson(), body: '{}' });
+    const revocation = result?.revocation || {};
+    toast(revocation.attempted && !revocation.revoked
+      ? `${provider} disconnected locally. Google did not confirm the token revocation.`
+      : `${provider} disconnected.`);
     await loadWorkspace();
   } catch (error) {
     toast(error.message);
@@ -6551,6 +6633,7 @@ function init() {
     if (event.target.id === 'n8n-workflow-form') { event.preventDefault(); registerN8nWorkflow(event.target); }
     if (event.target.id === 'n8n-api-create-form') { event.preventDefault(); createRemoteN8nWorkflow(event.target); }
     if (event.target.id === 'n8n-remote-update-form') { event.preventDefault(); updateRemoteN8nWorkflow(event.target); }
+    if (event.target.id === 'sheets-form') { event.preventDefault(); submitSheetsForm(event.target, event.submitter?.dataset.sheetsAction || 'read'); }
     if (event.target.id === 'tool-run-form') { event.preventDefault(); runTool(event.target); }
     if (event.target.id === 'automation-create-form') { event.preventDefault(); createAutomationFromForm(event.target); }
     if (event.target.id === 'push-preferences-form') { event.preventDefault(); savePushPreferences(event.target); }
@@ -6610,6 +6693,7 @@ function init() {
 
   window.addEventListener('hashchange', () => {
     closeInspector();
+    showOAuthResult();
     const inviteMatch = /(?:^|[#&?])invite=([A-Za-z0-9_-]{20,200})/.exec(location.hash);
     if (inviteMatch) {
       closeNav({ restoreFocus: false });

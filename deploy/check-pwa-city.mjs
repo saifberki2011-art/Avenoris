@@ -68,7 +68,7 @@ ok(html.includes("city3d.js"), "the 3D scene module is loaded");
 ok(html.includes("20261212-23"), "the client assets carry the current revision");
 
 const sw = read("deploy/os/sw.js");
-ok(sw.includes('const VERSION = "avenoris-os-v23"'), "the shell cache has an explicit version");
+ok(sw.includes('const VERSION = "avenoris-os-v24"'), "the shell cache has an explicit version");
 ok(sw.includes('addEventListener("push"'), "the worker receives real push messages");
 ok(sw.includes('showNotification'), "a push becomes a device notification");
 ok(sw.includes('addEventListener("notificationclick"'), "a notification opens the relevant Avenoris screen");
