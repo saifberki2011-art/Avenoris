@@ -835,3 +835,28 @@ real backend, real data, real execution, real control and real results.
   `1CZAvXrgIEz8cRkw` (executions 40–42), all deleted afterwards.
 - Still external: a real Google app and account, a physical phone push, and
   deploy approval.
+
+### 2026-12-12 — production release
+
+- The owner approved publishing. A full logical backup of the production D1 was
+  exported before the release (65 tables, 162 rows, including 1 user, 1 business,
+  12 sessions, 1 n8n connection and 23 VPS snapshots). The SQL restore was
+  replayed into a fresh SQLite database and every table count matched.
+- Release `e39a346` was deployed to `https://avenoris-nxmlh0.freebuff.site`, then
+  `686df53` (one fix) replaced it. Migrations `0019_push_confirmed_at` and
+  `0020_push_confirmed_count` applied on the first request; the health endpoint
+  reports `schema.pending: []`.
+- The Sites host reserves `APP_ORIGIN` and does not provide it. The Worker now
+  derives the exact origin from the request, so the Google callback, n8n webhook
+  and VPS ingest URLs are absolute. `check-platform.mjs` covers the fallback.
+- Live checks: owner login and session, dashboard overview, `/os/` and `/agency/`
+  gates, n8n connection test (200, workflow API answered), automation create and
+  delete with a fail-closed 409 when Google is missing, notification test stored
+  as `no_subscription`, cross-tenant switch 403, anonymous 401, foreign origin
+  403, VPS metrics live (RAM 25%, load 1, disk 9.2%), n8n/Postgres/Caddy
+  containers up.
+- Still external: `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, a real Google
+  account connection, a physical phone subscription, and an n8n Header Auth
+  credential. Mobile measured at 390 px only; 768 and 1440 px were not measured.
+- Rollback: redeploy the previous bundle (`bun run build:deploy` from the older
+  commit) and, only if data must be restored, import the verified SQL dump.
