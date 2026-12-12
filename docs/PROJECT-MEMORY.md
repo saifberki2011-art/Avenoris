@@ -857,6 +857,10 @@ real backend, real data, real execution, real control and real results.
   containers up.
 - Still external: `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, a real Google
   account connection, a physical phone subscription, and an n8n Header Auth
-  credential. Mobile measured at 390 px only; 768 and 1440 px were not measured.
+  credential. Overview and Integrations were measured without overflow at 390,
+  768 and 1440 px; Automations, Notifications and Settings were not rendered
+  after the browser session ended, and no fresh owner password login was made.
 - Rollback: redeploy the previous bundle (`bun run build:deploy` from the older
-  commit) and, only if data must be restored, import the verified SQL dump.
+  commit) and, only if data must be restored, import the verified SQL dump into
+  a fresh database. That dump starts with `DROP TABLE` for every table, so it
+  must never be imported over the live database.

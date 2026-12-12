@@ -178,7 +178,9 @@ FROM background_jobs ORDER BY created_at DESC LIMIT 50;
 bunx wrangler d1 export <database> --remote --output=backup-$(date +%F).sql
 ```
 
-- Restore by importing into a fresh database and pointing `DB` at it.
+- Restore by importing into a fresh database and pointing `DB` at it. A dump
+  taken for the 2026-12-12 release starts with `DROP TABLE` for every table, so
+  it must never be imported over the live database.
 - Test the restore procedure on a staging database before relying on it.
 - There is no down-migration. Roll back by restoring the export and deploying the
   previous Worker bundle.
