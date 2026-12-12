@@ -867,9 +867,11 @@ real backend, real data, real execution, real control and real results.
 
 ### 2026-12-12 — first-inquiry workflow connected
 
-- Release `610e292` deployed to production at 15:23 UTC. Health 200, schema
-  pending `[]`, `AI_PROVIDER=anthropic` unchanged and paid blocked, and the
-  template list now has seven entries including `first-inquiry`.
+- Release `610e292` deployed to production at 15:23 UTC, then `7604af4`
+  replaced it at 15:30 UTC with the provider-scoped 402 answer and the free
+  provider docs. Health 200, schema pending `[]`, `AI_PROVIDER=anthropic`
+  unchanged and paid blocked, and the template list has seven entries including
+  `first-inquiry`.
 - The active n8n workflow `vMVtsZ7Eb2PSuPN8` (credential `nO0wKBspcKLj6aLV`,
   header `x-avenoris-token`) is mapped in Avenoris as
   `ebfc12f9-1a23-4651-8ac0-d3939c13527c`, template `first-inquiry`, path
@@ -879,7 +881,9 @@ real backend, real data, real execution, real control and real results.
   `POST /api/business/n8n/workflows/:id/run`: 202, then completed. The stored
   n8n response is `{ok:true, approved:true, dryRun:true, sent:false,
   delivery:"dry_run"}`. n8n execution 52 succeeded; its run data has no email
-  node execution, so no message was sent.
+  node execution, so no message was sent. Repeated after `7604af4`: Avenoris
+  execution `72013c07-017c-4b96-8ea3-da16bdcfa9fe`, n8n execution 56, the same
+  response and no email node.
 - `remoteExecutionId` equals the Avenoris execution id because the template
   echoes it; n8n's own id (52) is not stored. This is the known correlation gap.
 - No migration was needed. One workflow row and one test execution were the
