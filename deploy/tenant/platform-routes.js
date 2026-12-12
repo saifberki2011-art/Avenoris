@@ -37,6 +37,11 @@ import { sheetsAppend, sheetsRead } from "./google-sheets.js";
 import { checkAnthropicCredential } from "./providers.js";
 import { resetOwnerSecretCache } from "./owner-secrets.js";
 import {
+  handleOwnerCustomerRequest,
+  handlePublicCustomerExecutionRequest,
+  handlePublicCustomerRequest,
+} from "./customer-foundation.js";
+import {
   N8N_TEMPLATES,
   connectionView,
   disconnectN8n,
@@ -422,6 +427,15 @@ export async function handlePlatformTenantRequest(request, env, { store, context
           { allow: "GET, POST, DELETE" },
         );
       }
+      const customerResponse = await handleOwnerCustomerRequest({
+        request,
+        env,
+        platformStore,
+        context,
+        store,
+        now: nowIso(),
+      });
+      if (customerResponse) return customerResponse;
       if (path === "/api/owner/ai/credential/check" && method === "POST") {
         requireCsrf(request, context.session);
         /* Reads the provider's model list. That is metadata only: no message is
@@ -1221,6 +1235,23 @@ export async function handlePlatformTenantRequest(request, env, { store, context
 export async function handlePlatformPublicRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
+
+  /* The customer connection page. It has no session and no CSRF cookie: the
+     random link token is sent in a header and resolved to one business id. */
+  if (path.startsWith("/api/public/customer-connect")) {
+    try {
+      return await handlePublicCustomerRequest(request, env);
+    } catch (error) {
+      return errorJson(error);
+    }
+  }
+  if (path.startsWith("/api/public/customer-executions/")) {
+    try {
+      return await handlePublicCustomerExecutionRequest(request, env);
+    } catch (error) {
+      return errorJson(error);
+    }
+  }
 
   /* The VPS metrics agent. It has no cookie or session; it authenticates with
      the workspace token, which is checked before any rate-limit bucket is

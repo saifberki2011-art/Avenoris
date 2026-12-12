@@ -2027,6 +2027,10 @@ async function handleSurfaceRequest(request, env) {
   }
 
   if (path === "/os") return surfaceRedirect("/os/");
+  /* The token stays in the fragment, so it never reaches a server access log. */
+  if (path === "/connect" || path === "/connect/") {
+    return surfaceRedirect("/os/connect.html");
+  }
   return null;
 }
 

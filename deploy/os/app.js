@@ -151,6 +151,7 @@ const AGENCY_NAV_GROUPS = [
     items: [
       { id: 'overview', label: 'Overview', icon: 'command' },
       { id: 'clients', label: 'Clients', icon: 'businesses', count: 'clients' },
+      { id: 'customers', label: 'Customers', icon: 'team', count: 'customers' },
       { id: 'platform', label: 'Agency center', icon: 'departments' }
     ]
   },
@@ -200,7 +201,7 @@ const ROUTE_TITLES = Object.fromEntries([...NAV_GROUPS, ...AGENCY_NAV_GROUPS].fl
 const ROUTES = new Set(Object.keys(ROUTE_TITLES));
 ROUTE_TITLES['workspace-settings'] = 'Workspace settings';
 ROUTES.add('workspace-settings');
-const OWNER_ROUTES = new Set(['overview', 'clients', 'business-brains', 'platform']);
+const OWNER_ROUTES = new Set(['overview', 'clients', 'customers', 'business-brains', 'platform']);
 
 const state = {
   me: null,
@@ -218,6 +219,12 @@ const state = {
   taskStatus: 'all',
   clientQuery: '',
   clientStatus: 'all',
+  customerDetail: null,
+  customerDetailId: null,
+  customerRemote: null,
+  customerLink: null,
+  customerLinkId: null,
+  customerExecutionSecret: null,
   activityKind: 'all',
   hasRendered: false,
   counted: new Set(),
@@ -799,20 +806,22 @@ function showApp() {
 }
 
 async function loadPlatformWorkspace() {
-  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, agentCenter: null, assistantHistory: null, usage: null, usageLimits: null, team: null, owner: null, ownerRequests: null, agents: null, automations: null, aiBudget: null };
+  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, agentCenter: null, assistantHistory: null, usage: null, usageLimits: null, team: null, owner: null, ownerRequests: null, customers: null, agents: null, automations: null, aiBudget: null };
   showApp();
   renderNav();
   try {
-    const [owner, audit, requests, health, automations] = await Promise.all([
+    const [owner, audit, requests, customers, health, automations] = await Promise.all([
       optional('/api/owner/overview'),
       optional('/api/owner/audit'),
       optional('/api/owner/requests'),
+      optional('/api/owner/customers'),
       optional('/api/health'),
       state.me?.activeBusiness ? optional('/api/business/automations') : Promise.resolve(null)
     ]);
     state.data.owner = owner;
     state.data.automations = automations;
     state.data.ownerRequests = requests;
+    state.data.customers = customers;
     state.data.health = health;
     if (owner && !owner.__unavailable && audit && !audit.__unavailable) owner.audit = audit.audit || [];
     state.lastSync = new Date();
@@ -833,6 +842,7 @@ function renderNav() {
     if (item.count === 'tasks') return Number(counts.tasksActive || 0);
     if (item.count === 'approvals') return Number(counts.tasksApproval || 0);
     if (item.count === 'clients') return pendingRequests;
+    if (item.count === 'customers') return Number(state.data?.customers?.total || 0);
     if (item.count === 'leads') return Number((state.data?.leads?.counts?.new || 0) + (state.data?.leads?.counts?.qualified || 0));
     if (item.count === 'unread') return Number(state.data?.notifications?.unread || 0);
     return 0;
@@ -949,6 +959,7 @@ function renderPage() {
   const pages = {
     overview: renderAgencyOverview,
     clients: renderClientsPage,
+    customers: renderCustomersPage,
     'business-brains': renderBusinessBrainsPage,
     command: renderCommand,
     agents: renderAgentCenter,
@@ -4267,6 +4278,354 @@ function applyClientFilters() {
   if (emptyState) emptyState.hidden = visible > 0;
 }
 
+const CUSTOMER_STATES = {
+  invited: { label: 'Invited', tone: 'attention' },
+  connections: { label: 'Connecting', tone: 'attention' },
+  testing: { label: 'Testing', tone: 'attention' },
+  ready: { label: 'Ready for approval', tone: 'attention' },
+  approved: { label: 'Approved', tone: 'live' },
+  rejected: { label: 'Rejected', tone: 'failed' }
+};
+
+function customerState(customer) {
+  if (customer.automation?.status === 'enabled') return { label: 'Enabled', tone: 'live' };
+  return CUSTOMER_STATES[customer.onboarding?.status] || { label: 'In setup', tone: 'paused' };
+}
+
+function customerStatusLine(customer) {
+  const meta = customerState(customer);
+  return `<span class="status-line"><span class="status-dot ${meta.tone}"></span>${esc(meta.label)}</span>`;
+}
+
+function customerProgress(customer) {
+  const progress = customer.onboarding?.progress || { percent: 0, steps: [] };
+  return `<div class="customer-progress-head"><strong>${number(progress.percent)}%</strong><span>${number(progress.completed || 0)} of ${number(progress.total || 5)} steps</span></div>
+    <div class="customer-progress" role="img" aria-label="${number(progress.percent)} percent complete"><span style="width:${Math.max(0, Math.min(100, Number(progress.percent) || 0))}%"></span></div>`;
+}
+
+function renderCustomersPage() {
+  if (!ownerPageGuard('Customers')) return;
+  const envelope = state.data?.customers;
+  if (!envelope || envelope.__unavailable) {
+    $('#view').innerHTML = `${pageHead('Agency / Onboarding', 'Customers', 'Create a tenant, issue a private connection link and approve automation only after a verified test.')}
+      ${notice(envelope?.message || 'The customer API is unavailable.', 'warning')}`;
+    return;
+  }
+  const customers = envelope.customers || [];
+  const approved = customers.filter((row) => row.onboarding?.status === 'approved').length;
+  const ready = customers.filter((row) => row.onboarding?.status === 'ready').length;
+  const attention = customers.filter((row) => ['invited', 'connections', 'testing', 'ready'].includes(row.onboarding?.status)).length;
+  const configured = envelope.requirements || {};
+  $('#view').innerHTML = `
+    ${pageHead('Agency / Onboarding', 'Customers', 'Each company is a separate tenant. The customer link opens only that company; it never opens the owner desk.', `<button class="button primary" type="button" data-customer-new>${icon('plus')} New customer</button>`)}
+    ${metrics([
+      { label: 'Customers', count: customers.length, note: 'isolated tenant rows' },
+      { label: 'Approved', count: approved, note: 'owner decision recorded' },
+      { label: 'Ready', count: ready, note: 'safe test passed' },
+      { label: 'Needs attention', count: attention, note: 'setup or approval pending' }
+    ])}
+    ${(!configured.encryptionConfigured || !configured.n8nConfigured) ? `<div class="stack" style="margin-top:16px;gap:8px">
+      ${!configured.encryptionConfigured ? notice('Integration encryption is not configured. Credentials cannot be stored until INTEGRATION_ENCRYPTION_KEY is set.', 'warning', 'lock') : ''}
+      ${!configured.n8nConfigured ? notice('The shared n8n API key is not configured. Workflow mapping cannot be verified until N8N_BASE_URL and N8N_API_KEY are set.', 'warning', 'workflows') : ''}
+    </div>` : ''}
+    <div class="grid-main" style="margin-top:16px">
+      <section class="panel">
+        <div class="panel-head"><h2>Customer onboarding</h2><span class="panel-meta">${customers.length} customers</span></div>
+        ${customers.length ? `<div class="table-wrap"><table class="data customer-table"><thead><tr><th>Company</th><th>Contact</th><th>Onboarding</th><th>Connection</th><th>Automation</th><th></th></tr></thead><tbody>
+          ${customers.map((customer) => {
+            const verified = (customer.integrations || []).filter((row) => row.status === 'verified').length;
+            const failed = (customer.integrations || []).filter((row) => row.status === 'failed').length;
+            return `<tr class="customer-row" data-customer-open="${esc(customer.id)}" tabindex="0">
+              <td class="primary"><span class="client-identity"><span class="client-mark">${esc(initials(customer.name))}</span><span><strong>${esc(customer.name)}</strong><span>${esc(customer.industry)}</span></span></span></td>
+              <td><strong>${esc(customer.contactName)}</strong><span class="task-sub">${esc(customer.contactEmail)}</span></td>
+              <td>${customerStatusLine(customer)}${customerProgress(customer)}</td>
+              <td>${verified ? `<span class="status-line"><span class="status-dot live"></span>${number(verified)} verified</span>` : `<span class="status-line"><span class="status-dot idle"></span>not ready</span>`}${failed ? `<span class="task-sub customer-fail">${number(failed)} failed</span>` : ''}</td>
+              <td>${customer.workflow ? `<strong>${esc(customer.workflow.name)}</strong><span class="task-sub">${customer.workflow.active ? 'active in n8n' : 'inactive in n8n'}</span>` : '<span class="customer-muted">Not mapped</span>'}<span class="task-sub">${customer.automation ? esc(customer.automation.testStatus.replaceAll('_', ' ')) : 'No automation'}</span></td>
+              <td class="num">${icon('chevron')}</td>
+            </tr>`;
+          }).join('')}
+        </tbody></table></div>` : `<div class="panel-body">${empty('No customers yet', 'Create the first company. Avenoris creates its isolated tenant and the seven agents, then issues one private link.', 'team', '<button class="button primary" type="button" data-customer-new>Create customer</button>')}</div>`}
+        <div class="panel-foot"><span class="panel-meta">Links are stored as hashes. Secrets are encrypted on the server.</span><span class="panel-meta">${configured.googleConfigured ? 'Google optional' : 'Google not required'}</span></div>
+      </section>
+      <div class="stack">
+        ${panel('How onboarding works', 'no automatic activation', `<div class="panel-body"><ol class="customer-rule-list">
+          <li><span>1</span><div><strong>Create the tenant</strong><p>Company data and seven agents are written to D1. No agent runs.</p></div></li>
+          <li><span>2</span><div><strong>Send one private link</strong><p>The customer supplies the profile and connects a webhook, API or forwarding address.</p></div></li>
+          <li><span>3</span><div><strong>Test, then approve</strong><p>A safe synthetic test runs before approval. Nothing is enabled automatically.</p></div></li>
+        </ol></div>`)}
+        ${panel('Configuration', 'server state', `<div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>Credential encryption</span><strong>${configured.encryptionConfigured ? 'configured' : 'missing'}</strong></div>
+          <div class="fact-row"><span>Shared n8n API</span><strong>${configured.n8nConfigured ? 'configured' : 'missing'}</strong></div>
+          <div class="fact-row"><span>Google OAuth</span><strong>optional</strong></div>
+          <div class="fact-row"><span>Customer accounts</span><strong>not used</strong></div>
+        </div><p class="section-note" style="margin-top:12px">A customer link is not a login. It cannot read the Agency Center, another customer, agents or billing.</p></div>`)}
+      </div>
+    </div>`;
+}
+
+function customerDetailHtml(payload) {
+  const customer = payload?.customer;
+  if (!customer) return notice('The customer record is unavailable.', 'warning');
+  const link = customer.link || {};
+  const workflow = customer.workflow;
+  const automation = customer.automation;
+  const integrations = customer.integrations || [];
+  const providers = payload.providers || [];
+  const requirements = payload.requirements || {};
+  const steps = customer.onboarding?.progress?.steps || [];
+  const currentToken = state.customerLink && state.customerLinkId === customer.id ? state.customerLink : null;
+  const executionSecret = state.customerExecutionSecret && state.customerExecutionSecret.id === customer.id ? state.customerExecutionSecret.secret : null;
+  const remote = state.customerRemote && state.customerRemote.id === customer.id ? state.customerRemote : null;
+  const test = (payload.tests || [])[0] || null;
+  return `
+    <p class="detail-kicker">Agency / Customer onboarding</p>
+    <div class="detail-head"><span class="glyph">${icon('team')}</span><div><h2 id="inspector-title">${esc(customer.name)}</h2><p>${esc(customer.industry)} · ${esc(customer.contactName)} · ${esc(customer.contactEmail)}</p></div></div>
+    <div class="customer-detail-status">${customerStatusLine(customer)}<span class="panel-meta">${esc(customer.workspaceStatus)} tenant</span></div>
+    ${customer.onboarding?.rejectedReason ? notice(customer.onboarding.rejectedReason, 'bad', 'alert') : ''}
+    <section class="detail-section"><div class="customer-progress-head"><h3>Onboarding</h3><span>${number(customer.onboarding?.progress?.percent || 0)}%</span></div>
+      <div class="customer-progress" role="img" aria-label="${number(customer.onboarding?.progress?.percent || 0)} percent complete"><span style="width:${Math.max(0, Math.min(100, Number(customer.onboarding?.progress?.percent) || 0))}%"></span></div>
+      <div class="customer-step-list">${steps.map((step) => `<div class="customer-step"><span class="status-dot ${step.done ? 'live' : 'idle'}"></span><span><strong>${esc(step.label)}</strong><small>${esc(step.detail)}</small></span><span class="customer-step-state">${step.done ? 'Done' : 'Open'}</span></div>`).join('')}</div>
+    </section>
+    <section class="detail-section"><h3>Connection link</h3>
+      <div class="detail-grid">
+        <div class="detail-field"><span>Status</span><strong>${esc(link.status || 'missing')}</strong></div>
+        <div class="detail-field"><span>Hint</span><strong>${esc(link.hint || 'not issued')}</strong></div>
+        <div class="detail-field"><span>Expires</span><strong>${esc(link.expiresAt ? date(link.expiresAt) : 'not set')}</strong></div>
+      </div>
+      ${currentToken ? `<div class="customer-secret"><span>New link, shown once</span><code>${esc(currentToken)}</code><button class="button secondary small" type="button" data-customer-copy-link>${icon('external')} Copy link</button></div>` : ''}
+      <div class="form-actions compact">
+        <button class="button primary small" type="button" data-customer-link="${esc(customer.id)}">${icon('refresh')} ${link.status === 'active' ? 'Regenerate link' : 'Issue link'}</button>
+        ${link.status === 'active' ? `<button class="button danger small" type="button" data-customer-link-revoke="${esc(customer.id)}">Revoke link</button>` : ''}
+      </div>
+      <p class="section-note">Regenerating replaces the old link immediately. The raw token is never stored.</p>
+    </section>
+    <section class="detail-section"><h3>Integrations</h3>
+      <div class="detail-list">${providers.filter((provider) => provider.available).map((provider) => {
+        const row = integrations.find((item) => item.provider === provider.id);
+        return `<div class="detail-list-row"><span>${esc(provider.label)}<small>${esc(row ? row.lastTestDetail || row.status : 'not connected')}</small></span><b>${row ? `<span class="status-line"><span class="status-dot ${row.status === 'verified' ? 'live' : row.status === 'failed' ? 'failed' : 'idle'}"></span>${esc(row.status)}</span>` : 'Missing'}</b></div>`;
+      }).join('')}</div>
+      ${providers.some((provider) => provider.optional) ? `<p class="section-note">Google is optional and not required for onboarding. The current customer link does not run Google OAuth.</p>` : ''}
+      ${integrations.some((row) => row.status === 'verified') ? `<button class="button danger small" type="button" data-customer-revoke-creds="${esc(customer.id)}">Revoke stored credentials</button>` : ''}
+    </section>
+    <section class="detail-section"><h3>Workflow mapping</h3>
+      ${workflow ? `<div class="detail-grid"><div class="detail-field"><span>Workflow</span><strong>${esc(workflow.name)}</strong></div><div class="detail-field"><span>n8n state</span><strong>${workflow.active ? 'active' : 'inactive'}</strong></div><div class="detail-field"><span>Verified</span><strong>${esc(relative(workflow.lastVerifiedAt))}</strong></div></div>` : notice('No n8n workflow is mapped to this customer.', 'warning', 'workflows')}
+      ${requirements.n8nConfigured ? `<div class="form-actions compact"><button class="button secondary small" type="button" data-customer-load-workflows="${esc(customer.id)}">${icon('refresh')} ${remote ? 'Reload n8n list' : 'Load n8n workflows'}</button></div>
+        ${remote ? `<form id="customer-workflow-form" data-customer-id="${esc(customer.id)}" class="form-stack compact-form"><label class="field"><span>Verified workflow</span><select name="remoteId" required>${remote.workflows.map((row) => `<option value="${esc(row.id)}">${esc(row.name)}${row.active ? '' : ' · inactive'}</option>`).join('')}</select></label><div class="form-actions compact"><button class="button primary small" type="submit">Map workflow</button><span class="panel-meta">Read from n8n. No workflow is changed.</span></div></form>` : ''}` : notice('Set N8N_BASE_URL and N8N_API_KEY to map a real workflow.', 'warning', 'lock')}
+    </section>
+    <section class="detail-section"><h3>Test and approval</h3>
+      <div class="detail-grid"><div class="detail-field"><span>Safe test</span><strong>${esc(automation?.testStatus || 'not run')}</strong></div><div class="detail-field"><span>Automation</span><strong>${esc(automation?.status || 'not configured')}</strong></div><div class="detail-field"><span>Tested</span><strong>${esc(automation?.testedAt ? relative(automation.testedAt) : 'never')}</strong></div></div>
+      ${automation?.testDetail ? `<p class="section-note">${esc(automation.testDetail)}</p>` : ''}
+      ${test?.output ? `<pre class="code-block">${esc(JSON.stringify(test.output, null, 2))}</pre>` : ''}
+      <div class="form-actions compact">
+        <button class="button secondary small" type="button" data-customer-test="${esc(customer.id)}"${!workflow ? ' disabled' : ''}>${icon('check')} Run safe test</button>
+        ${automation?.testStatus === 'passed' && automation?.status !== 'approved' && automation?.status !== 'enabled' ? `<button class="button primary small" type="button" data-customer-approve="${esc(customer.id)}">Approve</button><button class="button danger small" type="button" data-customer-reject="${esc(customer.id)}">Reject</button>` : ''}
+        ${automation?.status === 'approved' ? `<button class="button primary small" type="button" data-customer-enable="${esc(customer.id)}">Enable automation</button>` : ''}
+      </div>
+      <p class="section-note">The safe test validates the profile, a verified integration, the mapped active workflow and a synthetic payload. It states explicitly that no n8n execution is triggered.</p>
+    </section>
+    <section class="detail-section"><h3>n8n execution status</h3>
+      <div class="detail-grid"><div class="detail-field"><span>Execution token</span><strong>${customer.execution?.tokenConfigured ? `configured ${esc(customer.execution.hint)}` : 'not configured'}</strong></div></div>
+      ${executionSecret ? `<div class="customer-secret"><span>Signing secret, shown once</span><code>${esc(executionSecret)}</code></div><p class="section-note">Send it to: <code>${esc(customer.execution?.url || '')}</code>. Sign <code>&lt;timestamp&gt;.&lt;body&gt;</code> with HMAC-SHA256.</p>` : ''}
+      <div class="form-actions compact"><button class="button secondary small" type="button" data-customer-execution-token="${esc(customer.id)}">${customer.execution?.tokenConfigured ? 'Rotate execution token' : 'Create execution token'}</button></div>
+      ${(payload.executions || []).length ? `<div class="detail-list">${payload.executions.map((event) => `<div class="detail-list-row"><span>${esc(event.remoteExecutionId)}<small>${esc(event.error || event.remoteWorkflowId)}</small></span><b><span class="status-line"><span class="status-dot ${event.status === 'failed' ? 'failed' : event.status === 'completed' ? 'live' : 'attention'}"></span>${esc(event.status)}</span></b></div>`).join('')}</div>` : `<p class="section-note">No signed execution event has been received.</p>`}
+    </section>
+    <section class="detail-section danger-zone"><h3>Delete customer</h3><p class="section-note">Only a tenant without a signed-in account can be deleted. This revokes the link and deletes integrations and credentials.</p>
+      <form id="customer-delete-form" data-customer-id="${esc(customer.id)}" class="form-stack compact-form"><label class="field"><span>Type ${esc(customer.name)} to confirm</span><input name="confirmName" autocomplete="off" required></label><div class="form-actions compact"><button class="button danger small" type="submit">Delete customer</button></div></form>
+    </section>`;
+}
+
+async function openCustomerCreate() {
+  state.customerDetail = null;
+  openInspector(`
+    <p class="detail-kicker">Agency / Customers</p>
+    <div class="detail-head"><span class="glyph">${icon('plus')}</span><div><h2 id="inspector-title">New customer</h2><p>Creates one isolated tenant and seven Groq agents. Nothing runs automatically.</p></div></div>
+    <form id="customer-create-form" class="form-stack customer-create-form">
+      <div class="detail-section"><h3>Company</h3>
+        <label class="field"><span>Company name</span><input name="companyName" maxlength="100" required></label>
+        <label class="field"><span>Industry</span><select name="industry">${INDUSTRIES.map((industry) => `<option>${esc(industry)}</option>`).join('')}</select></label>
+        <label class="field"><span>Website (optional)</span><input name="website" type="url" placeholder="https://" inputmode="url"></label>
+      </div>
+      <div class="detail-section"><h3>Primary contact</h3>
+        <label class="field"><span>Contact name</span><input name="contactName" maxlength="80" required></label>
+        <label class="field"><span>Email</span><input name="email" type="email" autocomplete="email" required></label>
+        <label class="field"><span>Phone (optional)</span><input name="phone" maxlength="40" autocomplete="tel"></label>
+      </div>
+      <div class="detail-section"><h3>First automation</h3>
+        <label class="field"><span>Goal (optional)</span><textarea name="automationGoal" rows="3" maxlength="800" placeholder="For example: draft a reply to every new inquiry."></textarea></label>
+        <label class="field"><span>Internal notes (optional)</span><textarea name="notes" rows="2" maxlength="1500"></textarea></label>
+      </div>
+      <p class="section-note">The customer receives one link. The raw token is shown once and stored only as a hash.</p>
+      <div class="form-actions"><button class="button primary" type="submit">Create customer</button><span class="panel-meta">No external call</span></div>
+    </form>`);
+}
+
+async function openCustomerDetail(id) {
+  try {
+    const payload = await api(`/api/owner/customers/${encodeURIComponent(id)}`);
+    state.customerDetail = payload;
+    state.customerDetailId = id;
+    openInspector(customerDetailHtml(payload));
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function refreshCustomerDetail(id = state.customerDetailId) {
+  if (!id) return;
+  try {
+    const payload = await api(`/api/owner/customers/${encodeURIComponent(id)}`);
+    state.customerDetail = payload;
+    openInspector(customerDetailHtml(payload));
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function createCustomerFromForm(form) {
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    const data = Object.fromEntries(new FormData(form).entries());
+    const result = await api('/api/owner/customers', {
+      method: 'POST',
+      headers: csrfJson(),
+      body: JSON.stringify(data)
+    });
+    state.customerLink = result.onboardingUrl;
+    state.customerLinkId = result.customer.id;
+    state.customerExecutionSecret = null;
+    state.customerRemote = null;
+    toast('Customer created. The private link is shown once.');
+    await loadPlatformWorkspace();
+    await openCustomerDetail(result.customer.id);
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function customerLinkAction(id, method) {
+  try {
+    const result = await api(`/api/owner/customers/${encodeURIComponent(id)}/link`, { method, headers: csrfJson() });
+    if (method === 'POST') {
+      state.customerLink = result.onboardingUrl;
+      state.customerLinkId = id;
+      toast('New link issued. The old link no longer works.');
+    } else {
+      state.customerLink = null;
+      toast('Connection link revoked.');
+    }
+    await refreshCustomerDetail(id);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function customerAction(id, action, body = {}) {
+  try {
+    const result = await api(`/api/owner/customers/${encodeURIComponent(id)}/${action}`, {
+      method: 'POST',
+      headers: csrfJson(),
+      body: JSON.stringify(body)
+    });
+    return result;
+  } catch (error) {
+    toast(error.message);
+    return null;
+  }
+}
+
+async function runCustomerTest(id) {
+  const result = await customerAction(id, 'test');
+  if (!result) return;
+  toast(result.status === 'passed' ? 'Safe test passed. No n8n workflow was executed.' : result.detail);
+  await refreshCustomerDetail(id);
+}
+
+async function decideCustomer(id, decision) {
+  const result = await customerAction(id, 'approval', { decision });
+  if (!result) return;
+  toast(decision === 'approve' ? 'Automation approved. It is still disabled.' : 'Automation rejected.');
+  await refreshCustomerDetail(id);
+}
+
+async function enableCustomerAutomation(id) {
+  const result = await customerAction(id, 'enable');
+  if (!result) return;
+  toast('Automation enabled.');
+  await refreshCustomerDetail(id);
+}
+
+async function issueCustomerExecutionToken(id) {
+  const result = await customerAction(id, 'execution-token');
+  if (!result) return;
+  state.customerExecutionSecret = { id, secret: result.secret };
+  toast('Execution token issued. The secret is shown once.');
+  await refreshCustomerDetail(id);
+}
+
+async function loadCustomerWorkflows(id) {
+  try {
+    const result = await api(`/api/owner/customers/${encodeURIComponent(id)}/n8n-workflows`);
+    state.customerRemote = { id, ...result };
+    openInspector(customerDetailHtml(state.customerDetail));
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function mapCustomerWorkflow(form) {
+  const id = form.dataset.customerId;
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    const remoteId = new FormData(form).get('remoteId');
+    await api(`/api/owner/customers/${encodeURIComponent(id)}/workflow`, {
+      method: 'POST',
+      headers: csrfJson(),
+      body: JSON.stringify({ remoteId })
+    });
+    state.customerRemote = null;
+    toast('Workflow verified in n8n and mapped.');
+    await refreshCustomerDetail(id);
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function deleteCustomerFromForm(form) {
+  const id = form.dataset.customerId;
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    const confirmName = new FormData(form).get('confirmName');
+    await api(`/api/owner/customers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: csrfJson(),
+      body: JSON.stringify({ confirmName })
+    });
+    state.customerDetail = null;
+    state.customerDetailId = null;
+    closeInspector();
+    toast('Customer deleted. Credentials and link removed.');
+    await loadPlatformWorkspace();
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function copyCustomerLink() {
+  if (!state.customerLink) return;
+  try {
+    await navigator.clipboard.writeText(state.customerLink);
+    toast('Connection link copied.');
+  } catch {
+    toast('The link could not be copied. Select it and copy manually.');
+  }
+}
+
 function renderBusinessBrainsPage() {
   if (!ownerPageGuard('Business brains')) return;
   const owner = state.data?.owner;
@@ -6665,6 +7024,36 @@ function init() {
     const notificationRead = target.closest('[data-notification-read]');
     if (notificationRead) { event.preventDefault(); markNotificationRead(notificationRead.dataset.notificationRead); return; }
     if (target.closest('[data-notification-read-all]')) { event.preventDefault(); markAllNotificationsRead(); return; }
+    const customerNew = target.closest('[data-customer-new]');
+    if (customerNew) { event.preventDefault(); openCustomerCreate(); return; }
+    const customerOpen = target.closest('[data-customer-open]');
+    if (customerOpen) { event.preventDefault(); openCustomerDetail(customerOpen.dataset.customerOpen); return; }
+    const customerLink = target.closest('[data-customer-link]');
+    if (customerLink) { event.preventDefault(); customerLinkAction(customerLink.dataset.customerLink, 'POST'); return; }
+    const customerLinkRevoke = target.closest('[data-customer-link-revoke]');
+    if (customerLinkRevoke) { event.preventDefault(); customerLinkAction(customerLinkRevoke.dataset.customerLinkRevoke, 'DELETE'); return; }
+    if (target.closest('[data-customer-copy-link]')) { event.preventDefault(); copyCustomerLink(); return; }
+    const customerTest = target.closest('[data-customer-test]');
+    if (customerTest) { event.preventDefault(); runCustomerTest(customerTest.dataset.customerTest); return; }
+    const customerApprove = target.closest('[data-customer-approve]');
+    if (customerApprove) { event.preventDefault(); decideCustomer(customerApprove.dataset.customerApprove, 'approve'); return; }
+    const customerReject = target.closest('[data-customer-reject]');
+    if (customerReject) { event.preventDefault(); decideCustomer(customerReject.dataset.customerReject, 'reject'); return; }
+    const customerEnable = target.closest('[data-customer-enable]');
+    if (customerEnable) { event.preventDefault(); enableCustomerAutomation(customerEnable.dataset.customerEnable); return; }
+    const customerExecutionToken = target.closest('[data-customer-execution-token]');
+    if (customerExecutionToken) { event.preventDefault(); issueCustomerExecutionToken(customerExecutionToken.dataset.customerExecutionToken); return; }
+    const customerLoadWorkflows = target.closest('[data-customer-load-workflows]');
+    if (customerLoadWorkflows) { event.preventDefault(); loadCustomerWorkflows(customerLoadWorkflows.dataset.customerLoadWorkflows); return; }
+    const customerRevokeCreds = target.closest('[data-customer-revoke-creds]');
+    if (customerRevokeCreds) {
+      event.preventDefault();
+      if (!window.confirm('Revoke every stored credential for this customer?')) return;
+      api(`/api/owner/customers/${encodeURIComponent(customerRevokeCreds.dataset.customerRevokeCreds)}/credentials`, { method: 'DELETE', headers: csrfJson() })
+        .then(() => { toast('Stored credentials revoked.'); return refreshCustomerDetail(customerRevokeCreds.dataset.customerRevokeCreds); })
+        .catch((error) => toast(error.message));
+      return;
+    }
     const clientFilter = target.closest('[data-client-filter]');
     if (clientFilter) {
       event.preventDefault();
@@ -6792,6 +7181,9 @@ function init() {
     if (event.target.id === 'lead-research-form') { event.preventDefault(); submitLeadResearch(event.target); }
     if (event.target.id === 'lead-update-form') { event.preventDefault(); submitLeadUpdate(event.target); }
     if (event.target.id === 'lead-draft-form') { event.preventDefault(); submitLeadDraft(event.target); }
+    if (event.target.id === 'customer-create-form') { event.preventDefault(); createCustomerFromForm(event.target); }
+    if (event.target.id === 'customer-workflow-form') { event.preventDefault(); mapCustomerWorkflow(event.target); }
+    if (event.target.id === 'customer-delete-form') { event.preventDefault(); deleteCustomerFromForm(event.target); }
   });
 
   $('#view').addEventListener('input', (event) => {
@@ -6837,6 +7229,12 @@ function init() {
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
     if (!(event.target instanceof Element)) return;
+    const customerRow = event.target.closest('[data-customer-open]');
+    if (customerRow) {
+      event.preventDefault();
+      openCustomerDetail(customerRow.dataset.customerOpen);
+      return;
+    }
     const building = event.target.closest('.city-building');
     if (!building) return;
     event.preventDefault();
