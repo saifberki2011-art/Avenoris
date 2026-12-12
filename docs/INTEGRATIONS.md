@@ -95,9 +95,11 @@ stores a sanitized note.
 
 ### Disconnect
 
-`POST /api/business/integrations/:provider/disconnect` deletes the encrypted
-credentials, writes an audit row and an integration event. It does not call the
-provider's revocation endpoint.
+`POST /api/business/integrations/:provider/disconnect` asks Google to revoke
+the stored token before deleting the encrypted credentials. A confirmed or
+absent remote grant is deleted locally. If Google rejects the revocation, the
+local credential is kept and the connection is marked `error`, so the owner can
+retry. Every outcome writes an audit row and an integration event.
 
 ## Tool framework
 

@@ -176,25 +176,49 @@ function agentView(agent, config) {
   };
 }
 
+function isSecretExportKey(key) {
+  /* Drop credentials, not ordinary measurements. Token counters and budget
+     limits must survive; a bare /token/ match removed them. */
+  return (
+    /^(credentials?_enc|content_b64|vapid_private_enc|p256dh|auth|authorization|bearer|password_hash|token_hash|secret_enc|api_key_enc)$/i.test(
+      key,
+    ) ||
+    /(^|_)(credentials?|password|secret)(_|$)/i.test(key) ||
+    /(^|_)(access|refresh|api|auth|session|webhook|vapid|id)_?token$/i.test(key) ||
+    /Token$/i.test(key) ||
+    /(^|_)api_?key$/i.test(key) ||
+    /_hash$/i.test(key) ||
+    /_enc$/i.test(key)
+  );
+}
+
+function sanitizeExportValue(value) {
+  if (typeof value === "string" && value.length <= 100_000) {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return JSON.stringify(sanitizeExportValue(JSON.parse(trimmed)));
+      } catch {
+        return value;
+      }
+    }
+    return value;
+  }
+  if (Array.isArray(value)) return value.map(sanitizeExportValue);
+  if (value && typeof value === "object") {
+    const clean = {};
+    for (const [key, nested] of Object.entries(value)) {
+      if (!isSecretExportKey(key)) clean[key] = sanitizeExportValue(nested);
+    }
+    return clean;
+  }
+  return value;
+}
+
 function sanitizeExportRow(row) {
   const clean = {};
   for (const [key, value] of Object.entries(row || {})) {
-    /* Drop credentials, not ordinary measurements. Token counters and budget
-       limits are required to restore the workspace; the old broad /token/
-       filter removed them. */
-    if (
-      /^(credentials?_enc|content_b64|vapid_private_enc|p256dh|auth|password_hash|token_hash|secret_enc|api_key_enc)$/i.test(
-        key,
-      ) ||
-      /(^|_)(credentials?|password|secret)(_|$)/i.test(key) ||
-      /(^|_)(access|refresh|api|auth|session|webhook|vapid)_?token$/i.test(key) ||
-      /Token$/i.test(key) ||
-      /(^|_)api_?key$/i.test(key) ||
-      /_hash$/i.test(key)
-    ) {
-      continue;
-    }
-    clean[key] = value;
+    if (!isSecretExportKey(key)) clean[key] = sanitizeExportValue(value);
   }
   return clean;
 }

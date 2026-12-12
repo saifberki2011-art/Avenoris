@@ -138,9 +138,11 @@ As of 2026-12-06, on branch `mission/avenoris-execution`:
   at the third failure and then once per ten attempts, and a disconnected Google
   connection marks the automation `needs_connection` before the next run.
 - Disconnect asks Google to revoke the OAuth token before deleting local
-  credentials. Calendar reads use the owner's local day (`CALENDAR_TIMEZONE`,
-  default `Europe/Amsterdam`). The Assistant refuses write-action automation
-  instructions instead of silently storing a read-only substitute.
+  credentials. A failed revocation keeps the credential and reports
+  `revocation_pending`, so the owner can retry. Calendar reads use the owner's
+  local day (`CALENDAR_TIMEZONE`, default `Europe/Amsterdam`). The Assistant
+  refuses write-action automation instructions instead of silently storing a
+  read-only substitute.
 - Paid providers are excluded from the automatic chain. One 10-minute,
   single-use approval allows a Claude run; there is no standing environment
   override. Free providers are tried first.
@@ -1009,8 +1011,8 @@ is calendar-based.
   commits were checked and the branch fast-forwarded to `3cf3fd8` over HTTPS.
   SSH has no GitHub key on this machine, so the HTTPS credential helper is the
   working transport. No force push and no history rewrite. The diff has no
-  secrets and no generated build, backup or secret file. A ninth commit records
-  this audit.
+  secrets and no generated build, backup or secret file. Later commits record
+  this audit and the revocation retry.
 - Claude configuration is present: the encrypted owner key exists, the Kunavo
   base URL is set, and the model-list check returned 12 models including
   `claude-sonnet-5` without generating a message. `chatConfigured` stays false
@@ -1023,7 +1025,9 @@ is calendar-based.
   setup, not live-tested. The disconnect path had a real defect: it did not
   await credential decryption and read snake_case fields while the store uses
   camelCase. Commit `3cf3fd8` fixes it and proves the stored refresh token
-  reaches Google's revoke endpoint in the platform test.
+  reaches Google's revoke endpoint. A later change keeps the credential when
+  Google refuses the revocation and reports `revocation_pending`; the platform
+  test covers reconnect, failed revocation, retry and final deletion.
 - Web Push is configured (VAPID present) but has zero subscriptions. A real
   test notification created an event with `status:"no_subscription"`, no
   delivery attempt and no receipt. History is stored and visible. A real phone
@@ -1045,8 +1049,9 @@ is calendar-based.
   budget limits. The user table is not part of the tenant export, so 138
   foreign-key references cannot resolve. This is **not** a verified full
   database restore.
-- The export filter is fixed in `3cf3fd8` and the platform test now requires
-  budget token limits and measured token counts; 251 platform checks pass. The
-  fix is not deployed. A true full dump still needs an authenticated
-  `bun x wrangler d1 export <database> --remote --output=<file>.sql`, then a
-  restore into a fresh database. Production remains on `37addbb`.
+- The export filter is fixed in `3cf3fd8`; a later change makes it recursive
+  so nested JSON credential keys are removed too. The platform test requires
+  budget token limits, measured token counts and nested redaction; 257 platform
+  checks pass. The fix is not deployed. A true full dump still needs an
+  authenticated `bun x wrangler d1 export <database> --remote --output=<file>.sql`,
+  then a restore into a fresh database. Production remains on `37addbb`.

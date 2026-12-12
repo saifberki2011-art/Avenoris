@@ -5646,9 +5646,11 @@ async function disconnectIntegration(provider) {
   try {
     const result = await api(`/api/business/integrations/${provider}/disconnect`, { method: 'POST', headers: csrfJson(), body: '{}' });
     const revocation = result?.revocation || {};
-    toast(revocation.attempted && !revocation.revoked
-      ? `${provider} disconnected locally. Google did not confirm the token revocation.`
-      : `${provider} disconnected.`);
+    toast(result?.status === 'revocation_pending'
+      ? `${provider}: Google did not confirm the token revocation. The connection was kept so you can retry.`
+      : revocation.attempted && !revocation.revoked
+        ? `${provider} disconnected locally. Google did not confirm the token revocation.`
+        : `${provider} disconnected.`);
     await loadWorkspace();
   } catch (error) {
     toast(error.message);

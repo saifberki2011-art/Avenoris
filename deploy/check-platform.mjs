@@ -89,6 +89,7 @@ const state = {
   resendEmails: 0,
   tokenRefreshes: 0,
   googleRevocations: [],
+  googleRevokeStatus: 200,
   cuaAction: "ok",
   claudeModelCalls: 0,
 };
@@ -152,7 +153,9 @@ globalThis.fetch = async (input, init = {}) => {
   }
   if (url.includes("oauth2.googleapis.com/revoke")) {
     state.googleRevocations.push(String(init.body || ""));
-    return response({ ok: true });
+    return state.googleRevokeStatus === 200
+      ? response({ ok: true })
+      : response({ error: "temporary revoke failure" }, state.googleRevokeStatus);
   }
   if (url.includes("oauth2.googleapis.com/token")) {
     state.tokenRefreshes += 1;
@@ -590,6 +593,52 @@ assert(
   "the revoked token is the stored Google refresh token",
 );
 assert((await platformStore.getIntegration(a.business.id, "google_calendar")) === null, "disconnect deletes the stored credentials");
+
+/* Reconnect, then fail revocation: the token must stay so the owner can retry. */
+const reconnectStart = await request("/api/business/integrations/google_calendar/connect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+const reconnectAuthorize = new URL(reconnectStart.payload.authorizationUrl);
+const reconnectState = reconnectAuthorize.searchParams.get("state");
+const reconnectCallback = await request(
+  `/api/integrations/callback?state=${encodeURIComponent(reconnectState)}&code=reconnect-code`,
+  { origin: "https://accounts.google.com" },
+);
+assert(
+  reconnectCallback.response.headers.get("location").includes("connected=google_calendar"),
+  "a disconnected Google provider can reconnect through a new OAuth state",
+);
+state.googleRevokeStatus = 500;
+const failedDisconnect = await request(
+  "/api/business/integrations/google_calendar/disconnect",
+  { method: "POST", cookie: a.cookie, csrf: a.csrf },
+);
+assert(
+  failedDisconnect.payload.status === "revocation_pending" &&
+    failedDisconnect.payload.revocation?.revoked === false,
+  "a failed Google revocation is reported as pending",
+);
+assert(
+  Boolean(await platformStore.getIntegration(a.business.id, "google_calendar")),
+  "a failed revocation keeps the credential for a retry",
+);
+state.googleRevokeStatus = 200;
+const retryDisconnect = await request(
+  "/api/business/integrations/google_calendar/disconnect",
+  { method: "POST", cookie: a.cookie, csrf: a.csrf },
+);
+assert(
+  retryDisconnect.payload.status === "not_connected" &&
+    retryDisconnect.payload.revocation?.revoked === true,
+  "the retry revokes the kept Google token and disconnects",
+);
+assert(
+  (await platformStore.getIntegration(a.business.id, "google_calendar")) === null,
+  "the credential is deleted only after confirmed revocation",
+);
 
 /* --------------------------------------------------------------------- n8n */
 
@@ -1586,6 +1635,16 @@ const budgetSettingsSave = await request("/api/business/ai-budget", {
 });
 assert(budgetSettingsSave.response.status === 200, "budget settings are stored before export");
 
+await platformStore.run(
+  "UPDATE integrations SET config_json = ? WHERE business_id = ? AND provider = 'email_resend'",
+  JSON.stringify({
+    fromAddress: "ai@padra.test",
+    authorization: "Bearer nested-export-secret",
+    nested: { apiKey: "nested-api-key-secret" },
+  }),
+  a.business.id,
+);
+
 const exportResponse = await request("/api/business/export", { cookie: a.cookie });
 assert(exportResponse.response.status === 200, "the workspace can be exported");
 const exportText = JSON.stringify(exportResponse.payload);
@@ -1608,6 +1667,11 @@ assert(
   "the export omits push private and subscription keys",
 );
 assert(!exportText.includes("api_key_enc"), "an export strips encrypted credential columns");
+assert(
+  !exportText.includes("nested-export-secret") &&
+    !exportText.includes("nested-api-key-secret"),
+  "the export redacts nested credential keys",
+);
 const exportedBudget = exportResponse.payload.tables.ai_budget_settings?.[0];
 assert(
   Number(exportedBudget?.daily_token_limit) > 0 &&

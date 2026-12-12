@@ -939,6 +939,42 @@ export async function disconnectIntegration({
       revocation.error = "No stored token was available to revoke at Google.";
     }
   }
+  /* Keep the credential when Google was reached but refused the revocation.
+     Deleting it would leave a live remote grant with no token to retry. */
+  if (revocation.attempted && !revocation.revoked) {
+    await platformStore.updateIntegration({
+      businessId,
+      provider,
+      status: "error",
+      health: {
+        verified: false,
+        checkedAt: now,
+        note: revocation.error || "Google did not confirm the token revocation.",
+      },
+      lastCheckedAt: now,
+      now,
+    });
+    await platformStore.addIntegrationEvent({
+      businessId,
+      provider,
+      kind: "revocation_failed",
+      detail: `Google did not confirm the token revocation. The credential is kept so the owner can retry. ${revocation.error || ""}`.trim(),
+      now,
+    });
+    if (userId) {
+      await platformStore.run(
+        `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+         VALUES (?, ?, ?, 'integration.disconnect_failed', 'integration', ?, ?, ?)`,
+        crypto.randomUUID(),
+        userId,
+        businessId,
+        provider,
+        JSON.stringify({ revocationAttempted: true, revoked: false }),
+        now,
+      );
+    }
+    return { provider, status: "revocation_pending", revocation };
+  }
   await platformStore.deleteIntegration(businessId, provider);
   await platformStore.addIntegrationEvent({
     businessId,
@@ -946,7 +982,7 @@ export async function disconnectIntegration({
     kind: "disconnected",
     detail: revocation.revoked
       ? "Google confirmed the token revocation and local credentials were deleted."
-      : `Local credentials were deleted. ${revocation.error || "The provider did not confirm a token revocation."}`,
+      : `Local credentials were deleted. ${revocation.error || "No remote grant was present."}`,
     now,
   });
   if (userId) {

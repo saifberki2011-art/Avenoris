@@ -212,10 +212,11 @@ Calendar reads use the owner's local day, not the UTC day. The default zone is
 `Europe/Amsterdam`; set `CALENDAR_TIMEZONE` on the Worker to change it.
 
 Disconnect first asks Google to revoke the stored OAuth token, then deletes the
-encrypted local credentials. The result is stored as an integration event; if
-Google could not be reached, the event says so and the local credential is
-still deleted. The Assistant refuses an automation request that asks to send,
-delete or change mail or calendar data: only read-only definitions are stored.
+encrypted local credentials. If Google rejects the revocation, the credential
+is kept, the connection is marked `error` and the response is
+`revocation_pending`, so the owner can retry without losing the token. The
+Assistant refuses an automation request that asks to send, delete or change
+mail or calendar data: only read-only definitions are stored.
 
 ## AI provider policy
 
