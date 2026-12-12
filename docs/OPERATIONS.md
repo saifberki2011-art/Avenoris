@@ -248,9 +248,12 @@ the stored response.
 
 The owner export (`GET /api/business/export`) covers the full tenant data set,
 including tasks, budgets and the AI ledger, agents, leads, automations,
-notifications, documents and execution history. It strips credential, token,
-secret, password, hash and encrypted values. Push private keys and subscription
-keys are never included.
+notifications, documents and execution history. It strips credentials,
+secrets, passwords, hashes and encrypted values, but keeps ordinary token
+counters and budget token limits needed for recovery. Push private keys and
+subscription keys are never included. This tenant JSON is not a full D1 dump:
+users, sessions and some platform tables are outside it. Use the SQL export
+below for bare-database recovery.
 
 ## Backups
 
@@ -259,7 +262,7 @@ keys are never included.
 - D1 has no automatic backup in this project. Before a migration, export:
 
 ```bash
-bunx wrangler d1 export <database> --remote --output=backup-$(date +%F).sql
+bun x wrangler d1 export <database> --remote --output=backup-$(date +%F).sql
 ```
 
 - Restore by importing into a fresh database and pointing `DB` at it. A dump

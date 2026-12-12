@@ -1002,3 +1002,51 @@ is calendar-based.
   `approved:true, delivery:"dry_run", sent:false`. The email node stays
   disabled (`deliveryEnabled:false`); enabling SMTP and that node remains an
   external production step, not something this release did.
+
+### 2026-12-12 — integration audit, GitHub sync and backup finding
+
+- GitHub remote `mission/avenoris-execution` was at `2dc0391`; the eight local
+  commits were checked and the branch fast-forwarded to `3cf3fd8` over HTTPS.
+  SSH has no GitHub key on this machine, so the HTTPS credential helper is the
+  working transport. No force push and no history rewrite. The diff has no
+  secrets and no generated build, backup or secret file. A ninth commit records
+  this audit.
+- Claude configuration is present: the encrypted owner key exists, the Kunavo
+  base URL is set, and the model-list check returned 12 models including
+  `claude-sonnet-5` without generating a message. `chatConfigured` stays false
+  because no one-shot paid approval exists. A real delegation run was not made:
+  that needs the owner's explicit paid approval. Agents remain Groq-only.
+- Google OAuth is not configured in production. The connect endpoint truthfully
+  returns `OAUTH_NOT_CONFIGURED` with missing `GOOGLE_CLIENT_ID` and
+  `GOOGLE_CLIENT_SECRET`; there are no stored Google connections. Gmail,
+  Calendar and Sheets read/revoke/reconnect paths therefore remain external
+  setup, not live-tested. The disconnect path had a real defect: it did not
+  await credential decryption and read snake_case fields while the store uses
+  camelCase. Commit `3cf3fd8` fixes it and proves the stored refresh token
+  reaches Google's revoke endpoint in the platform test.
+- Web Push is configured (VAPID present) but has zero subscriptions. A real
+  test notification created an event with `status:"no_subscription"`, no
+  delivery attempt and no receipt. History is stored and visible. A real phone
+  test needs the owner to open Settings on the phone and subscribe the device.
+- n8n is connected and synced at 21:05 UTC: one healthy active workflow, 18
+  stored executions, no sync error, dry run preserved. Retry, duplicate-event
+  and idempotency behaviour stays covered by the n8n API/platform tests; no
+  production retry or real message was triggered.
+- Tenant isolation now covers the missing resource classes. `check-tenant`
+  creates two synthetic businesses and proves B cannot list or open A's stored
+  credentials, automations, assistant history or lead reports; B also cannot
+  delete A's integration. It passes 141 assertions.
+- Fresh production export: `.backups/prod-fresh-2026-12-12.json`, 135,054 bytes,
+  53 tables, 279 rows, 22 tasks, 16 assistant messages, 12 budget ledger rows,
+  SHA-256 `f94fbb667700249084b014fe828279c785636d884afe647cbb4fba5060b518ca`.
+  It was restored into fresh SQLite with migrations through 0022: 271/279 rows,
+  22 tasks, 16 messages and 12 ledger rows. Two tables failed because the
+  deployed export filter removed every column containing `token`, including
+  budget limits. The user table is not part of the tenant export, so 138
+  foreign-key references cannot resolve. This is **not** a verified full
+  database restore.
+- The export filter is fixed in `3cf3fd8` and the platform test now requires
+  budget token limits and measured token counts; 251 platform checks pass. The
+  fix is not deployed. A true full dump still needs an authenticated
+  `bun x wrangler d1 export <database> --remote --output=<file>.sql`, then a
+  restore into a fresh database. Production remains on `37addbb`.
