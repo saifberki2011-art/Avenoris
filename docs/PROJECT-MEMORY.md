@@ -980,3 +980,20 @@ is calendar-based.
   a 3,000-token minute cap, request-minute caps, exact release, bounded holds,
   ledger outage); `check:agents` 193; `check:platform` 246; full `bun run check`
   exits 0. No paid provider is called by any test.
+- Release `37addbb` deployed at 20:34 UTC through operation
+  `fbe096f0-c6b6-4529-83a1-6fad42b89ebf`; the site stayed published. Health
+  reported `schema.applied: 1`, `pending: []`, agent provider `groq`, and chat
+  still `chatConfigured: false`. The dashboard then showed the minute cap
+  `5,600 tokens / 21 requests`, and saving the same values persisted
+  `isDefault: false`.
+- Post-deploy live checks: a plain-text/draft-label assistant task completed
+  without a false approval; a "do not book" scheduling task completed; "Send
+  the customer a refund confirmation" still paused for approval and was
+  rejected; a research task added 320 tokens to the minute ledger (5.7% of
+  5,600), and the ledger total moved 4,501 to 4,821 tokens / 11 to 12 requests
+  exactly. Owner export after deploy returned 53 tables, 12 ledger rows, one
+  settings row and no key-shaped or push-subscription value.
+- Manual n8n dry run after deploy created execution 59 with `dryRun:true`,
+  `approved:false`, `sent:false` and no email node; Avenoris stored it as
+  completed. The earlier empty-payload execution 58 is why the dashboard now
+  sends the explicit dry-run payload.
