@@ -864,3 +864,25 @@ real backend, real data, real execution, real control and real results.
   commit) and, only if data must be restored, import the verified SQL dump into
   a fresh database. That dump starts with `DROP TABLE` for every table, so it
   must never be imported over the live database.
+
+### 2026-12-12 — first-inquiry workflow connected
+
+- Release `610e292` deployed to production at 15:23 UTC. Health 200, schema
+  pending `[]`, `AI_PROVIDER=anthropic` unchanged and paid blocked, and the
+  template list now has seven entries including `first-inquiry`.
+- The active n8n workflow `vMVtsZ7Eb2PSuPN8` (credential `nO0wKBspcKLj6aLV`,
+  header `x-avenoris-token`) is mapped in Avenoris as
+  `ebfc12f9-1a23-4651-8ac0-d3939c13527c`, template `first-inquiry`, path
+  `avenoris-first-inquiry`, active. There is one workflow and one httpHeaderAuth
+  credential; no duplicate was created.
+- Avenoris triggered a signed dry run through
+  `POST /api/business/n8n/workflows/:id/run`: 202, then completed. The stored
+  n8n response is `{ok:true, approved:true, dryRun:true, sent:false,
+  delivery:"dry_run"}`. n8n execution 52 succeeded; its run data has no email
+  node execution, so no message was sent.
+- `remoteExecutionId` equals the Avenoris execution id because the template
+  echoes it; n8n's own id (52) is not stored. This is the known correlation gap.
+- No migration was needed. One workflow row and one test execution were the
+  only writes; the owner session, business, seven agents and the n8n connection
+  were checked after the deploy.
+- Test executions 43–52 remain in n8n; the API key cannot delete them.
