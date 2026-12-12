@@ -2628,9 +2628,9 @@ function renderComposioOwner(env) {
   const verified = businesses.reduce((sum, row) => sum + composioConnectionSummary(row.connections).verified, 0);
   const project = env.project || {};
   const reported = project.reported;
-  const hobby = project.limits?.hobby || {};
+  const free = project.limits?.free || {};
   const reportedCalls = Number(reported?.totals?.toolCalls || 0);
-  const remaining = Math.max(0, Number(hobby.toolCallsPerMonth || 0) - reportedCalls);
+  const remaining = Math.max(0, Number(free.toolCallsPerMonth || 0) - reportedCalls);
   return `
     ${pageHead('Agency / Connections', 'App connections', 'One private link per customer. Composio holds the provider tokens; Avenoris owns the tenant boundary, the read allowlist and the usage guard.', `<span class="head-meta">${env.configured ? 'Composio configured' : 'Not configured'}</span>`)}
     ${!env.configured ? notice('Composio is not configured. Add COMPOSIO_API_KEY as a Worker secret. No app connection can start until it is set.', 'warning', 'lock') : ''}
@@ -2661,14 +2661,14 @@ function renderComposioOwner(env) {
         <section class="panel">
           <div class="panel-head"><h2>Project usage</h2><span class="panel-meta">official API + local guard</span></div>
           <div class="panel-body">
-            <div class="composio-usage-head"><div><strong>${reported ? number(reportedCalls) : 'Not synced'}</strong><span>reported tool calls this month</span></div><div><strong>${number(project.local?.toolCalls || 0)}</strong><span>counted locally for the guard</span></div><div><strong>${reported ? number(remaining) : '—'}</strong><span>remaining on Hobby, if that is the plan</span></div></div>
-            <div class="composio-progress"><span style="width:${hobby.toolCallsPerMonth ? Math.min(100, Math.round((reportedCalls / hobby.toolCallsPerMonth) * 100)) : 0}%"></span></div>
+            <div class="composio-usage-head"><div><strong>${reported ? number(reportedCalls) : 'Not synced'}</strong><span>reported tool calls this month</span></div><div><strong>${number(project.local?.toolCalls || 0)}</strong><span>counted locally for the guard</span></div><div><strong>${reported ? number(remaining) : '—'}</strong><span>remaining on Free, if that is the plan</span></div></div>
+            <div class="composio-progress"><span style="width:${free.toolCallsPerMonth ? Math.min(100, Math.round((reportedCalls / free.toolCallsPerMonth) * 100)) : 0}%"></span></div>
             <div class="form-actions" style="margin-top:12px"><button class="button secondary small" type="button" data-composio-sync-usage>${icon('refresh')} Sync project usage</button><span class="panel-meta">${reported ? `read ${esc(relative(reported.fetchedAt))}` : 'no cache yet'} · ${esc(project.limits?.source || 'plan not exposed by the API')}</span></div>
             <div class="fact-list" style="margin-top:12px">
-              <div class="fact-row"><span>Configured plan</span><strong>${esc(project.limits?.plan || 'hobby')}</strong></div>
-              <div class="fact-row"><span>Hobby tool calls</span><strong>${number(hobby.toolCallsPerMonth || 0)} / month</strong></div>
-              <div class="fact-row"><span>Hobby managed-app calls</span><strong>${number(hobby.managedAppToolCallsPerMonth || 0)} / month</strong></div>
-              <div class="fact-row"><span>Hobby trigger events</span><strong>${number(hobby.triggerEventsPerMonth || 0)} / month</strong></div>
+              <div class="fact-row"><span>Configured plan</span><strong>${esc(project.limits?.plan || 'free')}</strong></div>
+              <div class="fact-row"><span>Free tool calls</span><strong>${number(free.toolCallsPerMonth || 0)} / month</strong></div>
+              <div class="fact-row"><span>Free managed-app calls</span><strong>${number(free.managedAppToolCallsPerMonth || 0)} / month, shared pool</strong></div>
+              <div class="fact-row"><span>Free trigger events</span><strong>${free.triggerEventsPerMonth ? `${number(free.triggerEventsPerMonth)} / month` : 'Not included'}</strong></div>
               <div class="fact-row"><span>Local trigger events</span><strong>${number(project.local?.triggerEvents || 0)} · not enabled</strong></div>
               <div class="fact-row"><span>Project guard</span><strong>${number(project.limits?.projectMonthlyToolLimit || 0)} calls / month</strong></div>
             </div>

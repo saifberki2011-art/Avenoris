@@ -24,14 +24,15 @@ const DEFAULT_TENANT_TOOL_LIMIT = 500;
 const DEFAULT_TENANT_FAILURE_LIMIT = 50;
 const DEFAULT_PROJECT_TOOL_LIMIT = 5_000;
 
-export const COMPOSIO_HOBBY_LIMITS = Object.freeze({
-  toolCallsPerMonth: 100_000,
-  managedAppToolCallsPerMonth: 20_000,
-  triggerEventsPerMonth: 50_000,
-  managedAppTriggerEventsPerMonth: 10_000,
-  connectedAccountsFreeOnManagedApps: 1_000,
+/* Official Free plan, checked 12 December 2026. One shared tool-call pool;
+   there is no separate managed-app allowance on the current Free page. */
+export const COMPOSIO_FREE_LIMITS = Object.freeze({
+  toolCallsPerMonth: 10_000,
+  managedAppToolCallsPerMonth: 10_000,
+  triggerEventsPerMonth: 0,
+  managedAppTriggerEventsPerMonth: 0,
+  connectedAccountsPerApp: 10,
   teamMembers: 3,
-  requestsPerMinute: 2_000,
 });
 
 export const COMPOSIO_APPS = Object.freeze([
@@ -1594,7 +1595,7 @@ export async function ownerComposioOverview({ platformStore, env }) {
       usage,
     });
   }
-  const plan = String(env?.COMPOSIO_PLAN || "hobby").toLowerCase();
+  const plan = String(env?.COMPOSIO_PLAN || "free").toLowerCase();
   return {
     configured: composioConfigured(env),
     encryptionConfigured: encryptionConfigured(env),
@@ -1607,7 +1608,7 @@ export async function ownerComposioOverview({ platformStore, env }) {
       limits: {
         plan,
         source: "configured assumption; the Composio API does not expose the plan",
-        hobby: COMPOSIO_HOBBY_LIMITS,
+        free: COMPOSIO_FREE_LIMITS,
         projectMonthlyToolLimit: projectLimit(env),
       },
     },

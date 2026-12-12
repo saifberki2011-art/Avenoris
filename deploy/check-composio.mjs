@@ -200,7 +200,7 @@ const env = {
   COMPOSIO_API_KEY: apiKey,
   COMPOSIO_BASE_URL: "https://composio.test/api/v3.1",
   COMPOSIO_PROJECT_MONTHLY_TOOL_LIMIT: "5000",
-  COMPOSIO_PLAN: "hobby",
+  COMPOSIO_PLAN: "free",
 };
 
 let cookie = "";
@@ -284,7 +284,7 @@ try {
   ok(owner.payload.catalog.length === 8, "all eight requested apps are in the catalog");
   ok(owner.payload.businesses.length === 2, "two isolated customer tenants are listed");
   ok(!owner.text.includes(apiKey), "the project API key is never returned");
-  ok(owner.payload.project.limits.hobby.toolCallsPerMonth === 100000, "the official Hobby limit is reported as an assumption");
+  ok(owner.payload.project.limits.free.toolCallsPerMonth === 10000, "the official Free limit is reported as an assumption");
 
   const linkA = await request(`/api/owner/composio/businesses/${state.businessA}/link`, {
     method: "POST",

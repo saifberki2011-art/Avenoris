@@ -179,22 +179,23 @@ redacted result. n8n needs no Composio key and no Composio dashboard access.
   usage by toolkit, failures, recent failed calls, plan limits and the local
   guard. It does not start an upgrade or a payment.
 - The Composio API does not report the project plan name. `COMPOSIO_PLAN` is a
-  configured label and defaults to `hobby`.
-- Official Hobby limits checked on 12 December 2026: 100,000 tool calls,
-  20,000 managed-app calls, 50,000 trigger calls, 2,000 requests/minute and
-  3 team members per month/project. Verify these in the Composio dashboard for
-  the actual project; they are not taken from the API.
+  configured label and defaults to `free`.
+- Official Free limits checked on 12 December 2026: 10,000 tool calls per month
+  in one shared pool, up to 3 team members, up to 10 connected accounts per app
+  and $2 of one-time credits. The current page lists no separate managed-app
+  call pool and no trigger-event allowance. Verify these in the Composio
+  dashboard for the actual project; they are not taken from the API.
 - Trigger events are not enabled in Avenoris. The dashboard shows a local count
   of zero and does not claim trigger usage from Composio.
-- Five customers at the default 500 calls each use 2,500 calls per month, well
-  below the 100,000 Hobby call limit. Connections, OAuth sign-ins and harmless
-  test reads also count at Composio. The exact Composio counting rules and
-  managed-app call use must be checked in the live project before a paid plan is
-  considered.
+- Five customers at the default 500 calls each use 2,500 calls per month, below
+  the 10,000 Free call limit and half of the 5,000 project guard. Connections,
+  OAuth sign-ins and harmless test reads also count at Composio. The exact
+  Composio counting rules must be checked in the live project before a paid plan
+  is considered.
 
 ## 8. Setup
 
-1. Create a Composio project on the free Hobby plan.
+1. Create a Composio project on the Free plan.
 2. Create an API key for that project. Do not paste it into chat, a file that is
    committed, or a browser setting.
 3. Put it in the Worker secret store as `COMPOSIO_API_KEY`. In Cloudflare this is
@@ -202,7 +203,7 @@ redacted result. n8n needs no Composio key and no Composio dashboard access.
    Secret**. The repository does not contain this value and will not deploy it.
 4. Optional settings: `COMPOSIO_BASE_URL` (default
    `https://backend.composio.dev/api/v3.1`), `COMPOSIO_PROJECT_MONTHLY_TOOL_LIMIT`
-   (default `5000`) and `COMPOSIO_PLAN` (default `hobby`).
+   (default `5000`) and `COMPOSIO_PLAN` (default `free`).
 5. Run the read-only live probe below. It creates no account and runs no tool.
 6. Open **App connections** as the platform owner. A customer row should show
    Composio configured. If it does not, the Worker secret is missing.

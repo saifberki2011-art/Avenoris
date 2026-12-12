@@ -1590,7 +1590,7 @@ Server-only variables:
 | `COMPOSIO_API_KEY` | for apps | server-side Composio project key; never in the browser |
 | `COMPOSIO_BASE_URL` | optional | defaults to the v3.1 API |
 | `COMPOSIO_PROJECT_MONTHLY_TOOL_LIMIT` | optional | local project guard, default 5000 |
-| `COMPOSIO_PLAN` | optional | displayed plan label, default `hobby` |
+| `COMPOSIO_PLAN` | optional | displayed plan label, default `free` |
 | `AVENORIS_AI_TOKEN` | legacy only | operator bearer gate |
 | `AVENORIS_LEGACY_AI_ENABLED` | legacy only | must be exactly `true` to enable tenant-less execution |
 
