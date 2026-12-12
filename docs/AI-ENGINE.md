@@ -12,10 +12,16 @@ endpoints are in [`PLATFORM-API.md`](./PLATFORM-API.md).
 ## Implemented
 
 - Central `AvenorisAIEngine` in `deploy/worker.js`.
-- Provider registry with Cloudflare Workers AI binding/REST, Groq, Gemini and
-  an OpenAI-compatible OmniRoute adapter. No local model is supported or
-  started.
+- Provider registry with Cloudflare Workers AI binding/REST, Groq, Gemini, a
+  keyless Pollinations adapter and an OpenAI-compatible OmniRoute adapter. No
+  local model is supported or started.
 - Per-provider server-side model allowlists and shared output/input limits.
+- With `AI_PROVIDER` unset, a fresh workspace starts on the keyless
+  Pollinations `openai-fast` model. It needs no key and sends no Authorization
+  header. An explicit `AI_PROVIDER` always wins. `AI_KEYLESS_FALLBACK=1` adds
+  the keyless provider after the configured providers without changing the
+  primary. A 402 from it is `AI_PROVIDER_RATE_LIMITED` (HTTP 429, not retried);
+  a 402 from any other provider is `AI_PROVIDER_PAYMENT_REQUIRED` (HTTP 402).
 - Provider selection from `AI_PROVIDER` plus an ordered
   `AI_FALLBACK_PROVIDERS` chain. A retryable failure (timeout, 429, 5xx,
   network) is retried on the same provider up to `AI_RETRY_PER_PROVIDER`, then

@@ -1235,15 +1235,28 @@ function unreachableMessage(error) {
 }
 
 function httpProviderError(status, providerId, detail = "") {
-  /* A free provider answers 402 when its next free slot is not ready yet. That
-     is a quota answer, not a bad request: retrying at once cannot help. */
-  if (status === 402) {
+  /* The keyless free provider answers 402 when its next free slot is not ready
+     yet. That is a quota answer, not a bad request: retrying at once cannot
+     help. Any other provider's 402 means payment or credit is required; it
+     must not be reported as a free-tier limit. */
+  if (status === 402 && providerId === "pollinations") {
     return new ProviderError(
       "AI_PROVIDER_RATE_LIMITED",
       detail
         ? `The free AI provider is at its limit. Try again later. Provider said: ${detail}`
         : "The free AI provider is at its limit. Try again later.",
       429,
+      false,
+      providerId,
+    );
+  }
+  if (status === 402) {
+    return new ProviderError(
+      "AI_PROVIDER_PAYMENT_REQUIRED",
+      detail
+        ? `The AI provider requires payment or more credit. Provider said: ${detail}`
+        : "The AI provider requires payment or more credit.",
+      402,
       false,
       providerId,
     );

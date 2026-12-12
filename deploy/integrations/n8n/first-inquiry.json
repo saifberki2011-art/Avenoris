@@ -136,7 +136,7 @@
     {
       "parameters": {},
       "id": "f1e2d3c4-0005-4a1b-9c01-inquiry00005",
-      "name": "No message sent (approval missing)",
+      "name": "No message sent (dry run or no approval)",
       "type": "n8n-nodes-base.noOp",
       "typeVersion": 1,
       "position": [700, 120]
@@ -154,7 +154,7 @@
     },
     {
       "parameters": {
-        "content": "## Delivery is off by default\n\nThe email node is disabled. Connect SMTP, then enable that node and set `deliveryEnabled` to true in **Normalise inquiry**. Until both are done, the response says `sent: false` and `delivery: disabled_in_template`.\n\nThe webhook requires the Header Auth credential with header `x-avenoris-token`. Only Avenoris should hold that value, and Avenoris sends `approved: true` only after an owner approval. Do not enable email for a caller-supplied address before that check exists.",
+        "content": "## Delivery is off by default\n\nThe email node is disabled. Connect SMTP, then enable that node and set `deliveryEnabled` to true in **Normalise inquiry**. Until then `sent` is always false; `delivery` explains why (`dry_run`, `no_approval` or `disabled_in_template`).\n\nThe webhook requires the Header Auth credential with header `x-avenoris-token`. Only Avenoris should hold that value, and Avenoris sends `approved: true` only after an owner approval. Do not enable email for a caller-supplied address before that check exists.",
         "height": 280,
         "width": 420,
         "color": 4
@@ -200,7 +200,7 @@
         ],
         [
           {
-            "node": "No message sent (approval missing)",
+            "node": "No message sent (dry run or no approval)",
             "type": "main",
             "index": 0
           }
@@ -218,7 +218,7 @@
         ]
       ]
     },
-    "No message sent (approval missing)": {
+    "No message sent (dry run or no approval)": {
       "main": [
         [
           {

@@ -117,6 +117,39 @@ assert(
   "the rate-limit message names the limit",
 );
 
+/* A 402 from a keyed provider is a payment answer, not a free-tier limit. */
+calls.length = 0;
+const paymentError = await (async () => {
+  const { runtime } = createProviderRuntime({
+    env: {
+      AI_PROVIDER: "groq",
+      GROQ_API_KEY: "test-key",
+      AI_RETRY_PER_PROVIDER: "0",
+    },
+    fetchImpl: async (url, init = {}) => {
+      calls.push({ url: String(url), init });
+      return new Response(
+        JSON.stringify({ error: { message: "Payment required." } }),
+        { status: 402, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  try {
+    await runtime.execute({ agent, prompt: "Draft a reply." });
+    return null;
+  } catch (error) {
+    return error;
+  }
+})();
+assert(paymentError?.code === "AI_PROVIDER_PAYMENT_REQUIRED", "a keyed 402 is a payment answer");
+assert(paymentError?.status === 402, "the payment answer keeps HTTP 402");
+assert(paymentError?.retryable === false, "a payment answer is not retried");
+assert(calls.length === 1, "a payment answer makes no retry");
+assert(
+  !paymentError?.message.toLowerCase().includes("free"),
+  "a keyed payment answer is not called a free-tier limit",
+);
+
 /* --------------------------------------------------------------- retry path */
 
 calls.length = 0;

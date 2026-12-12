@@ -16,7 +16,6 @@ function assert(condition, label, detail = "") {
   console.log(`ok ${passed} - ${label}`);
 }
 
-assert(files.length === N8N_TEMPLATES.length, "the template directory matches the runtime catalog");
 assert(
   files.length === N8N_TEMPLATES.length,
   `all ${N8N_TEMPLATES.length} n8n templates are present`,
