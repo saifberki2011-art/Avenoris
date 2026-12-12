@@ -1088,13 +1088,22 @@ is calendar-based.
   fragment then sessionStorage; with no key, Connect fails with the truthful
   "Composio is not configured" error and does not redirect. This is UI evidence,
   not a real connection test.
-- `bun run check:composio` passes 95 checks with a real Worker, real local D1,
+- The existing agent tool boundary now has eight fixed Composio read tools,
+  one per app, added to `TOOL_CATALOG` and the seven agent ceilings. The model
+  still runs on Groq Free; only the read action goes to Composio, through the
+  normal `tool_executions` permission and audit path. No arbitrary proxy exists.
+- `bun run check:composio` passes 110 checks with a real Worker, real local D1,
   real sessions and the Composio HTTP boundary mocked. It covers auth, two
   isolated customers, links and revocation, Gmail/Sheets/Slack flows, callback
-  replay and account mismatch, expiry, reconnect, cross-tenant denial, n8n
-  reads, idempotency, write denial, 429 retry and exhaustion, 500 failure,
-  usage sync, limits, redaction and tenant deletion.
-- Full `bun run check` exits 0 with 1,920 assertions across the existing suites
+  replay and account mismatch, expiry and revocation, reconnect and blocked
+  cleanup, cross-tenant denial, the seven-agent Gmail read, n8n reads,
+  idempotency, write denial, 429 retry and exhaustion, 500 failure, usage sync,
+  limits, service-token rotation/revocation, redaction and tenant deletion.
+- The raw callback state was found in `composio_link_states.callback_url` and is
+  now stripped before storage; only the hash is kept. Provider-token free text
+  (`ya29.`, `xoxb-`, JWT, GitHub and Google prefixes) is redacted too. The
+  owner-only execute route was removed; agents and n8n are the read paths.
+- Full `bun run check` exits 0 with 1,935 assertions across the existing suites
   plus Composio. No paid provider, real Composio account, OAuth screen or
   external tool call was used. `deploy/check-composio-live.mjs` is the read-only
   live probe; it skips without `COMPOSIO_API_KEY`.

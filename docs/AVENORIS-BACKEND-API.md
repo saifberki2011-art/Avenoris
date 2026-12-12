@@ -1523,9 +1523,7 @@ seven agents or the AI provider. The full setup and restrictions are in
 | Customer limits | `PUT /api/owner/composio/businesses/:id/limits` | platform owner + CSRF |
 | n8n token | `POST/DELETE /api/owner/composio/businesses/:id/service-token` | platform owner + CSRF |
 | Owner app control | `POST /api/owner/composio/businesses/:id/connections/:app/(check\|disconnect)` | platform owner + CSRF |
-| Owner read | `POST /api/owner/composio/businesses/:id/execute` | platform owner + CSRF |
 | Business view | `GET /api/business/integrations/composio` | business member |
-| Business read | `POST /api/business/integrations/composio/execute` | business owner + CSRF |
 | Business app control | `POST /api/business/integrations/composio/connections/:app/(check\|disconnect)` | business owner + CSRF |
 | Public page | `GET /api/public/composio` | `x-avenoris-apps` link token |
 | Public connect | `POST /api/public/composio/connections/:app/connect` | link token |
@@ -1536,7 +1534,8 @@ seven agents or the AI provider. The full setup and restrictions are in
 Only allowlisted read tools run. `idempotencyKey` is required for execute and is
 unique per tenant. A repeated key returns the stored result without a second
 provider call. The API key stays server-side; customer links and service tokens
-are stored only as hashes.
+are stored only as hashes. The seven agents can use fixed read tools through the
+existing `TOOL_CATALOG`; their AI provider is unchanged.
 
 ---
 

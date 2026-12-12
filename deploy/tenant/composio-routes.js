@@ -195,22 +195,6 @@ export async function handleOwnerComposioRequest({
       return json({ ok: true, connection });
     }
 
-    if (rest === "execute" && method === "POST") {
-      requireCsrf(request, context.session);
-      const body = await readJson(request, 16 * 1024);
-      const execution = await executeTool({
-        platformStore,
-        env,
-        businessId,
-        toolSlug: String(body.toolSlug || ""),
-        args: body.arguments && typeof body.arguments === "object" ? body.arguments : {},
-        idempotencyKey: String(body.idempotencyKey || ""),
-        actorType: "owner",
-        actorId: context.user.id,
-      });
-      return json({ ok: true, execution }, execution.status === "denied" ? 403 : 200);
-    }
-
     return null;
   } catch (error) {
     if (error instanceof TenantError) throw error;
@@ -253,21 +237,6 @@ export async function handleBusinessComposioRequest({
       throw new TenantError("FORBIDDEN", "Only the business owner can change an app connection.", 403);
     }
     requireCsrf(request, context.session);
-
-    if (path === "/api/business/integrations/composio/execute" && method === "POST") {
-      const body = await readJson(request, 16 * 1024);
-      const execution = await executeTool({
-        platformStore,
-        env,
-        businessId: membership.business_id,
-        toolSlug: String(body.toolSlug || ""),
-        args: body.arguments && typeof body.arguments === "object" ? body.arguments : {},
-        idempotencyKey: String(body.idempotencyKey || ""),
-        actorType: "owner",
-        actorId: context.user.id,
-      });
-      return json({ ok: true, execution });
-    }
 
     if (path === "/api/business/integrations/composio/service-token" && method === "POST") {
       return json(

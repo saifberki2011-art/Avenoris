@@ -34,9 +34,10 @@ Composio keeps the provider OAuth tokens. Avenoris stores only the Composio
 connected-account id, the app slug, status and test metadata. No provider access
 token or refresh token is written to D1.
 
-The seven existing agents stay on Groq Free. Agent execution never goes through
-Composio. n8n can call only the read actions below through a tenant service
-token.
+The seven existing agents stay on Groq Free. Their model execution never goes
+through Composio. They can opt into the same tenant-scoped read tools through
+the existing Avenoris tool boundary, and n8n can call only the read actions
+below through a tenant service token.
 
 ## 2. Supported apps
 
@@ -53,6 +54,14 @@ token.
 
 Only the named read tools and the extra read tools in `COMPOSIO_APPS` are
 allowed. A request for any other tool is refused before a Composio call.
+
+The agent tool boundary adds one read tool per app: `GMAIL_FETCH_EMAILS`,
+`GOOGLECALENDAR_EVENTS_LIST`, `GOOGLESHEETS_GET_SHEET_NAMES`,
+`OUTLOOK_LIST_MESSAGES`, `MICROSOFT_365_LIST_EVENTS`, `SLACK_LIST_ALL_CHANNELS`,
+`NOTION_SEARCH_NOTION_PAGE` and `HUBSPOT_SEARCH_CONTACTS_BY_CRITERIA`. Each is a
+fixed tool, not an arbitrary Composio proxy. The agent uses the existing
+`TOOL_CATALOG`, permission ceiling and `tool_executions` audit, then calls the
+Composio execution boundary with `actor_type = agent`.
 
 Google is optional. A customer can finish onboarding without Google. Google
 managed apps can require verification, admin consent or an approved OAuth app
@@ -119,9 +128,7 @@ header.
 | Owner | `DELETE /api/owner/composio/businesses/:id/service-token` | revoke the n8n token |
 | Owner | `POST /api/owner/composio/businesses/:id/connections/:app/check` | read status, optionally run the test read |
 | Owner | `POST /api/owner/composio/businesses/:id/connections/:app/disconnect` | remove the account |
-| Owner | `POST /api/owner/composio/businesses/:id/execute` | owner-run allowlisted read |
 | Business | `GET /api/business/integrations/composio` | this business's apps, health, usage |
-| Business | `POST /api/business/integrations/composio/execute` | allowlisted read for this business |
 | Business | `POST/DELETE /api/business/integrations/composio/service-token` | issue or revoke the n8n token |
 | Business | `POST /api/business/integrations/composio/connections/:app/check` | check or test an app |
 | Business | `POST /api/business/integrations/composio/connections/:app/disconnect` | disconnect an app |
@@ -217,13 +224,15 @@ prints counts and HTTP statuses, never the key.
 
 ## 9. Tests and evidence
 
-`bun run check:composio` uses a real Worker, real local D1, real sessions, real
-tenant lookups and the real routes. The Composio HTTP boundary is mocked. It
-proves auth, two isolated customers, link creation and revocation, Gmail and
-Sheets connection, callback state and account binding, expiry, disconnect and
-reconnect, cross-tenant denial, an n8n read, idempotency, a write denial, a
-single 429 retry, persistent 429, a 500 failure, usage sync, per-customer
-limits, redaction and cascade deletion. It does **not** prove that a real
+`bun run check:composio` has 110 checks and uses a real Worker, real local D1,
+real sessions, real tenant lookups and the real routes. The Composio HTTP
+boundary is mocked. It proves auth, two isolated customers, link creation and
+revocation, Gmail and Sheets connection, callback state and account binding,
+callback replay, expiry and revocation, disconnect and reconnect, blocked
+reconnect cleanup, cross-tenant denial, the seven-agent Gmail tool, an n8n read,
+idempotency, a write denial, a single 429 retry, persistent 429, a 500 failure,
+usage sync, per-customer limits, service-token rotation and revocation,
+redaction of raw provider tokens and cascade deletion. It does **not** prove that a real
 Composio account, a real OAuth app, a real provider consent screen or a real
 Gmail/Slack/Notion/HubSpot read works. Only the live probe and one real test
 connection can prove that.
@@ -232,6 +241,8 @@ connection can prove that.
 
 - No Composio account or API key is available here. No real connection exists.
 - No write action, approval flow, trigger or webhook from Composio is enabled.
+  Agents can read through the fixed tools above; they cannot send, create,
+  update or delete through Composio.
 - One account per app per tenant. A reconnect replaces the previous account.
 - The layer uses Composio-managed auth configs. A customer-specific OAuth app
   (own Google Cloud project, own Azure app) is not implemented.

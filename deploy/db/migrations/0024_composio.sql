@@ -132,7 +132,7 @@ CREATE TABLE IF NOT EXISTS composio_executions (
   tool_slug TEXT NOT NULL,
   risk TEXT NOT NULL DEFAULT 'read' CHECK (risk IN ('read', 'write')),
   actor_type TEXT NOT NULL DEFAULT 'owner'
-    CHECK (actor_type IN ('owner', 'customer', 'service')),
+    CHECK (actor_type IN ('owner', 'customer', 'service', 'agent')),
   actor_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   idempotency_key TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'running'

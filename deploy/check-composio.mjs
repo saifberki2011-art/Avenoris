@@ -8,6 +8,8 @@
  */
 import { MIGRATIONS } from "./tenant/migrations.generated.js";
 import { LocalD1 } from "./tenant/local-d1.mjs";
+import { PlatformStore } from "./tenant/platform-store.js";
+import { AGENT_TOOL_DEFAULTS, TOOL_CATALOG, runReadToolForAgent } from "./tenant/tools.js";
 
 const origin = "http://127.0.0.1:8798";
 const apiKey = "composio-test-key-not-a-real-secret";
@@ -35,6 +37,7 @@ const mock = {
   accountStatus: new Map(),
   toolMode: "ok",
   apiMode: "ok",
+  deleteMode: "ok",
   nextAccount: 1,
 };
 const seenResponses = [];
@@ -117,6 +120,7 @@ globalThis.fetch = async (input, init = {}) => {
     });
   }
   if (accountMatch && method === "DELETE") {
+    if (mock.deleteMode === "500") return jsonResponse({ error: { message: "delete failed" } }, 500);
     mock.deletes.push(accountMatch[1]);
     mock.accounts.delete(accountMatch[1]);
     return jsonResponse({ success: true });
@@ -134,7 +138,7 @@ globalThis.fetch = async (input, init = {}) => {
       return jsonResponse({ error: { message: "slow down" } }, 429, { "retry-after": "0" });
     }
     if (mock.toolMode === "500") {
-      return jsonResponse({ error: { message: "provider failed" } }, 500);
+      return jsonResponse({ error: { message: "provider failed xoxb-1234567890-secret" } }, 500);
     }
     if (toolMatch[1] === "GOOGLESHEETS_GET_SPREADSHEET_INFO" && !body.arguments?.spreadsheetId) {
       return jsonResponse({ successful: false, error: "spreadsheet_id is required", data: {} });
@@ -147,6 +151,7 @@ globalThis.fetch = async (input, init = {}) => {
         emailAddress: "customer@example.test",
         messagesTotal: 42,
         access_token: "must-not-be-stored",
+        raw: "ya29.a0AfSecretValueThatMustNotLeak",
         nested: { refresh_token: "must-not-be-stored", visible: "ok" },
       },
     });
@@ -264,6 +269,11 @@ try {
   db.prepare(
     "INSERT INTO business_memberships (id, business_id, user_id, role, permissions_json, status, created_at) VALUES (?, ?, ?, 'owner', '[]', 'active', ?)",
   ).bind(crypto.randomUUID(), state.businessA, ownerId, timestamps.now).run();
+  for (const key of ["assistant", "research", "sales", "operations", "developer", "support", "scheduling"]) {
+    db.prepare(
+      "INSERT INTO agents (id, business_id, agent_key, name, enabled, config_json, created_at) VALUES (?, ?, ?, ?, 1, '{}', ?)",
+    ).bind(crypto.randomUUID(), state.businessA, key, key, timestamps.now).run();
+  }
   db.prepare("UPDATE sessions SET active_business_id = ? WHERE user_id = ?").bind(state.businessA, ownerId).run();
 
   const unauthorisedOwner = await request("/api/owner/composio", { cookieOverride: "" });
@@ -318,6 +328,7 @@ try {
   ok(!JSON.stringify(lastLink.body).includes(apiKey), "the link request body carries no project key");
 
   const callbackUrl = new URL(lastLink.body.callback_url);
+  const rawCallbackState = callbackUrl.searchParams.get("state") || "";
   const accountId = pendingRow.connected_account_id;
   mock.accountStatus.set(accountId, "ACTIVE");
   const callback = await request(`${callbackUrl.pathname}${callbackUrl.search}&status=success&connected_account_id=${accountId}`, {
@@ -340,12 +351,29 @@ try {
   const storedExecution = await db.prepare("SELECT result_json FROM composio_executions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1").bind(state.businessA).first();
   ok(storedExecution.result_json.includes("[redacted]"), "provider tokens are redacted in stored tool output");
   ok(!storedExecution.result_json.includes("must-not-be-stored"), "the raw provider token is absent from D1");
+  ok(!storedExecution.result_json.includes("ya29."), "a raw Google access token in free text is redacted");
 
   const ownerAfterConnect = await request("/api/owner/composio");
   const rowA = ownerAfterConnect.payload.businesses.find((row) => row.business.id === state.businessA);
   const rowB = ownerAfterConnect.payload.businesses.find((row) => row.business.id === state.businessB);
   ok(rowA.connections.some((row) => row.toolkit === "gmail" && row.status === "verified"), "the owner sees the customer association and health");
   ok(!rowB.connections.some((row) => row.toolkit === "gmail"), "the owner view keeps customer B separate");
+
+  ok(Boolean(TOOL_CATALOG["composio.gmail"]), "the existing agent tool catalog includes a Composio read");
+  ok(AGENT_TOOL_DEFAULTS.research.includes("composio.gmail"), "a research agent can be offered the Gmail read");
+  const agentRead = JSON.parse(await runReadToolForAgent({
+    platformStore: new PlatformStore(db),
+    env,
+    businessId: state.businessA,
+    userId: ownerId,
+    agentKey: "research",
+    toolName: "composio.gmail",
+    input: { query: "from:customer@example.test" },
+  }));
+  ok(agentRead.toolkit === "gmail" && agentRead.result?.emailAddress === "customer@example.test", "the seven-agent tool boundary can run a customer-authorized Gmail read");
+  ok(!JSON.stringify(agentRead).includes("must-not-be-stored"), "the agent observation contains no provider token");
+  const agentExecution = await db.prepare("SELECT actor_type, status FROM composio_executions WHERE business_id = ? AND actor_type = 'agent' ORDER BY created_at DESC LIMIT 1").bind(state.businessA).first();
+  ok(agentExecution?.status === "completed", "the agent read is stored in the Composio execution log");
 
   const disconnect = await request(`/api/owner/composio/businesses/${state.businessA}/connections/gmail/disconnect`, {
     method: "POST",
@@ -378,6 +406,12 @@ try {
     body: {},
   });
   ok(expired.response.status === 200 && expired.payload.connection.status === "expired", "an expired provider connection is shown truthfully");
+  mock.accountStatus.set(secondAccount, "REVOKED");
+  const revoked = await request(`/api/owner/composio/businesses/${state.businessA}/connections/gmail/check`, {
+    method: "POST",
+    body: {},
+  });
+  ok(revoked.payload.connection.status === "revoked", "a revoked provider connection is shown truthfully");
   mock.accountStatus.set(secondAccount, "ACTIVE");
   const restored = await request(`/api/owner/composio/businesses/${state.businessA}/connections/gmail/check`, {
     method: "POST",
@@ -399,6 +433,17 @@ try {
   const slackRow = await db.prepare("SELECT status, status_reason FROM composio_connections WHERE business_id = ? AND toolkit_slug = 'slack'").bind(state.businessA).first();
   ok(slackRow.status === "failed" && slackRow.status_reason.includes("did not match"), "the mismatched connection is marked failed with a clear reason");
   ok(slackAccount !== secondAccount, "the callback cannot replace an account from another flow");
+  mock.deleteMode = "500";
+  const blockedReconnect = await request("/api/public/composio/connections/slack/connect", {
+    method: "POST",
+    body: {},
+    token: tokenA,
+    cookieOverride: "",
+  });
+  ok(blockedReconnect.response.status === 502 && blockedReconnect.payload.error.code === "COMPOSIO_RECONNECT_CLEANUP_FAILED", "a reconnect stops when the old provider account cannot be removed");
+  const blockedSlack = await db.prepare("SELECT status, connected_account_id FROM composio_connections WHERE business_id = ? AND toolkit_slug = 'slack'").bind(state.businessA).first();
+  ok(blockedSlack.status === "failed" && blockedSlack.connected_account_id === slackAccount, "the old account stays visible for retry instead of being forgotten");
+  mock.deleteMode = "ok";
 
   const sheetsConnect = await request("/api/public/composio/connections/googlesheets/connect", {
     method: "POST",
@@ -433,7 +478,7 @@ try {
     body: {},
   });
   ok(service.response.status === 201 && service.payload.token.token.length > 20, "the owner can issue one n8n service token");
-  const serviceToken = service.payload.token.token;
+  let serviceToken = service.payload.token.token;
   ok(seenResponses[serviceResponseStart].includes(serviceToken), "the new service token is returned exactly once");
   ok(!seenResponses.slice(serviceResponseStart + 1).join("\n").includes(serviceToken), "later responses do not repeat the service token");
   const beforeToolCalls = mock.toolCalls.length;
@@ -500,9 +545,26 @@ try {
   });
   ok(failed.response.status === 502, "a failed provider call returns a safe upstream error");
   ok(!failed.text.includes(apiKey), "the failed response contains no project key");
+  ok(!failed.text.includes("xoxb-1234567890-secret"), "a raw Slack token in a provider error is redacted");
   const failedRow = await db.prepare("SELECT status, error_message FROM composio_executions WHERE business_id = ? AND idempotency_key = 'n8n-read-fail-0001'").bind(state.businessA).first();
   ok(failedRow.status === "failed" && !String(failedRow.error_message).includes(apiKey), "the failure is stored without a secret");
+  ok(!String(failedRow.error_message).includes("xoxb-1234567890-secret"), "a provider token in a stored error is redacted");
   mock.toolMode = "ok";
+
+  const oldServiceToken = serviceToken;
+  const rotated = await request(`/api/owner/composio/businesses/${state.businessA}/service-token`, {
+    method: "POST",
+    body: {},
+  });
+  serviceToken = rotated.payload.token.token;
+  ok(rotated.response.status === 201 && serviceToken !== oldServiceToken, "the owner can rotate the n8n service token");
+  const oldTokenRun = await request(`/api/public/composio/execute/${state.businessA}`, {
+    method: "POST",
+    body: { toolSlug: "GMAIL_GET_PROFILE", arguments: {}, idempotencyKey: "n8n-old-token-0001" },
+    serviceToken: oldServiceToken,
+    cookieOverride: "",
+  });
+  ok(oldTokenRun.response.status === 401, "the previous n8n token stops working after rotation");
 
   const sync = await request("/api/owner/composio/usage", { method: "POST", body: {} });
   ok(sync.response.status === 200 && sync.payload.usage.totals.toolCalls === 142, "the official project usage is read");
@@ -531,6 +593,14 @@ try {
   });
   ok(limitCheck.payload.connection.status === "verified", "a usage guard does not mark a healthy connection failed");
   ok(limitCheck.payload.connection.lastTestDetail.includes("monthly"), "the check explains that the monthly limit blocked the test");
+  await request(`/api/owner/composio/businesses/${state.businessA}/service-token`, { method: "DELETE", body: {} });
+  const revokedTokenRun = await request(`/api/public/composio/execute/${state.businessA}`, {
+    method: "POST",
+    body: { toolSlug: "GMAIL_GET_PROFILE", arguments: {}, idempotencyKey: "n8n-revoked-token-0001" },
+    serviceToken,
+    cookieOverride: "",
+  });
+  ok(revokedTokenRun.response.status === 401, "a revoked n8n token cannot execute");
 
   const businessView = await request("/api/business/integrations/composio");
   ok(businessView.response.status === 200 && businessView.payload.business.name === "Acme Roofing", "the business dashboard reads only its own app view");
@@ -577,6 +647,7 @@ try {
   ok(!storedData.includes(apiKey), "the project API key is not stored in any Composio table");
   ok(!storedData.includes(serviceToken), "the n8n service token is stored only as a hash");
   ok(!storedData.includes(tokenA) && !storedData.includes(newTokenA), "customer link tokens are stored only as hashes");
+  ok(Boolean(rawCallbackState) && !storedData.includes(rawCallbackState), "the raw OAuth callback state is not stored");
 
   db.prepare("DELETE FROM businesses WHERE id = ?").bind(state.businessB).run();
   const bConnections = await db.prepare("SELECT COUNT(*) AS count FROM composio_connections WHERE business_id = ?").bind(state.businessB).first();

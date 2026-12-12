@@ -6,7 +6,7 @@ const LINK_KEY = 'avenoris.composio.link.v1';
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{20,128}$/;
 
 const el = (id) => document.getElementById(id);
-const state = { token: '', payload: null, notice: null, busy: false };
+const state = { token: '', payload: null, notice: null, busy: false, loadError: '' };
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -124,7 +124,7 @@ function appRow(app) {
   const status = connection?.status || 'not_connected';
   const meta = statusMeta(status);
   const hasAccount = Boolean(connection?.accountConfigured);
-  const canConnect = !['active', 'verified'].includes(status);
+  const canConnect = state.payload?.configured !== false && !['active', 'verified'].includes(status);
   const connectLabel = status === 'not_connected' || status === 'disconnected'
     ? `Connect ${app.name}`
     : status === 'pending'
@@ -139,10 +139,14 @@ function appRow(app) {
       <div class="app-status"><span class="status-dot ${meta.tone}"></span><span>${escapeHtml(meta.label)}</span>${connection?.lastCheckedAt ? `<small>${escapeHtml(relative(connection.lastCheckedAt))}</small>` : ''}</div>
       ${connection?.label ? `<small class="app-note">${escapeHtml(connection.label)}</small>` : ''}
       ${connection?.lastTestDetail ? `<small class="app-note">${escapeHtml(connection.lastTestDetail)}</small>` : ''}
-      ${connection?.statusReason && connection.status !== 'failed' ? `<small class="app-note">${escapeHtml(connection.statusReason)}</small>` : ''}
+      ${connection?.statusReason ? `<small class="app-note">${escapeHtml(connection.statusReason)}</small>` : ''}
       <small class="app-note">${escapeHtml(app.note || '')}</small>
       <div class="app-actions">
-        ${canConnect ? `<button class="button primary small" type="button" data-connect="${escapeHtml(app.id)}">${escapeHtml(connectLabel)}</button>` : `<button class="button secondary small" type="button" data-check="${escapeHtml(app.id)}">${escapeHtml(checkLabel)}</button>`}
+        ${state.payload?.configured === false
+          ? '<button class="button small" type="button" disabled>Connections are not configured</button>'
+          : canConnect
+            ? `<button class="button primary small" type="button" data-connect="${escapeHtml(app.id)}">${escapeHtml(connectLabel)}</button>`
+            : `<button class="button secondary small" type="button" data-check="${escapeHtml(app.id)}">${escapeHtml(checkLabel)}</button>`}
         ${hasAccount && status !== 'disconnected' ? `<button class="button ghost small" type="button" data-disconnect="${escapeHtml(app.id)}">Disconnect</button>` : ''}
         ${app.requiresTestInput && hasAccount && ['active', 'verified'].includes(status) ? `<label class="app-test-input"><span>${escapeHtml(app.requiresTestInput)}</span><input data-test-input="${escapeHtml(app.id)}" autocomplete="off" placeholder="Sheet id"></label>` : ''}
       </div>
@@ -163,7 +167,14 @@ function render() {
   }
   const payload = state.payload;
   if (!payload) {
-    el('content').innerHTML = `<section class="empty-panel"><p class="kicker">Reading the private link</p><h2>Opening your app list</h2><p class="muted">The link is checked against one customer. No other company is loaded.</p></section>`;
+    el('content').innerHTML = state.loadError
+      ? `<section class="empty-panel">
+          <p class="kicker">The app page could not load</p>
+          <h2>Nothing was changed.</h2>
+          <p class="muted">${escapeHtml(state.loadError)}</p>
+          <button class="button primary wide" type="button" data-retry>Try again</button>
+        </section>`
+      : `<section class="empty-panel"><p class="kicker">Reading the private link</p><h2>Opening your app list</h2><p class="muted">The link is checked against one customer. No other company is loaded.</p></section>`;
     return;
   }
   const connections = payload.connections || [];
@@ -182,15 +193,21 @@ async function load() {
   if (!state.token) { render(); return; }
   try {
     state.payload = await api('/api/public/composio');
+    state.loadError = '';
+    if (state.payload?.configured === false) {
+      showNotice('App connections are not configured yet. Ask your Avenoris contact to finish the server setup.', 'bad');
+    }
     render();
   } catch (error) {
     state.payload = null;
     if ([401, 410].includes(error.status)) {
+      state.loadError = '';
       showNotice(error.message, 'bad');
       render();
       return;
     }
-    showNotice(error.message || 'The app page could not be loaded.', 'bad');
+    state.loadError = error.message || 'The app page could not be loaded. No connection was changed.';
+    showNotice(state.loadError, 'bad');
     render();
   }
 }
@@ -246,6 +263,7 @@ document.addEventListener('click', (event) => {
   const disconnectButton = target.closest('[data-disconnect]');
   if (disconnectButton) { event.preventDefault(); disconnect(disconnectButton.dataset.disconnect); return; }
   if (target.closest('[data-reload]')) { event.preventDefault(); window.location.reload(); }
+  if (target.closest('[data-retry]')) { event.preventDefault(); state.loadError = ''; render(); load(); }
 });
 
 el('refresh-button')?.addEventListener('click', load);

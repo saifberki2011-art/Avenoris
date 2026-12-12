@@ -9,7 +9,7 @@
    Only read-only tools in the allowlist below can run. There is no generic
    proxy endpoint and no arbitrary tool slug accepted from a caller. */
 
-import { randomToken, sha256, TenantError } from "./auth.js";
+import { randomToken, sha256 } from "./auth.js";
 import { encryptionConfigured } from "./crypto.js";
 
 const API_VERSION = "v3.1";
@@ -47,7 +47,7 @@ export const COMPOSIO_APPS = Object.freeze([
     ],
     testTool: "GMAIL_GET_PROFILE",
     testArguments: {},
-    readTools: ["GMAIL_GET_PROFILE"],
+    readTools: ["GMAIL_GET_PROFILE", "GMAIL_FETCH_EMAILS"],
     optional: false,
     google: true,
     note: "Google OAuth stays optional. The customer can finish onboarding without it.",
@@ -97,7 +97,7 @@ export const COMPOSIO_APPS = Object.freeze([
     scopes: ["User.Read", "Mail.Read"],
     testTool: "OUTLOOK_GET_PROFILE",
     testArguments: {},
-    readTools: ["OUTLOOK_GET_PROFILE"],
+    readTools: ["OUTLOOK_GET_PROFILE", "OUTLOOK_LIST_MESSAGES"],
     optional: false,
     google: false,
     note: "Microsoft tenants can require administrator consent. Avenoris reports that result; it does not bypass it.",
@@ -111,7 +111,7 @@ export const COMPOSIO_APPS = Object.freeze([
     scopes: ["User.Read", "Calendars.Read"],
     testTool: "MICROSOFT_365_LIST_CALENDARS",
     testArguments: {},
-    readTools: ["MICROSOFT_365_LIST_CALENDARS"],
+    readTools: ["MICROSOFT_365_LIST_CALENDARS", "MICROSOFT_365_LIST_EVENTS"],
     optional: false,
     google: false,
     note: "Microsoft 365 may need admin consent in managed tenants.",
@@ -121,11 +121,11 @@ export const COMPOSIO_APPS = Object.freeze([
     name: "Slack",
     category: "Messaging",
     mark: "SL",
-    description: "Verify the workspace identity and read channel metadata.",
+    description: "Read channels visible to the connected Slack user. No message is sent.",
     scopes: ["channels:read", "users:read", "team:read"],
     testTool: "SLACK_TEST_AUTH",
     testArguments: {},
-    readTools: ["SLACK_TEST_AUTH"],
+    readTools: ["SLACK_TEST_AUTH", "SLACK_LIST_ALL_CHANNELS"],
     optional: false,
     google: false,
     note: "A workspace owner may need to approve the app installation.",
@@ -153,7 +153,7 @@ export const COMPOSIO_APPS = Object.freeze([
     scopes: ["oauth", "crm.objects.contacts.read", "crm.objects.companies.read"],
     testTool: "HUBSPOT_WHO_AM_I",
     testArguments: {},
-    readTools: ["HUBSPOT_WHO_AM_I", "HUBSPOT_LIST_CONTACTS"],
+    readTools: ["HUBSPOT_WHO_AM_I", "HUBSPOT_LIST_CONTACTS", "HUBSPOT_SEARCH_CONTACTS_BY_CRITERIA"],
     optional: false,
     google: false,
     note: "The connected HubSpot user needs read access to the CRM objects.",
@@ -210,11 +210,20 @@ function parseJson(value, fallback) {
   }
 }
 
-function cleanText(value, max = 300) {
+function redactSecrets(value) {
   return String(value ?? "")
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
     .replace(/\b(?:ak|sk|pk)_[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "[redacted]")
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{8,}\b/g, "[redacted]")
+    .replace(/\bya29\.[A-Za-z0-9_-]{8,}/g, "[redacted]")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]");
+}
+
+function cleanText(value, max = 300) {
+  return redactSecrets(value)
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, max);
@@ -224,9 +233,7 @@ function sanitizeValue(value, depth = 0) {
   if (depth > 6) return "[truncated]";
   if (value === null || value === undefined) return value;
   if (typeof value === "string") {
-    const stripped = value
-      .replace(/\b(?:ak|sk|pk)_[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
-      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]");
+    const stripped = redactSecrets(value);
     return stripped.length > 4000 ? `${stripped.slice(0, 4000)}…` : stripped;
   }
   if (typeof value === "number" || typeof value === "boolean") return value;
@@ -690,6 +697,13 @@ export async function executeTool({
   }
   const previous = await existingExecution(platformStore, businessId, idempotencyKey);
   if (previous) {
+    if (previous.status === "running") {
+      throw new ComposioError(
+        "COMPOSIO_EXECUTION_IN_PROGRESS",
+        "An execution with this idempotency key is still running. Wait before retrying.",
+        409,
+      );
+    }
     return { ...viewExecution(previous), duplicate: true };
   }
   const connection = await platformStore.first(
@@ -1009,6 +1023,11 @@ export async function connectComposioApp({
     } catch (error) {
       if (!(error instanceof ComposioError && error.detail?.upstreamStatus === 404)) {
         await addEvent(platformStore, businessId, "connect.cleanup_failed", `${app.name} old account was not removed.`);
+        throw new ComposioError(
+          "COMPOSIO_RECONNECT_CLEANUP_FAILED",
+          `The old ${app.name} account could not be removed at Composio. Reconnect was stopped so the old grant is not left behind.`,
+          502,
+        );
       }
     }
   }
@@ -1078,7 +1097,8 @@ export async function connectComposioApp({
     app.toolkit,
     connectionId,
     connectedAccountId,
-    callbackUrl,
+    /* Never persist the raw state. Only the hash is needed for the callback. */
+    callbackUrl.split("?")[0],
     expiresAt,
     now,
   );
@@ -1666,18 +1686,6 @@ export function composioErrorView(error) {
   };
 }
 
-export function composioPublicCatalog(env) {
-  return catalogView(env);
-}
-
-export function appForToolkit(toolkit) {
-  return appFor(toolkit);
-}
-
-export function toolIsReadOnly(toolSlug) {
-  return Boolean(appForTool(toolSlug));
-}
-
 export function usageLimitsView(limits, usage) {
   const used = Number(usage?.toolCalls || 0);
   return {
@@ -1686,11 +1694,4 @@ export function usageLimitsView(limits, usage) {
     remaining: Math.max(0, limits.monthlyToolLimit - used),
     percent: limits.monthlyToolLimit ? Math.min(100, Math.round((used / limits.monthlyToolLimit) * 100)) : 0,
   };
-}
-
-export function composioTenantError(error) {
-  if (error instanceof ComposioError) {
-    return new TenantError(error.code, error.message, error.status);
-  }
-  return error;
 }
