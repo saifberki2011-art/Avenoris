@@ -41,6 +41,25 @@ function setOf(values) {
 }
 
 export const PROVIDER_CATALOG = Object.freeze({
+  /* A keyless free text provider. It is the only provider that needs no
+     account, so a fresh workspace can run one real AI call before the owner
+     has created any key. Its public limits are strict: one request at a time
+     and about 100 replies a day per IP. It is a starting point, not a bulk
+     engine. */
+  pollinations: {
+    id: "pollinations",
+    label: "Pollinations (free, no key)",
+    kind: "openai-compatible",
+    keyless: true,
+    defaultModel: "openai-fast",
+    models: setOf(["openai-fast"]),
+    credentials: [],
+    billing: "free",
+    freeTier:
+      "One free text model with no signup. The provider allows one request at a time, about 100 replies a day per IP, and best-effort capacity. Use a free keyed provider for regular work.",
+    docsUrl: "https://github.com/pollinations/pollinations/blob/master/APIDOCS.md",
+    endpoint: () => "https://text.pollinations.ai/openai",
+  },
   "cloudflare-workers-ai": {
     id: "cloudflare-workers-ai",
     label: "Cloudflare Workers AI",
@@ -210,6 +229,11 @@ function isSecureProviderBase(value) {
 }
 
 function credentialState(provider, env) {
+  if (provider.id === "pollinations") {
+    /* No credential exists. The provider is anonymous and rate-limited per
+       IP. Readiness is a property of the provider, not of a stored key. */
+    return { ready: true, source: "keyless" };
+  }
   if (provider.id === "cloudflare-workers-ai") {
     const binding = env?.AI && typeof env.AI.run === "function";
     const accountId = readString(env, "CLOUDFLARE_ACCOUNT_ID");
@@ -353,7 +377,10 @@ function paidAllowed(allowPaid) {
 }
 
 export function resolveProviderChain(env = {}, options = {}) {
-  const requested = readString(env, "AI_PROVIDER") || "cloudflare-workers-ai";
+  /* With no explicit choice the workspace starts on the keyless free provider,
+     so a new install can run one real AI call before any key is created. An
+     explicit AI_PROVIDER always wins. */
+  const requested = readString(env, "AI_PROVIDER") || "pollinations";
   const fallbacks = readList(env, "AI_FALLBACK_PROVIDERS").filter((id) => id !== requested);
   const allowPaid = paidAllowed(options.allowPaid);
   /* Agent activation is an explicit opt-in for every provider, not only
@@ -371,6 +398,15 @@ export function resolveProviderChain(env = {}, options = {}) {
   for (const id of fallbacks) {
     const provider = PROVIDER_CATALOG[id];
     if (provider) chain.push(resolveEntry(provider, env, false));
+  }
+  /* An explicit switch appends the keyless free provider after every
+     configured provider. It is opt-in so an operator who configured a paid
+     provider is never moved to another provider silently. */
+  const keylessRequested = ["1", "true", "yes", "on"].includes(
+    readString(env, "AI_KEYLESS_FALLBACK").toLowerCase(),
+  );
+  if (keylessRequested && !chain.some((entry) => entry.id === "pollinations")) {
+    chain.push(resolveEntry(PROVIDER_CATALOG.pollinations, env, false));
   }
   const marked = chain.map((entry) => ({
     ...entry,
@@ -395,6 +431,7 @@ export function resolveProviderChain(env = {}, options = {}) {
     paidAllowed: allowPaid,
     paidApprovalRequired,
     blockedProviders: marked.filter((entry) => entry.paidBlocked).map((entry) => entry.id),
+    keylessFallback: keylessRequested,
     unknownProvider: !primaryProvider,
     timeoutMs: readNumber(env, "AI_TIMEOUT_MS", AI_LIMITS.timeoutMs, {
       min: 3000,
@@ -431,6 +468,8 @@ export function providerRuntimeStatus(env = {}) {
       model: entry.model,
       missing: entry.missing,
       freeTier: entry.freeTier,
+      billing: entry.billing,
+      keyless: Boolean(PROVIDER_CATALOG[entry.id]?.keyless),
       pricing: entry.pricing,
     })),
     fallbackActive: resolved.fallbackActive,
@@ -522,10 +561,11 @@ function raceWithAbort(promise, signal) {
 }
 
 export class OpenAICompatibleProvider {
-  constructor({ endpoint, apiKey, providerId = "openai-compatible", fetchImpl = fetch }) {
+  constructor({ endpoint, apiKey, providerId = "openai-compatible", fetchImpl = fetch, sendAuth = true }) {
     this.endpoint = endpoint;
     this.apiKey = apiKey;
     this.providerId = providerId;
+    this.sendAuth = sendAuth && Boolean(apiKey);
     this.fetchImpl = (url, init) => fetchImpl(url, init);
   }
 
@@ -558,7 +598,7 @@ export class OpenAICompatibleProvider {
       response = await this.fetchImpl(this.endpoint, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${this.apiKey}`,
+          ...(this.sendAuth ? { authorization: `Bearer ${this.apiKey}` } : {}),
           "content-type": "application/json",
           accept: "application/json",
         },
@@ -1195,6 +1235,19 @@ function unreachableMessage(error) {
 }
 
 function httpProviderError(status, providerId, detail = "") {
+  /* A free provider answers 402 when its next free slot is not ready yet. That
+     is a quota answer, not a bad request: retrying at once cannot help. */
+  if (status === 402) {
+    return new ProviderError(
+      "AI_PROVIDER_RATE_LIMITED",
+      detail
+        ? `The free AI provider is at its limit. Try again later. Provider said: ${detail}`
+        : "The free AI provider is at its limit. Try again later.",
+      429,
+      false,
+      providerId,
+    );
+  }
   const retryable = status === 429 || status >= 500;
   const code =
     status === 401 || status === 403
@@ -1238,6 +1291,15 @@ function validatedResult(output, payload, providerId) {
 
 export function createAdapter(entry, env, fetchImpl = fetch) {
   const credentials = entry.credentials || {};
+  if (entry.id === "pollinations") {
+    return new OpenAICompatibleProvider({
+      endpoint: PROVIDER_CATALOG.pollinations.endpoint(),
+      apiKey: "",
+      providerId: entry.id,
+      fetchImpl,
+      sendAuth: false,
+    });
+  }
   if (entry.id === "cloudflare-workers-ai") {
     if (credentials.source === "binding") {
       return new CloudflareWorkersAIBindingProvider({

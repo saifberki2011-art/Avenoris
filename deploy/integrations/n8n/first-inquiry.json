@@ -1,0 +1,241 @@
+{
+  "name": "Avenoris · First inquiry reply",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "avenoris-first-inquiry",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "f1e2d3c4-0001-4a1b-9c01-inquiry00001",
+      "name": "Avenoris inquiry webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "webhookId": "avenoris-first-inquiry"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "n1",
+              "name": "executionId",
+              "value": "={{ $json.body.executionId }}",
+              "type": "string"
+            },
+            {
+              "id": "n2",
+              "name": "approved",
+              "value": "={{ $json.body.payload.approved === true }}",
+              "type": "boolean"
+            },
+            {
+              "id": "n3",
+              "name": "dryRun",
+              "value": "={{ $json.body.payload.dryRun === true }}",
+              "type": "boolean"
+            },
+            {
+              "id": "n4",
+              "name": "to",
+              "value": "={{ $json.body.payload.to }}",
+              "type": "string"
+            },
+            {
+              "id": "n5",
+              "name": "subject",
+              "value": "={{ $json.body.payload.subject }}",
+              "type": "string"
+            },
+            {
+              "id": "n6",
+              "name": "text",
+              "value": "={{ $json.body.payload.text }}",
+              "type": "string"
+            },
+            {
+              "id": "n7",
+              "name": "inquiry",
+              "value": "={{ $json.body.payload.inquiry }}",
+              "type": "string"
+            },
+            {
+              "id": "n8",
+              "name": "deliveryEnabled",
+              "value": false,
+              "type": "boolean"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "f1e2d3c4-0002-4a1b-9c01-inquiry00002",
+      "name": "Normalise inquiry",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.approved }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "c2",
+              "leftValue": "={{ $json.dryRun }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f1e2d3c4-0003-4a1b-9c01-inquiry00003",
+      "name": "Approved and not a drill",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [460, 0]
+    },
+    {
+      "parameters": {
+        "fromEmail": "REPLACE_WITH_VERIFIED_SENDER",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "text": "={{ $json.text }}",
+        "options": {}
+      },
+      "id": "f1e2d3c4-0004-4a1b-9c01-inquiry00004",
+      "name": "Send reply (connect SMTP, then enable)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [700, -120],
+      "disabled": true
+    },
+    {
+      "parameters": {},
+      "id": "f1e2d3c4-0005-4a1b-9c01-inquiry00005",
+      "name": "No message sent (approval missing)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [700, 120]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"ok\": true, \"executionId\": $json.executionId, \"approved\": $json.approved, \"dryRun\": $json.dryRun, \"sent\": $json.approved === true && $json.deliveryEnabled === true && $json.dryRun === false && $('Send reply (connect SMTP, then enable)').isExecuted === true, \"delivery\": $json.approved !== true ? 'no_approval' : $json.dryRun === true ? 'dry_run' : $json.deliveryEnabled !== true ? 'disabled_in_template' : $('Send reply (connect SMTP, then enable)').isExecuted === true ? 'handed_to_email_node' : 'not_sent' } }}"
+      },
+      "id": "f1e2d3c4-0006-4a1b-9c01-inquiry00006",
+      "name": "Acknowledge",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [960, 0]
+    },
+    {
+      "parameters": {
+        "content": "## Delivery is off by default\n\nThe email node is disabled. Connect SMTP, then enable that node and set `deliveryEnabled` to true in **Normalise inquiry**. Until both are done, the response says `sent: false` and `delivery: disabled_in_template`.\n\nThe webhook requires the Header Auth credential with header `x-avenoris-token`. Only Avenoris should hold that value, and Avenoris sends `approved: true` only after an owner approval. Do not enable email for a caller-supplied address before that check exists.",
+        "height": 280,
+        "width": 420,
+        "color": 4
+      },
+      "id": "f1e2d3c4-0007-4a1b-9c01-inquiry00007",
+      "name": "Read me: delivery is off",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-40, 260]
+    }
+  ],
+  "connections": {
+    "Avenoris inquiry webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalise inquiry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalise inquiry": {
+      "main": [
+        [
+          {
+            "node": "Approved and not a drill",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved and not a drill": {
+      "main": [
+        [
+          {
+            "node": "Send reply (connect SMTP, then enable)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No message sent (approval missing)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send reply (connect SMTP, then enable)": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No message sent (approval missing)": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": ["avenoris"]
+}

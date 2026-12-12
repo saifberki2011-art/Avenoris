@@ -306,8 +306,8 @@ assert(priced.costMicros === 1000, "configured rates produce a micro-dollar cost
 const noPrice = estimateCostMicros({ inputTokens: 10, outputTokens: 10 }, { inputPerMTokens: null, outputPerMTokens: null });
 assert(noPrice.costMicros === null, "missing rates produce an unknown cost, never a fake one");
 
-const unconfigured = resolveProviderChain({});
-assert(unconfigured.configured === false, "no credentials means no usable provider");
+const unconfigured = resolveProviderChain({ AI_PROVIDER: "groq" });
+assert(unconfigured.configured === false, "a chosen provider without credentials is not usable");
 const badModelChain = resolveProviderChain({ ...env, AI_MODEL: "not-a-model" });
 assert(badModelChain.primary.modelAllowed === false, "an allowlist violation is rejected");
 

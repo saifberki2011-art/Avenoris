@@ -33,6 +33,7 @@ const env = {
   DB: d1,
   APP_ORIGIN: appOrigin,
   EXECUTION_MODE: "inline",
+  AI_PROVIDER: "cloudflare-workers-ai",
   CLOUDFLARE_ACCOUNT_ID: "fake-account",
   CLOUDFLARE_AI_TOKEN: "fake-provider-token",
   INTEGRATION_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),

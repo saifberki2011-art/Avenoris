@@ -30,6 +30,14 @@ export class N8nError extends Error {
 
 export const N8N_TEMPLATES = Object.freeze([
   {
+    key: "first-inquiry",
+    name: "First inquiry reply",
+    webhookPath: "avenoris-first-inquiry",
+    description:
+      "Takes an approved draft reply for a new inquiry. Sends nothing until the send node is connected and enabled, and refuses any payload without approval.",
+    events: ["inquiry.received"],
+  },
+  {
     key: "email-automation",
     name: "Email automation",
     webhookPath: "avenoris-email-automation",

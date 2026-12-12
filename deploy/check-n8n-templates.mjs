@@ -17,7 +17,10 @@ function assert(condition, label, detail = "") {
 }
 
 assert(files.length === N8N_TEMPLATES.length, "the template directory matches the runtime catalog");
-assert(files.length === 6, "all six n8n templates are present");
+assert(
+  files.length === N8N_TEMPLATES.length,
+  `all ${N8N_TEMPLATES.length} n8n templates are present`,
+);
 
 const expectedPaths = new Set();
 const expectedKeys = new Set(N8N_TEMPLATES.map((template) => template.key));
