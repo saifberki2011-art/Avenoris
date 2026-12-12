@@ -376,13 +376,52 @@ function paidAllowed(allowPaid) {
   return allowPaid === true;
 }
 
+/* The provider catalog splits into two roles. The dashboard chat is the
+   owner's personal coordinator and may use Claude. Agent work is different:
+   it may only ever use a provider on this free allowlist. This is enforced in
+   the chain builder, not only in prompts. */
+export const FREE_AGENT_PROVIDER_IDS = Object.freeze([
+  "pollinations",
+  "groq",
+  "gemini",
+  "cloudflare-workers-ai",
+]);
+
+export function isFreeAgentProvider(id) {
+  return FREE_AGENT_PROVIDER_IDS.includes(id);
+}
+
 export function resolveProviderChain(env = {}, options = {}) {
-  /* With no explicit choice the workspace starts on the keyless free provider,
-     so a new install can run one real AI call before any key is created. An
-     explicit AI_PROVIDER always wins. */
-  const requested = readString(env, "AI_PROVIDER") || "pollinations";
-  const fallbacks = readList(env, "AI_FALLBACK_PROVIDERS").filter((id) => id !== requested);
-  const allowPaid = paidAllowed(options.allowPaid);
+  /* The safe default is agent: a caller that forgets to declare a purpose can
+     only reach a free provider. Chat must opt in explicitly. */
+  const purpose = options.purpose === "chat" ? "chat" : "agent";
+  const freeOnly = purpose === "agent";
+  /* An agent chain never receives a paid approval, even if a caller passes
+     one. Claude can only be selected by the chat chain. */
+  const allowPaid = !freeOnly && paidAllowed(options.allowPaid);
+  const globalRequested = readString(env, "AI_PROVIDER") || "pollinations";
+  const chatRequested = readString(env, "AI_CHAT_PROVIDER") || "anthropic";
+  const agentRequested = readString(env, "AI_AGENT_PROVIDER");
+  let requested;
+  if (freeOnly) {
+    if (agentRequested && isFreeAgentProvider(agentRequested)) requested = agentRequested;
+    else if (isFreeAgentProvider(globalRequested)) requested = globalRequested;
+    else requested = "pollinations";
+  } else {
+    requested = chatRequested;
+  }
+  const fallbackNames = freeOnly
+    ? [...readList(env, "AI_AGENT_FALLBACK_PROVIDERS"), ...readList(env, "AI_FALLBACK_PROVIDERS")]
+    : [...readList(env, "AI_CHAT_FALLBACK_PROVIDERS"), ...readList(env, "AI_FALLBACK_PROVIDERS")];
+  let fallbacks = [...new Set(fallbackNames)].filter((id) => id !== requested);
+  if (freeOnly) fallbacks = fallbacks.filter((id) => isFreeAgentProvider(id));
+  /* Visible for the status page: a paid provider named for agents is refused,
+     not merely hidden. */
+  const excludedProviders = freeOnly
+    ? [...new Set([agentRequested, globalRequested, ...fallbackNames])].filter(
+        (id) => id && !isFreeAgentProvider(id),
+      )
+    : [];
   /* Agent activation is an explicit opt-in for every provider, not only
      Claude. If the operator has not expressed a policy at all, fail closed for
      every agent rather than inheriting the older providers' default of "all
@@ -399,16 +438,19 @@ export function resolveProviderChain(env = {}, options = {}) {
     const provider = PROVIDER_CATALOG[id];
     if (provider) chain.push(resolveEntry(provider, env, false));
   }
-  /* An explicit switch appends the keyless free provider after every
-     configured provider. It is opt-in so an operator who configured a paid
-     provider is never moved to another provider silently. */
+  /* The explicit keyless switch appends the free keyless provider after the
+     configured ones. It is safe for both roles because it is filtered by the
+     agent allowlist above when the purpose is agent. */
   const keylessRequested = ["1", "true", "yes", "on"].includes(
     readString(env, "AI_KEYLESS_FALLBACK").toLowerCase(),
   );
   if (keylessRequested && !chain.some((entry) => entry.id === "pollinations")) {
     chain.push(resolveEntry(PROVIDER_CATALOG.pollinations, env, false));
   }
-  const marked = chain.map((entry) => ({
+  /* Last line of defence: an agent chain is filtered by billing, so a catalog
+     mistake or a future paid provider can never enter agent execution. */
+  const safeChain = freeOnly ? chain.filter((entry) => entry.billing === "free") : chain;
+  const marked = safeChain.map((entry) => ({
     ...entry,
     paidBlocked: entry.billing === "paid" && !allowPaid && entry.ready,
   }));
@@ -428,6 +470,9 @@ export function resolveProviderChain(env = {}, options = {}) {
       ...(primary?.missing || []),
       ...(primary?.paidBlocked ? ["PAID_AI_APPROVAL"] : []),
     ],
+    purpose,
+    freeOnly,
+    excludedProviders,
     paidAllowed: allowPaid,
     paidApprovalRequired,
     blockedProviders: marked.filter((entry) => entry.paidBlocked).map((entry) => entry.id),
@@ -1492,7 +1537,7 @@ export class ProviderRuntime {
   }
 }
 
-export function createProviderRuntime({ env, fetchImpl = fetch, onAttempt = null, allowPaid = false }) {
-  const resolved = resolveProviderChain(env, { allowPaid });
+export function createProviderRuntime({ env, fetchImpl = fetch, onAttempt = null, allowPaid = false, purpose = "agent" }) {
+  const resolved = resolveProviderChain(env, { allowPaid, purpose });
   return { resolved, runtime: new ProviderRuntime({ resolved, env, fetchImpl, onAttempt }) };
 }

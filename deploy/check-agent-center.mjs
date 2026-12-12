@@ -46,7 +46,11 @@ const env = {
   DB: d1,
   APP_ORIGIN: appOrigin,
   EXECUTION_MODE: "inline",
-  AI_PROVIDER: "anthropic",
+  /* The dashboard chat is Claude; every agent task is free-only. The two
+     paths must be visible in the same run. */
+  AI_PROVIDER: "groq",
+  AI_CHAT_PROVIDER: "anthropic",
+  GROQ_API_KEY: "agent-center-free-key",
   AI_RETRY_PER_PROVIDER: "0",
   AI_DISABLED_AGENTS: "",
   ANTHROPIC_BASE_URL: "https://api.kunavo.test",
@@ -99,7 +103,8 @@ function chatResponse(text) {
    provider call slipping into the suite. */
 globalThis.fetch = async (input, init = {}) => {
   const url = String(input);
-  if (!url.startsWith("https://api.kunavo.test/")) {
+  const isGroq = url === "https://api.groq.com/openai/v1/chat/completions";
+  if (!url.startsWith("https://api.kunavo.test/") && !isGroq) {
     throw new Error(`Unexpected network call in agent-center check: ${url}`);
   }
   /* Kunavo wallet reads are free and use the same key. They are not model calls,
@@ -576,19 +581,19 @@ assert(completed.payload.output === provider.output, "the provider draft is stor
 assert(provider.calls.length === callsBefore + 1, "exactly one provider attempt was made");
 const providerCall = provider.calls.at(-1);
 assert(
-  providerCall.url === "https://api.kunavo.test/v1/messages" &&
+  providerCall.url === "https://api.groq.com/openai/v1/chat/completions" &&
     providerCall.method === "POST" &&
-    providerCall.headers["x-api-key"] === env.ANTHROPIC_API_KEY &&
-    providerCall.headers.authorization === `Bearer ${env.ANTHROPIC_API_KEY}`,
-  "the adapter calls the configured gateway with server-side auth headers",
+    providerCall.headers.authorization === `Bearer ${env.GROQ_API_KEY}` &&
+    !providerCall.headers["x-api-key"],
+  "an agent task uses the free Groq endpoint, never the Claude gateway",
 );
-assert(!JSON.stringify(providerCall.url).includes(env.ANTHROPIC_API_KEY), "the key never appears in the URL");
+assert(!JSON.stringify(providerCall.url).includes(env.GROQ_API_KEY), "the free key never appears in the URL");
 assert(
-  providerCall.body.model === "claude-sonnet-5",
-  "the built-in task uses the configured allowlisted model",
+  providerCall.body.model === "openai/gpt-oss-20b",
+  "the built-in task uses the free provider's allowlisted model",
 );
 assert(
-  String(providerCall.body.system || "").includes("Avenoris"),
+  String(providerCall.body.messages?.[0]?.content || "").includes("Avenoris"),
   "the agent system prompt is sent server-side",
 );
 
@@ -647,8 +652,12 @@ const modelTask = await request("/api/business/agents/a-analyst/tasks", {
 });
 assert(modelTask.response.status === 201, "a custom agent runs a task through the same executor");
 assert(
-  provider.calls.at(-1).body.model === "claude-haiku-5-5",
-  "the stored, allowlisted model preference is applied",
+  provider.calls.at(-1).body.model === "openai/gpt-oss-20b",
+  "a paid Claude model preference is ignored for free agent work",
+);
+assert(
+  provider.calls.at(-1).url === "https://api.groq.com/openai/v1/chat/completions",
+  "a custom agent also runs on the free chain",
 );
 
 /* --------------------------------------------------------------- approvals */
@@ -676,6 +685,7 @@ assert(cancelApproval.payload.inFlight === false, "no execution was in flight fo
 
 /* --------------------------------------------------------- failure + retry */
 
+const callsBeforeFailed = provider.calls.length;
 provider.mode = "error";
 const failed = await request("/api/business/agents/research/tasks", {
   method: "POST",
@@ -689,6 +699,16 @@ assert(failed.payload.task?.status === "failed", "the failed status is stored");
 assert(
   failed.payload.task?.timeline?.some((event) => event.stage === "task.failed"),
   "the failure transition is written to the timeline",
+);
+const failedCalls = provider.calls.slice(callsBeforeFailed);
+assert(failedCalls.length === 1, "the failed agent task made one free-provider attempt");
+assert(
+  failedCalls[0]?.url === "https://api.groq.com/openai/v1/chat/completions",
+  "the failed agent attempt went to the free provider",
+);
+assert(
+  !failedCalls.some((call) => call.url.startsWith("https://api.kunavo.test")),
+  "a free-provider failure never falls back to Claude",
 );
 
 provider.mode = "ok";
@@ -962,6 +982,7 @@ assert(
   "the assistant classification provider call is recorded in usage",
 );
 
+const callsBeforeAssigned = provider.calls.length;
 const assigned = await request("/api/business/assistant", {
   method: "POST",
   cookie: a.cookie,
@@ -969,9 +990,26 @@ const assigned = await request("/api/business/assistant", {
   body: { instruction: "Research Acme and summarize the account." },
 });
 assert(assigned.response.status === 200, "the assistant dispatches an agent instruction");
+assert(assigned.payload.provider === "anthropic", "the dashboard conversation ran on Claude");
 assert(assigned.payload.mode === "agent", "the command layer selected agent mode");
 assert(assigned.payload.task?.status === "completed", "the assigned agent task completed");
 assert(Boolean(assigned.payload.task?.id), "the assistant returns the stored task id");
+const assignedCalls = provider.calls.slice(callsBeforeAssigned);
+const assignedAgentCall = assignedCalls.find((call) =>
+  call.url.startsWith("https://api.groq.com/"),
+);
+assert(Boolean(assignedAgentCall), "the delegated task executed on the free provider");
+assert(
+  assignedCalls.filter((call) => call.url.startsWith("https://api.kunavo.test")).length === 1,
+  "the only Claude call was the dashboard classification, never the agent work",
+);
+const delegatedUsage = await d1
+  .prepare(
+    "SELECT provider FROM ai_usage WHERE business_id = ? AND agent_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+  )
+  .bind(a.business.id)
+  .first();
+assert(delegatedUsage?.provider === "groq", "the delegated task records the free provider in usage");
 const assistantHistory = await request("/api/business/assistant/history", { cookie: a.cookie });
 assert(
   assistantHistory.payload.messages.some((message) => message.mode === "answer"),
@@ -1079,10 +1117,13 @@ const noKey = await request("/api/business/agents/research/tasks", {
   cookie: a.cookie,
   csrf: a.csrf,
   body: { prompt: "This must be blocked without a credential." },
-  requestEnv: { ...env, ANTHROPIC_API_KEY: "" },
+  requestEnv: { ...env, GROQ_API_KEY: "", AI_AGENT_PROVIDER: "groq" },
 });
-assert(noKey.response.status === 502, "a missing key fails the task cleanly");
-assert(noKey.payload.error?.code === "AI_NOT_CONFIGURED", "the missing credential is explicit");
+assert(noKey.response.status === 502, "a missing free key fails the task cleanly");
+assert(
+  noKey.payload.error?.code === "AI_FREE_PROVIDER_UNAVAILABLE",
+  "the missing free credential is explicit and does not fall back to Claude",
+);
 assert(provider.calls.length === callsBeforeClosed, "a missing key makes no provider request");
 
 /* ------------------------------------------------ workspace workforce switch */

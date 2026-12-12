@@ -19,6 +19,7 @@
     "check:platform": "bun deploy/check-platform.mjs",
     "check:ai": "bun deploy/check-ai.mjs",
     "check:free-ai": "bun deploy/check-free-ai.mjs",
+    "check:separation": "bun deploy/check-provider-separation.mjs",
     "check:live-free-ai": "bun deploy/check-live-free-ai.mjs",
     "check:claude": "bun deploy/check-claude-config.mjs",
     "check:agents": "bun deploy/check-agent-center.mjs",
@@ -32,7 +33,7 @@
     "check:pwa": "bun deploy/check-pwa-city.mjs",
     "check:leads": "bun deploy/check-leads.mjs",
     "simulate:first-customer": "bun deploy/simulate-first-customer.mjs",
-    "check": "bun run typecheck && bun run check:schema && bun run check:ai && bun run check:free-ai && bun run check:claude && bun run check:agents && bun run check:automations && bun run check:leads && bun run check:vps && bun run check:pwa && bun run check:n8n-api && bun run check:tenant && bun run check:onboarding && bun run check:workflows && bun run check:orchestrator && bun run check:platform && bun run check:n8n && bun run check:acceptance && bun run build && bun run check:dashboard"
+    "check": "bun run typecheck && bun run check:schema && bun run check:ai && bun run check:free-ai && bun run check:separation && bun run check:claude && bun run check:agents && bun run check:automations && bun run check:leads && bun run check:vps && bun run check:pwa && bun run check:n8n-api && bun run check:tenant && bun run check:onboarding && bun run check:workflows && bun run check:orchestrator && bun run check:platform && bun run check:n8n && bun run check:acceptance && bun run build && bun run check:dashboard"
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0"

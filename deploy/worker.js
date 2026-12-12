@@ -1215,12 +1215,15 @@ function publicAgentCatalog(env) {
 }
 
 function businessAiStatus(env) {
-  /* The provider chain is the single source of truth for readiness. The legacy
-     provider map below is kept only for the opt-in operator endpoint. */
-  const chain = resolveProviderChain(env);
+  /* Two roles, two chains. The top-level fields describe the agent workers;
+     the chat block describes the owner's Claude coordinator. Neither is
+     inferred from the other. */
+  const chain = resolveProviderChain(env, { purpose: "agent" });
+  const chatChain = resolveProviderChain(env, { purpose: "chat" });
   const primary = chain.primary;
   const active = chain.usable[0] || null;
   const configured = Boolean(active);
+  const chatActive = chatChain.usable[0] || null;
   return {
     configured,
     provider: active?.id || chain.requested,
@@ -1241,17 +1244,30 @@ function businessAiStatus(env) {
     credentialSource: active?.credentials?.source || primary?.credentials?.source || null,
     freeTier: active?.freeTier || primary?.freeTier || "",
     modelAllowed: Boolean(active?.modelAllowed || primary?.modelAllowed),
-    paidApprovalRequired: chain.paidApprovalRequired,
-    paidAllowed: chain.paidAllowed,
-    blockedProviders: chain.blockedProviders,
+    paidApprovalRequired: chatChain.paidApprovalRequired,
+    paidAllowed: chatChain.paidAllowed,
+    blockedProviders: chatChain.blockedProviders,
+    agentFreeOnly: true,
+    agentProvider: active?.id || null,
+    agentModel: active?.model || null,
+    excludedAgentProviders: chain.excludedProviders || [],
+    chatProvider: chatActive?.id || chatChain.requested,
+    chatProviderLabel: chatActive?.label || chatChain.primary?.label || chatChain.requested,
+    chatModel: chatActive?.model || chatChain.primary?.model || "",
+    chatConfigured: Boolean(chatActive),
+    chatPaidBlocked: chatChain.blockedProviders,
+    chatChain: chatChain.chain.map((entry) => ({
+      id: entry.id,
+      label: entry.label,
+      ready: entry.ready,
+      model: entry.model,
+      billing: entry.billing,
+      paidBlocked: Boolean(entry.paidBlocked),
+    })),
     executionMode: configured ? "session-scoped" : "disabled",
     reason: configured
-      ? chain.fallbackActive
-        ? "A free provider is active. A paid provider stays blocked until you approve one run."
-        : "Business-scoped execution is ready. Approval gates still apply."
-      : chain.paidApprovalRequired
-        ? "A paid provider is configured but blocked. Approve one paid run, or add a free provider."
-        : "Server-side provider credentials and an allowlisted model are required.",
+      ? "Agent work is ready on a free provider. Claude is never used for agents."
+      : "No free provider is available for agent work. Add a free provider; Claude is never used as a fallback.",
   };
 }
 
@@ -1283,11 +1299,16 @@ function registerConfiguredProvider(engine, config, env) {
 async function executeBusinessAi(input, env) {
   const requestId = crypto.randomUUID();
   const startedAt = Date.now();
+  /* Two roles, two chains. The dashboard chat (purpose "chat") is the owner's
+     Claude coordinator and may use a one-shot paid approval. Every agent path
+     defaults to "agent": its chain is free-only and a paid approval can never
+     enter it. */
+  const purpose = input?.purpose === "chat" ? "chat" : "agent";
   /* A paid provider is never selected implicitly. The owner can approve one
-     run; that approval is stored, single-use and short-lived. A lookup failure
-     fails closed to the free chain. */
+     chat run; that approval is stored, single-use and short-lived. A lookup
+     failure fails closed to the free chain. */
   let paidApprovalId = null;
-  if (input?.business?.id && env?.DB) {
+  if (purpose === "chat" && input?.business?.id && env?.DB) {
     const approval = await new PlatformStore(env.DB)
       .first(
         `SELECT id FROM paid_ai_approvals
@@ -1301,13 +1322,30 @@ async function executeBusinessAi(input, env) {
   }
   const { resolved, runtime } = createProviderRuntime({
     env,
-    allowPaid: Boolean(paidApprovalId),
+    allowPaid: purpose === "chat" && Boolean(paidApprovalId),
+    purpose,
   });
   const activeProvider = resolved.usable[0] || null;
   const requestedProvider = activeProvider?.id || resolved.primary?.id || resolved.requested;
   const requestedModel = activeProvider?.model || resolved.primary?.model || "";
 
   if (!resolved.configured) {
+    if (purpose === "agent") {
+      return {
+        ok: false,
+        httpStatus: 503,
+        code: "AI_FREE_PROVIDER_UNAVAILABLE",
+        message:
+          "No free AI provider is available for agent work. Claude is never used for agents.",
+        retryable: true,
+        provider: resolved.requested,
+        model: requestedModel,
+        missing: resolved.missing,
+        excludedProviders: resolved.excludedProviders || [],
+        purpose,
+        latencyMs: 0,
+      };
+    }
     const blocked = resolved.chain.find((entry) => entry.paidBlocked) || null;
     if (blocked) {
       return {
@@ -1625,7 +1663,7 @@ async function executeBusinessAi(input, env) {
     /* A one-shot paid approval is consumed only after a paid provider actually
        answered. A fallback to a free provider leaves it unused. */
     let paidApprovalUsed = false;
-    if (paidApprovalId && result.provider === "anthropic" && env?.DB) {
+    if (purpose === "chat" && paidApprovalId && result.provider === "anthropic" && env?.DB) {
       const consumed = await new PlatformStore(env.DB)
         .run(
           "UPDATE paid_ai_approvals SET used_at = ? WHERE id = ? AND used_at IS NULL",
@@ -1639,6 +1677,7 @@ async function executeBusinessAi(input, env) {
     return {
       ok: true,
       requestId,
+      purpose,
       provider: result.provider,
       paidApprovalUsed,
       providerLabel: result.providerLabel,

@@ -693,6 +693,7 @@ export async function handleAssistantInstruction({
     context: "",
     images,
     clientKey: `assistant:${businessId}`,
+    purpose: "chat",
     systemPrompt: CLASSIFY_SYSTEM,
     skipApproval: true,
   });

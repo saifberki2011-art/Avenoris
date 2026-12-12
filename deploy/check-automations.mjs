@@ -1099,7 +1099,7 @@ const blockedChain = resolveProviderChain(
     ANTHROPIC_MODELS: "claude-sonnet-5",
     AI_DISABLED_AGENTS: "",
   },
-  {},
+  { purpose: "chat" },
 );
 assert(blockedChain.configured === false, "Claude alone is not selected without approval");
 assert(blockedChain.paidApprovalRequired === true, "the blocked paid provider is reported");
@@ -1113,7 +1113,7 @@ const envOverrideChain = resolveProviderChain(
     ANTHROPIC_MODELS: "claude-sonnet-5",
     AI_DISABLED_AGENTS: "",
   },
-  {},
+  { purpose: "chat" },
 );
 assert(envOverrideChain.paidAllowed === false, "AI_ALLOW_PAID is not a standing paid bypass");
 assert(
@@ -1128,10 +1128,25 @@ const approvedChain = resolveProviderChain(
     ANTHROPIC_MODELS: "claude-sonnet-5",
     AI_DISABLED_AGENTS: "",
   },
-  { allowPaid: true },
+  { purpose: "chat", allowPaid: true },
 );
 assert(approvedChain.configured === true, "an explicit approval enables the paid provider");
 assert(approvedChain.usable[0].id === "anthropic", "the approved paid provider is usable");
+const agentChain = resolveProviderChain(
+  {
+    AI_PROVIDER: "anthropic",
+    ANTHROPIC_BASE_URL: "https://api.kunavo.test",
+    ANTHROPIC_API_KEY: "test",
+    ANTHROPIC_MODELS: "claude-sonnet-5",
+    AI_DISABLED_AGENTS: "",
+  },
+  { purpose: "agent", allowPaid: true },
+);
+assert(agentChain.usable[0]?.id === "pollinations", "an agent approval still selects a free provider");
+assert(
+  !agentChain.chain.some((entry) => entry.id === "anthropic"),
+  "agent work excludes Claude even with an approval",
+);
 
 const approval = await request("/api/business/ai/paid-approval", {
   method: "POST",

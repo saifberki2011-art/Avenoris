@@ -31,9 +31,10 @@ const {
   resolveProviderChain: resolveProviderChainWithApproval,
 } = await import("./tenant/providers.js");
 const { TOOL_CATALOG, AGENT_TOOL_DEFAULTS } = await import("./tenant/tools.js");
-/* This file checks provider configuration, not the paid gate. The gate is
-   covered by check-automations.mjs; the explicit option here is test-only. */
-const resolveProviderChain = (env) => resolveProviderChainWithApproval(env, { allowPaid: true });
+/* This file checks the dashboard chat's Claude configuration, not the paid
+   gate or agent work. Agent chains are covered by check-provider-separation.mjs. */
+const resolveProviderChain = (env) =>
+  resolveProviderChainWithApproval(env, { allowPaid: true, purpose: "chat" });
 
 let passed = 0;
 function assert(condition, label) {

@@ -9,6 +9,25 @@ prompts or direct D1 access. The full HTTP contract is in
 [`AVENORIS-BACKEND-API.md`](./AVENORIS-BACKEND-API.md); the newer platform
 endpoints are in [`PLATFORM-API.md`](./PLATFORM-API.md).
 
+## Two AI roles
+
+The dashboard chat and the seven agents use separate provider chains. The split
+is enforced in code, not only in prompts:
+
+| Role | Primary | Rule |
+| --- | --- | --- |
+| Dashboard chat | Claude (`AI_CHAT_PROVIDER`, default `anthropic`) | The owner's personal coordinator. It may interpret an instruction, choose an agent and explain a result. A paid run still needs a stored, single-use owner approval. |
+| Seven agents | Free allowlist: `pollinations`, `groq`, `gemini`, `cloudflare-workers-ai` | Direct tasks, delegated tasks, orchestrations, workflow steps, retries, background jobs and collaboration all use this chain. |
+
+`executeBusinessAi` treats every unlabelled call as agent work. The agent chain
+is filtered by `billing === "free"` after resolution, so Claude cannot enter it
+even when `AI_PROVIDER=anthropic`, a paid approval is passed, or a paid provider
+is named in a fallback list. Agent execution never consumes a paid approval.
+When no free entry is ready, the task fails with
+`AI_FREE_PROVIDER_UNAVAILABLE` (HTTP 503) and the stored task can be retried;
+there is no Claude fallback. The provider that actually ran is recorded in
+`ai_usage.provider` and shown on the task.
+
 ## Implemented
 
 - Central `AvenorisAIEngine` in `deploy/worker.js`.
@@ -16,14 +35,16 @@ endpoints are in [`PLATFORM-API.md`](./PLATFORM-API.md).
   keyless Pollinations adapter and an OpenAI-compatible OmniRoute adapter. No
   local model is supported or started.
 - Per-provider server-side model allowlists and shared output/input limits.
-- With `AI_PROVIDER` unset, a fresh workspace starts on the keyless
-  Pollinations `openai-fast` model. It needs no key and sends no Authorization
-  header. An explicit `AI_PROVIDER` always wins. `AI_KEYLESS_FALLBACK=1` adds
+- Agent work defaults to the keyless Pollinations `openai-fast` model when no
+  free provider is named. It needs no key and sends no Authorization header.
+  The dashboard chat defaults to Claude through `AI_CHAT_PROVIDER`. An explicit
+  free `AI_PROVIDER` or `AI_AGENT_PROVIDER` wins for agents; a paid name is
+  refused and replaced by keyless Pollinations. `AI_KEYLESS_FALLBACK=1` adds
   the keyless provider after the configured providers without changing the
   primary. A 402 from it is `AI_PROVIDER_RATE_LIMITED` (HTTP 429, not retried);
   a 402 from any other provider is `AI_PROVIDER_PAYMENT_REQUIRED` (HTTP 402).
 - Provider selection from `AI_PROVIDER` plus an ordered
-  `AI_FALLBACK_PROVIDERS` chain. A retryable failure (timeout, 429, 5xx,
+  `AI_FALLBACK_PROVIDERS` chain, and separate chat/agent overrides. A retryable failure (timeout, 429, 5xx,
   network) is retried on the same provider up to `AI_RETRY_PER_PROVIDER`, then
   the next configured provider is tried. A non-retryable 4xx stops retries on
   that provider and moves on, because the rejection can be provider-specific.
@@ -116,8 +137,13 @@ All values are server-side. Never put them in frontend code or public assets.
 | `OMNIROUTE_API_KEY` | OmniRoute key, server-side only |
 | `OMNIROUTE_MODELS` | Optional comma-separated model allowlist |
 | `AVENORIS_AI_TOKEN` | Legacy server-to-server operator bearer gate |
-| `AI_PROVIDER` | Optional; `cloudflare-workers-ai`, `groq`, `gemini` or `omniroute` |
-| `AI_FALLBACK_PROVIDERS` | Optional ordered fallback list, e.g. `groq,gemini` |
+| `AI_PROVIDER` | Shared default; a paid name is ignored for agent work |
+| `AI_CHAT_PROVIDER` | Chat primary, default `anthropic`; may be a free provider |
+| `AI_AGENT_PROVIDER` | Optional free primary for agents; refused if not on the free allowlist |
+| `AI_CHAT_FALLBACK_PROVIDERS` | Optional ordered chat fallback list |
+| `AI_AGENT_FALLBACK_PROVIDERS` | Optional ordered agent fallback list; paid names are removed |
+| `AI_FALLBACK_PROVIDERS` | Shared fallback list, e.g. `groq,gemini`; paid names are removed from agent chains |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` | Claude chat credentials and model; never used by agents |
 | `AI_RETRY_PER_PROVIDER` | Optional 0–3, default 1 |
 | `AI_TIMEOUT_MS` | Optional 3000–60000, default 25000 |
 | `AI_PRICE_<PROVIDER>_INPUT_PER_MTOK` / `..._OUTPUT_PER_MTOK` | Optional USD per 1M tokens; without it cost is `null` |
@@ -154,18 +180,28 @@ does call the selected free cloud provider.
 {
   "ok": true,
   "ai": {
-    "configured": false,
-    "provider": "cloudflare-workers-ai",
-    "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-    "providerConfigured": false,
-    "modelAllowed": true,
-    "executionMode": "disabled",
-    "reason": "Server-side provider credentials and an allowlisted model are required."
+    "configured": true,
+    "provider": "pollinations",
+    "model": "openai-fast",
+    "agentFreeOnly": true,
+    "agentProvider": "pollinations",
+    "chatProvider": "anthropic",
+    "chatModel": "claude-sonnet-5",
+    "chatConfigured": false,
+    "chatPaidBlocked": ["anthropic"],
+    "paidApprovalRequired": true,
+    "executionMode": "session-scoped",
+    "reason": "Agent work is ready on a free provider. Claude is never used for agents."
   }
 }
 ```
 
-`configured: false` means **not connected**. Do not show fake execution progress.
+The top-level `configured`, `provider` and `model` fields describe the **agent
+workers**. `chatProvider`, `chatConfigured` and `chatChain` describe the
+dashboard chat separately. `chatConfigured: false` means Claude is blocked
+until the owner stores a one-run approval; it does not affect agent work.
+`configured: false` on the agent fields means **no free provider is ready**. Do
+not show fake execution progress.
 
 `GET /api/ai/status` reports provider/model readiness, the seven safe agent
 summaries, limits, configuration gaps and isolate-local telemetry. It never
@@ -190,9 +226,17 @@ approval task, and only the decision route can execute it, once.
 
 ```bash
 bun run check:ai
+bun run check:separation
+bun run check:agents
 bun run check:tenant
 bun run check:platform
 ```
+
+`check:separation` proves the chat/agent chains are distinct, that a paid
+approval cannot enter an agent chain, that paid fallbacks are filtered, and that
+the agent runtime makes no Claude request. `check:agents` runs the full
+Worker-to-orchestrator-to-agent path with Claude for chat and a stubbed free
+provider for the agents, including the failure path and the recorded usage.
 
 `check:ai` uses a fake provider and asserts allowlist, input/output limits,
 origin/auth gates, approval matching, duplicate protection, timeout handling,

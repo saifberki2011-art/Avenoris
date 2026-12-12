@@ -1151,6 +1151,7 @@ export async function runAgentTask({
       context,
       images,
       clientKey,
+      purpose: "agent",
       customAgent: definition,
     });
   } catch {

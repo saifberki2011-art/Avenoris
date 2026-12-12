@@ -398,6 +398,7 @@ function providerLabel(provider) {
     groq: 'Groq Cloud',
     gemini: 'Google Gemini',
     anthropic: 'Claude (Anthropic-compatible)',
+    pollinations: 'Pollinations (free)',
     claude: 'Claude',
     omniroute: 'OmniRoute',
     openai: 'OpenAI-compatible'
@@ -3474,6 +3475,17 @@ function renderAiEnginePage() {
     <div class="grid-main">
       <div class="stack">
         <section class="panel">
+          <div class="panel-head"><h2>AI roles</h2><span class="panel-meta">enforced server-side</span></div>
+          <div class="panel-body">
+            <div class="fact-list">
+              <div class="fact-row"><span>Dashboard chat</span><strong>${esc(ai.chatProviderLabel || providerLabel(ai.chatProvider))} · ${esc(ai.chatModel || '—')} · ${ai.chatConfigured ? 'ready' : 'blocked'}</strong></div>
+              <div class="fact-row"><span>Agent workers</span><strong>${esc(providerLabel(ai.provider))} · ${esc(ai.model || '—')} · free only</strong></div>
+            </div>
+            <div style="margin-top:12px">${notice('The dashboard chat may use Claude. The seven agents execute only on free providers; Claude is rejected for agent work.', '')}</div>
+          </div>
+        </section>
+
+        <section class="panel">
           <div class="panel-head"><h2>Configured engine</h2><span class="panel-meta">session scoped</span></div>
           <div class="panel-body">
             <div class="agent-identity" style="gap:11px">
@@ -3496,7 +3508,7 @@ function renderAiEnginePage() {
         ${ai.paidApprovalRequired ? `<section class="panel">
           <div class="panel-head"><h2>Paid provider is blocked</h2><span class="panel-meta">owner decision</span></div>
           <div class="panel-body">
-            ${notice('A task that needs Claude pauses here. Nothing is sent to a paid provider until you approve one run. A free provider, when configured, runs first.', 'warning')}
+            ${notice('A dashboard chat request that needs Claude pauses here. Agent tasks never use Claude; they run on the free provider above. Nothing is sent to a paid provider until you approve one chat run.', 'warning')}
             <div class="fact-list" style="margin-top:12px">
               <div class="fact-row"><span>Blocked providers</span><strong>${esc((ai.blockedProviders || []).join(', ') || 'none')}</strong></div>
               <div class="fact-row"><span>Standing policy</span><strong>${ai.paidAllowed ? 'paid calls allowed by server setting' : 'free first, paid on one-time approval'}</strong></div>

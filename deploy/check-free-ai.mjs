@@ -175,13 +175,16 @@ assert(outageError?.attempts?.length === 2, "both attempts are recorded on the e
 
 /* -------------------------------------------------- opt-in keyless fallback */
 
-const fallback = resolveProviderChain({
-  AI_PROVIDER: "anthropic",
-  ANTHROPIC_API_KEY: "paid-key-that-must-not-be-used",
-  ANTHROPIC_BASE_URL: "https://api.anthropic.test",
-  ANTHROPIC_MODEL: "claude-sonnet-5",
-  AI_KEYLESS_FALLBACK: "1",
-});
+const fallback = resolveProviderChain(
+  {
+    AI_PROVIDER: "anthropic",
+    ANTHROPIC_API_KEY: "paid-key-that-must-not-be-used",
+    ANTHROPIC_BASE_URL: "https://api.anthropic.test",
+    ANTHROPIC_MODEL: "claude-sonnet-5",
+    AI_KEYLESS_FALLBACK: "1",
+  },
+  { purpose: "chat" },
+);
 assert(
   fallback.chain.some((entry) => entry.id === "pollinations"),
   "the opt-in keyless fallback is added after the configured provider",
@@ -197,6 +200,7 @@ assert(
 const fallbackCalls = [];
 const fallbackResult = await (async () => {
   const { runtime } = createProviderRuntime({
+    purpose: "chat",
     env: {
       AI_PROVIDER: "anthropic",
       ANTHROPIC_API_KEY: "paid-key-that-must-not-be-used",
@@ -229,12 +233,15 @@ assert(
 
 /* ------------------------------------------------------- paid block default */
 
-const paidBlocked = resolveProviderChain({
-  AI_PROVIDER: "anthropic",
-  ANTHROPIC_API_KEY: "paid-key",
-  ANTHROPIC_BASE_URL: "https://api.anthropic.test",
-  ANTHROPIC_MODEL: "claude-sonnet-5",
-});
+const paidBlocked = resolveProviderChain(
+  {
+    AI_PROVIDER: "anthropic",
+    ANTHROPIC_API_KEY: "paid-key",
+    ANTHROPIC_BASE_URL: "https://api.anthropic.test",
+    ANTHROPIC_MODEL: "claude-sonnet-5",
+  },
+  { purpose: "chat" },
+);
 assert(paidBlocked.configured === false, "a paid provider alone is not usable");
 assert(
   paidBlocked.blockedProviders.includes("anthropic"),
