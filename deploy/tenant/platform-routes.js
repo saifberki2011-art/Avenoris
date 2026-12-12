@@ -179,7 +179,21 @@ function agentView(agent, config) {
 function sanitizeExportRow(row) {
   const clean = {};
   for (const [key, value] of Object.entries(row || {})) {
-    if (/(credential|secret|token|password|_hash|content_b64|_enc$|api_key)/i.test(key)) continue;
+    /* Drop credentials, not ordinary measurements. Token counters and budget
+       limits are required to restore the workspace; the old broad /token/
+       filter removed them. */
+    if (
+      /^(credentials?_enc|content_b64|vapid_private_enc|p256dh|auth|password_hash|token_hash|secret_enc|api_key_enc)$/i.test(
+        key,
+      ) ||
+      /(^|_)(credentials?|password|secret)(_|$)/i.test(key) ||
+      /(^|_)(access|refresh|api|auth|session|webhook|vapid)_?token$/i.test(key) ||
+      /Token$/i.test(key) ||
+      /(^|_)api_?key$/i.test(key) ||
+      /_hash$/i.test(key)
+    ) {
+      continue;
+    }
     clean[key] = value;
   }
   return clean;

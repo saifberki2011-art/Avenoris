@@ -11,7 +11,7 @@ import {
 } from "./tenant/auth.js";
 
 const d1 = new LocalD1();
-for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_business_memory.sql", "0004_workflow_runs.sql", "0005_legacy_knowledge_permissions.sql", "0006_orchestrator.sql", "0007_platform.sql", "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql", "0011_agent_daily_usage.sql", "0021_ai_budget.sql", "0022_ai_minute_budget.sql"]) {
+for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_business_memory.sql", "0004_workflow_runs.sql", "0005_legacy_knowledge_permissions.sql", "0006_orchestrator.sql", "0007_platform.sql", "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql", "0011_agent_daily_usage.sql", "0015_automations_push.sql", "0018_prospects_notifications.sql", "0021_ai_budget.sql", "0022_ai_minute_budget.sql"]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }
 d1.exec("PRAGMA foreign_keys = ON");
@@ -223,6 +223,98 @@ const tasksA = await request("/api/business/tasks", { cookie: cookieA });
 assert(tasksA.payload.tasks.length === 1 && tasksA.payload.tasks[0].id === "task-a", "A task list is A-only");
 const tasksB = await request("/api/business/tasks", { cookie: cookieB });
 assert(tasksB.payload.tasks.length === 1 && tasksB.payload.tasks[0].id === "task-b", "B task list is B-only");
+
+/* Stored credentials, automations, conversation history and lead reports are
+   tenant rows too. Seed one real A row in each and prove B can neither list,
+   open nor delete it. No provider is called. */
+d1.prepare(
+  `INSERT INTO integrations
+     (id, business_id, provider, status, config_json, credentials_enc,
+      scopes_json, connected_by, last_checked_at, health_json, created_at, updated_at)
+   VALUES (?, ?, 'google_calendar', 'connected', '{}', 'sealed-test-credential',
+           '["https://www.googleapis.com/auth/calendar.readonly"]', ?, ?, ?, ?, ?)`,
+).bind("integration-a", businessA.id, userA.id, now, '{"verified":true}', now, now).run();
+d1.prepare(
+  `INSERT INTO assistant_messages
+     (id, business_id, user_id, role, content, mode, status, created_at)
+   VALUES ('assistant-a', ?, ?, 'user', 'A-only conversation', 'answer', 'completed', ?)`,
+).bind(businessA.id, userA.id, now).run();
+d1.prepare(
+  `INSERT INTO leads
+     (id, business_id, name, normalized_name, industry, industry_label,
+      source_name, source_url, source_license, possible_problem, problem_evidence,
+      why_selected, dedupe_key, research_date, created_at, updated_at, created_by)
+   VALUES ('lead-a', ?, 'A-only Lead', 'a-only-lead', 'salon', 'Salon',
+           'Synthetic test', 'https://example.test/a', 'test', 'Test problem',
+           'Test evidence', 'Tenant isolation test', 'a-only-lead', ?, ?, ?, ?)`,
+).bind(businessA.id, now, now, now, userA.id).run();
+
+const connectionsA = await request("/api/business/integrations", { cookie: cookieA });
+assert(
+  connectionsA.payload.connections?.some((row) => row.provider === "google_calendar"),
+  "A can list its stored integration connection",
+);
+assert(
+  !JSON.stringify(connectionsA.payload).includes("sealed-test-credential"),
+  "integration credentials are never returned by the API",
+);
+const connectionsB = await request("/api/business/integrations", { cookie: cookieB });
+assert(
+  !connectionsB.payload.connections?.some((row) => row.provider === "google_calendar"),
+  "B cannot list A's stored credentials",
+);
+const bDisconnectA = await request("/api/business/integrations/google_calendar/disconnect", {
+  method: "POST",
+  cookie: cookieB,
+  csrf: csrfB,
+});
+assert(bDisconnectA.response.status === 200, "B disconnect is handled without touching A");
+assert(
+  Boolean(d1.prepare("SELECT id FROM integrations WHERE id = 'integration-a'").first()),
+  "B cannot delete A's integration row",
+);
+
+const automationA = await request("/api/business/automations", {
+  method: "POST",
+  cookie: cookieA,
+  csrf: csrfA,
+  body: { name: "A-only Gmail digest", actionKind: "gmail_digest" },
+});
+assert(automationA.response.status === 201, "A can create a stored automation");
+const automationId = automationA.payload.automation?.id;
+const automationsB = await request("/api/business/automations", { cookie: cookieB });
+assert(
+  !(automationsB.payload.automations || []).some((row) => row.id === automationId),
+  "B cannot list A's automation",
+);
+const automationBItem = await request(`/api/business/automations/${automationId}`, {
+  cookie: cookieB,
+});
+assert(automationBItem.response.status === 404, "B cannot open A's automation");
+
+const historyA = await request("/api/business/assistant/history", { cookie: cookieA });
+assert(
+  (historyA.payload.messages || []).some((row) => row.content === "A-only conversation"),
+  "A can read its own conversation history",
+);
+const historyB = await request("/api/business/assistant/history", { cookie: cookieB });
+assert(
+  !(historyB.payload.messages || []).some((row) => row.content === "A-only conversation"),
+  "B cannot read A's conversation history",
+);
+
+const leadsA = await request("/api/business/leads", { cookie: cookieA });
+assert(
+  (leadsA.payload.leads || []).some((row) => row.id === "lead-a"),
+  "A can read its lead report list",
+);
+const leadsB = await request("/api/business/leads", { cookie: cookieB });
+assert(
+  !(leadsB.payload.leads || []).some((row) => row.id === "lead-a"),
+  "B cannot list A's lead reports",
+);
+const leadBItem = await request("/api/business/leads/lead-a", { cookie: cookieB });
+assert(leadBItem.response.status === 404, "B cannot open A's lead report");
 
 const botCityNoAuth = await request("/api/business/bot-city");
 assert(botCityNoAuth.response.status === 401, "Bot City requires a session");

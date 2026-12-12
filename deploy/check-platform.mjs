@@ -88,6 +88,7 @@ const state = {
   signatureSeen: null,
   resendEmails: 0,
   tokenRefreshes: 0,
+  googleRevocations: [],
   cuaAction: "ok",
   claudeModelCalls: 0,
 };
@@ -148,6 +149,10 @@ globalThis.fetch = async (input, init = {}) => {
       candidates: [{ content: { parts: [{ text: "Gemini fallback answer." }] } }],
       usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
     });
+  }
+  if (url.includes("oauth2.googleapis.com/revoke")) {
+    state.googleRevocations.push(String(init.body || ""));
+    return response({ ok: true });
   }
   if (url.includes("oauth2.googleapis.com/token")) {
     state.tokenRefreshes += 1;
@@ -575,6 +580,15 @@ const disconnect = await request("/api/business/integrations/google_calendar/dis
   csrf: a.csrf,
 });
 assert(disconnect.payload.status === "not_connected", "disconnect closes the connection");
+assert(
+  disconnect.payload.revocation?.attempted === true &&
+    disconnect.payload.revocation?.revoked === true,
+  "disconnect asks Google to revoke the stored token",
+);
+assert(
+  state.googleRevocations.some((body) => body.includes("refresh-2")),
+  "the revoked token is the stored Google refresh token",
+);
 assert((await platformStore.getIntegration(a.business.id, "google_calendar")) === null, "disconnect deletes the stored credentials");
 
 /* --------------------------------------------------------------------- n8n */
@@ -1564,6 +1578,14 @@ assert(revoke.payload.revoked === true, "another session can be revoked");
 const revokedUse = await request("/api/auth/me", { cookie: secondCookie });
 assert(revokedUse.response.status === 401, "the revoked session no longer works");
 
+const budgetSettingsSave = await request("/api/business/ai-budget", {
+  method: "PUT",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { minuteTokenLimit: 5600, minuteRequestLimit: 21 },
+});
+assert(budgetSettingsSave.response.status === 200, "budget settings are stored before export");
+
 const exportResponse = await request("/api/business/export", { cookie: a.cookie });
 assert(exportResponse.response.status === 200, "the workspace can be exported");
 const exportText = JSON.stringify(exportResponse.payload);
@@ -1586,6 +1608,18 @@ assert(
   "the export omits push private and subscription keys",
 );
 assert(!exportText.includes("api_key_enc"), "an export strips encrypted credential columns");
+const exportedBudget = exportResponse.payload.tables.ai_budget_settings?.[0];
+assert(
+  Number(exportedBudget?.daily_token_limit) > 0 &&
+    Number(exportedBudget?.minute_token_limit) > 0,
+  "the export keeps budget token limits needed for restore",
+);
+assert(
+  exportResponse.payload.tables.ai_usage?.some(
+    (row) => Number(row.total_tokens) > 0,
+  ),
+  "the export keeps measured token counts",
+);
 assert(Array.isArray(exportResponse.payload.tables.workflow_runs), "the export includes workflow run history");
 assert(
   Array.isArray(exportResponse.payload.tables.orchestrator_step_tools) &&

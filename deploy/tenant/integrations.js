@@ -908,8 +908,13 @@ export async function disconnectIntegration({
     let token = null;
     if (row?.credentials_enc) {
       try {
-        const credentials = openJson(env, row.credentials_enc);
-        token = credentials.refresh_token || credentials.access_token || null;
+        const credentials = await openJson(env, row.credentials_enc);
+        token =
+          credentials.refreshToken ||
+          credentials.refresh_token ||
+          credentials.accessToken ||
+          credentials.access_token ||
+          null;
       } catch {
         token = null;
       }
