@@ -997,3 +997,8 @@ is calendar-based.
   `approved:false`, `sent:false` and no email node; Avenoris stored it as
   completed. The earlier empty-payload execution 58 is why the dashboard now
   sends the explicit dry-run payload.
+- A synthetic approved payload (`synthetic@example.invalid`, marked dry run)
+  travelled through Avenoris to n8n execution 60 and came back
+  `approved:true, delivery:"dry_run", sent:false`. The email node stays
+  disabled (`deliveryEnabled:false`); enabling SMTP and that node remains an
+  external production step, not something this release did.
