@@ -29,6 +29,9 @@ const osDir = fileURLToPath(new URL("./os/", import.meta.url));
 const osAssets = new Map([
   ["/os/app.css", "app.css"],
   ["/os/app.js", "app.js"],
+  ["/os/apps.css", "apps.css"],
+  ["/os/apps.js", "apps.js"],
+  ["/os/apps.html", "apps.html"],
   ["/os/city3d.js", "city3d.js"],
   ["/os/sw.js", "sw.js"],
   ["/os/manifest.webmanifest", "manifest.webmanifest"],
@@ -75,6 +78,35 @@ const env = {
       }
     : {}),
 };
+
+/* The Worker marks the session cookie Secure for production. A local http
+   origin must omit that flag, or Chromium stores no session and the dev UI
+   cannot be signed in. This wrapper exists only in the dev harness. */
+function localCookies(response) {
+  if (origin.startsWith("https")) return response;
+  const setCookie = response.headers.get("set-cookie");
+  if (!setCookie) return response;
+  const headers = new Headers(response.headers);
+  /* __Host- requires Secure, which a plain local http origin cannot store.
+     Rename only in the dev harness and map it back before the Worker sees it. */
+  headers.set(
+    "set-cookie",
+    setCookie
+      .replace(/__Host-avenoris_session=/g, "avenoris_session=")
+      .replace(/;\s*Secure/gi, ""),
+  );
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+async function localWorkerFetch(request) {
+  const cookie = request.headers.get("cookie") || "";
+  if (!origin.startsWith("https") && cookie.includes("avenoris_session=")) {
+    const headers = new Headers(request.headers);
+    headers.set("cookie", cookie.replace(/(?<![-_])avenoris_session=/g, "__Host-avenoris_session="));
+    request = new Request(request, { headers });
+  }
+  return localCookies(await worker.fetch(request, env));
+}
 
 const server = Bun.serve({
   hostname: "127.0.0.1",
@@ -131,11 +163,10 @@ const server = Bun.serve({
         expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString(),
         agentIds: Array.from({ length: 7 }, () => crypto.randomUUID()),
       });
-      const me = await worker.fetch(
+      const me = await localWorkerFetch(
         new Request(`${origin}/api/auth/me`, {
           headers: { cookie: `__Host-avenoris_session=${token}` },
         }),
-        env,
       );
       const payload = await me.text();
       return new Response(payload, {
@@ -192,10 +223,16 @@ const server = Bun.serve({
       });
     }
 
+    if (request.method === "GET" && (url.pathname === "/apps" || url.pathname === "/apps/")) {
+      return Response.redirect(`${origin}/os/apps.html`, 302);
+    }
+
     if (request.method === "GET" && osAssets.has(url.pathname)) {
       const file = osAssets.get(url.pathname);
       const type = file.endsWith(".css")
         ? "text/css; charset=utf-8"
+        : file.endsWith(".html")
+          ? "text/html; charset=utf-8"
         : file.endsWith(".woff2")
           ? "font/woff2"
           : file.endsWith(".svg")
@@ -220,7 +257,7 @@ const server = Bun.serve({
       url.pathname === "/login" ||
       url.pathname === "/login/"
     ) {
-      return worker.fetch(request, env);
+      return localWorkerFetch(request);
     }
 
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
@@ -233,7 +270,7 @@ const server = Bun.serve({
     }
 
     if (url.pathname.startsWith("/api/")) {
-      return worker.fetch(request, env);
+      return localWorkerFetch(request);
     }
 
     return Response.json(

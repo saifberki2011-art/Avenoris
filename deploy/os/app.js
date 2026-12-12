@@ -122,6 +122,7 @@ const NAV_GROUPS = [
     items: [
       { id: 'ai-engine', label: 'AI engine', icon: 'ai' },
       { id: 'integrations', label: 'Integrations', icon: 'integrations' },
+      { id: 'apps', label: 'App connections', icon: 'team' },
       { id: 'n8n', label: 'n8n workflows', icon: 'workflows' }
     ]
   },
@@ -174,6 +175,7 @@ const AGENCY_NAV_GROUPS = [
     items: [
       { id: 'business-brains', label: 'Business brains', icon: 'memory' },
       { id: 'integrations', label: 'Integrations', icon: 'integrations' },
+      { id: 'apps', label: 'App connections', icon: 'team' },
       { id: 'ai-engine', label: 'AI engine', icon: 'ai' },
       { id: 'n8n', label: 'n8n workflows', icon: 'workflows' }
     ]
@@ -201,7 +203,7 @@ const ROUTE_TITLES = Object.fromEntries([...NAV_GROUPS, ...AGENCY_NAV_GROUPS].fl
 const ROUTES = new Set(Object.keys(ROUTE_TITLES));
 ROUTE_TITLES['workspace-settings'] = 'Workspace settings';
 ROUTES.add('workspace-settings');
-const OWNER_ROUTES = new Set(['overview', 'clients', 'customers', 'business-brains', 'platform']);
+const OWNER_ROUTES = new Set(['overview', 'clients', 'customers', 'business-brains', 'apps', 'platform']);
 
 const state = {
   me: null,
@@ -704,7 +706,7 @@ async function loadWorkspace() {
       optional('/api/business/agent-center'),
       optional('/api/business/assistant/history')
     ]);
-    const [usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerAudit, ownerRequests, leadsData, notificationsData, budgetData] = await Promise.all([
+    const [usage, usageLimits, team, memory, workflows, orchestrations, integrations, composio, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerAudit, ownerRequests, leadsData, notificationsData, budgetData] = await Promise.all([
       optional('/api/business/ai-usage'),
       optional('/api/business/usage-limits'),
       optional('/api/business/team'),
@@ -712,6 +714,7 @@ async function loadWorkspace() {
       optional('/api/business/workflows'),
       optional('/api/business/orchestrations'),
       optional('/api/business/integrations'),
+      isPlatformOwner() ? optional('/api/owner/composio') : optional('/api/business/integrations/composio'),
       optional('/api/business/documents'),
       optional('/api/business/tools'),
       optional('/api/business/tools/executions'),
@@ -731,7 +734,7 @@ async function loadWorkspace() {
       optional('/api/business/ai-budget')
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, agentCenter, assistantHistory, usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerRequests, leads: leadsData, notifications: notificationsData, aiBudget: budgetData };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, agentCenter, assistantHistory, usage, usageLimits, team, memory, workflows, orchestrations, integrations, composio, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerRequests, leads: leadsData, notifications: notificationsData, aiBudget: budgetData };
     state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
@@ -806,15 +809,16 @@ function showApp() {
 }
 
 async function loadPlatformWorkspace() {
-  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, agentCenter: null, assistantHistory: null, usage: null, usageLimits: null, team: null, owner: null, ownerRequests: null, customers: null, agents: null, automations: null, aiBudget: null };
+  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, agentCenter: null, assistantHistory: null, usage: null, usageLimits: null, team: null, owner: null, ownerRequests: null, customers: null, composio: null, agents: null, automations: null, aiBudget: null };
   showApp();
   renderNav();
   try {
-    const [owner, audit, requests, customers, health, automations] = await Promise.all([
+    const [owner, audit, requests, customers, composio, health, automations] = await Promise.all([
       optional('/api/owner/overview'),
       optional('/api/owner/audit'),
       optional('/api/owner/requests'),
       optional('/api/owner/customers'),
+      optional('/api/owner/composio'),
       optional('/api/health'),
       state.me?.activeBusiness ? optional('/api/business/automations') : Promise.resolve(null)
     ]);
@@ -822,6 +826,7 @@ async function loadPlatformWorkspace() {
     state.data.automations = automations;
     state.data.ownerRequests = requests;
     state.data.customers = customers;
+    state.data.composio = composio;
     state.data.health = health;
     if (owner && !owner.__unavailable && audit && !audit.__unavailable) owner.audit = audit.audit || [];
     state.lastSync = new Date();
@@ -973,6 +978,7 @@ function renderPage() {
     workflows: renderWorkflowsPage,
     orchestrator: renderOrchestratorPage,
     integrations: renderIntegrationsPage,
+    apps: renderComposioPage,
     n8n: renderN8nPage,
     'ai-engine': renderAiEnginePage,
     activity: renderActivityPage,
@@ -2512,6 +2518,365 @@ function integrationCard(entry, connection) {
       <button class="button small secondary" type="button" data-integration-disconnect="${esc(entry.id)}">Disconnect</button>
     </div>` : ''}
   </article>`;
+}
+
+/* — Composio app connections — */
+const COMPOSIO_TONES = {
+  verified: 'live',
+  active: 'attention',
+  pending: 'paused',
+  failed: 'failed',
+  expired: 'failed',
+  revoked: 'failed',
+  disconnected: 'idle'
+};
+
+function composioLabel(status) {
+  return String(status || 'not connected').replaceAll('_', ' ');
+}
+
+function composioConnection(connections, toolkit) {
+  return (connections || []).find((row) => row.toolkit === toolkit) || null;
+}
+
+function composioAppCard(entry, connection, { businessId = null, customer = false } = {}) {
+  const status = connection?.status || 'not_connected';
+  const tone = COMPOSIO_TONES[status] || 'idle';
+  const googleNote = entry.google ? 'Optional' : entry.category;
+  return `<article class="composio-app" data-composio-app="${esc(entry.toolkit)}">
+    <div class="composio-app-head">
+      <span class="composio-mark">${esc(entry.mark)}</span>
+      <span class="state ${tone}">${statusDot(tone === 'failed' ? 'failed' : tone === 'live' ? 'live' : tone === 'attention' ? 'attention' : 'idle')}${esc(composioLabel(status))}</span>
+    </div>
+    <div><h3>${esc(entry.name)}</h3><p class="composio-kind">${esc(googleNote)} · ${connection?.accountConfigured ? 'account linked' : 'no account'}</p></div>
+    <p class="composio-copy">${esc(entry.description)}</p>
+    ${connection ? `<div class="composio-facts">
+      <span>${connection.label ? esc(short(connection.label, 34)) : 'Account id not shown'}</span>
+      <span>${connection.lastVerifiedAt ? `verified ${esc(relative(connection.lastVerifiedAt))}` : connection.lastCheckedAt ? `checked ${esc(relative(connection.lastCheckedAt))}` : 'never checked'}</span>
+      ${connection.lastTestDetail ? `<span class="composio-test-detail">${esc(short(connection.lastTestDetail, 100))}</span>` : ''}
+      ${connection.statusReason ? `<span class="composio-test-detail">${esc(short(connection.statusReason, 100))}</span>` : ''}
+    </div>` : ''}
+    <div class="composio-app-foot">
+      ${connection ? `<div class="composio-actions">
+        <button class="button small secondary" type="button" data-composio-check="${esc(entry.toolkit)}"${businessId ? ` data-business-id="${esc(businessId)}"` : ''}>Check read</button>
+        <button class="button small ghost" type="button" data-composio-disconnect="${esc(entry.toolkit)}"${businessId ? ` data-business-id="${esc(businessId)}"` : ''}>Disconnect</button>
+      </div>` : customer ? '<span class="panel-meta">Use the private link to connect.</span>' : `<span class="panel-meta">Waiting for the customer link.</span>`}
+      ${entry.requiresTestInput && connection ? `<label class="composio-test-input"><span>${esc(entry.requiresTestInput)}</span><input data-composio-test-input="${esc(entry.toolkit)}" placeholder="Spreadsheet id" autocomplete="off"></label>` : ''}
+    </div>
+  </article>`;
+}
+
+function composioAppDirectory(catalog, connections, options = {}) {
+  return `<div class="composio-grid">${catalog.map((entry) => composioAppCard(entry, composioConnection(connections, entry.toolkit), options)).join('')}</div>`;
+}
+
+function composioConnectionSummary(connections) {
+  const connected = (connections || []).filter((row) => ['active', 'verified'].includes(row.status)).length;
+  const verified = (connections || []).filter((row) => row.status === 'verified').length;
+  return { connected, verified };
+}
+
+function renderComposioBusiness(env) {
+  const connections = env.connections || [];
+  const summary = composioConnectionSummary(connections);
+  const usage = env.usage || {};
+  const limits = env.limits || {};
+  const remaining = Math.max(0, Number(limits.monthlyToolLimit || 0) - Number(usage.toolCalls || 0));
+  return `
+    ${pageHead('Workspace / Connections', 'App connections', 'Customers connect their own Gmail, calendar, CRM and workspace accounts through one private link. Avenoris sees the tenant status, not the provider password.', `<span class="head-meta">${summary.verified} healthy · ${summary.connected} active</span>`)}
+    ${!env.configured ? notice('Composio is not configured on this server. Add COMPOSIO_API_KEY as a Worker secret. The key must never go in the browser or Git.', 'warning', 'lock') : ''}
+    ${!env.encryptionConfigured ? notice('INTEGRATION_ENCRYPTION_KEY is missing. A private link cannot be stored until it is set.', 'warning', 'lock') : ''}
+    ${metrics([
+      { label: 'Active', count: summary.connected, note: 'accounts linked' },
+      { label: 'Healthy', count: summary.verified, note: 'read test passed' },
+      { label: 'Calls this month', count: Number(usage.toolCalls || 0), note: `${remaining} left in the tenant cap` },
+      { label: 'Failures', count: Number(usage.failures || 0), note: 'kept in the audit trail' }
+    ])}
+    <div class="grid-main" style="margin-top:16px">
+      <div class="stack">
+        <section class="panel">
+          <div class="panel-head"><h2>Available applications</h2><span class="panel-meta">${env.catalog?.length || 0} apps · read only</span></div>
+          <div class="panel-body">${composioAppDirectory(env.catalog || [], connections)}
+            <p class="section-note" style="margin-top:12px">Google is optional. No connection is called healthy until a harmless read succeeds. No write tool is enabled in this layer.</p>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Read activity</h2><span class="panel-meta">tenant scoped</span></div>
+          ${(env.executions || []).length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Time</th><th>App</th><th>Tool</th><th>Status</th><th>Error</th></tr></thead><tbody>${env.executions.map((row) => `<tr><td>${esc(timeFormat.format(new Date(row.createdAt)))}</td><td>${esc(row.toolkit)}</td><td><code>${esc(row.tool)}</code></td><td>${statusPill(row.status)}</td><td>${esc(short(row.error || '—', 60))}</td></tr>`).join('')}</tbody></table></div>` : `<div class="panel-body"><div class="small-empty">No Composio read has run for this workspace.</div></div>`}
+        </section>
+      </div>
+      <div class="stack">
+        ${panel('Private app link', env.link?.status || 'not created', `<div class="panel-body"><div class="fact-list">
+          <div class="fact-row"><span>Status</span><strong>${esc(env.link?.status || 'not created')}</strong></div>
+          <div class="fact-row"><span>Hint</span><strong>${esc(env.link?.hint || '—')}</strong></div>
+          <div class="fact-row"><span>Expires</span><strong>${env.link?.expiresAt ? esc(date(env.link.expiresAt)) : '—'}</strong></div>
+        </div><p class="section-note" style="margin-top:10px">The Avenoris owner creates and revokes this link. The raw token is never stored.</p></div>`)}
+        ${panel('n8n service access', env.serviceToken?.configured ? 'configured' : 'not configured', `<div class="panel-body">
+          <p class="section-note">A workflow can call only the read tools enabled for this tenant. Send the token in <code>x-avenoris-composio-token</code> and send a unique idempotency key.</p>
+          ${env.serviceToken?.configured ? `<div class="fact-row"><span>Token</span><strong>${esc(env.serviceToken.hint)}</strong></div>` : ''}
+          <div class="form-actions" style="margin-top:10px"><button class="button small secondary" type="button" data-composio-service-token>${env.serviceToken?.configured ? 'Rotate n8n token' : 'Create n8n token'}</button>${env.serviceToken?.configured ? '<button class="button small ghost" type="button" data-composio-service-token-revoke>Revoke</button>' : ''}</div>
+          ${state.composioToken?.scope === 'business' ? `<div class="customer-secret"><span>Shown once</span><code>${esc(state.composioToken.token)}</code><button class="button small secondary" type="button" data-composio-copy="${esc(state.composioToken.token)}">Copy</button></div>` : ''}
+        </div>`)}
+        ${panel('Limits', `${limits.monthlyToolLimit || 0} calls / month`, `<div class="panel-body"><div class="composio-usage"><div class="composio-progress"><span style="width:${Math.min(100, Number(limits.percent || 0))}%"></span></div><p class="section-note">${number(usage.toolCalls || 0)} calls and ${number(usage.failures || 0)} failures this month. Limits are set by Avenoris and fail closed.</p></div></div>`)}
+      </div>
+    </div>`;
+}
+
+function renderComposioOwner(env) {
+  const businesses = env.businesses || [];
+  const connectedCustomers = businesses.filter((row) => composioConnectionSummary(row.connections).connected > 0).length;
+  const verified = businesses.reduce((sum, row) => sum + composioConnectionSummary(row.connections).verified, 0);
+  const project = env.project || {};
+  const reported = project.reported;
+  const hobby = project.limits?.hobby || {};
+  const reportedCalls = Number(reported?.totals?.toolCalls || 0);
+  const remaining = Math.max(0, Number(hobby.toolCallsPerMonth || 0) - reportedCalls);
+  return `
+    ${pageHead('Agency / Connections', 'App connections', 'One private link per customer. Composio holds the provider tokens; Avenoris owns the tenant boundary, the read allowlist and the usage guard.', `<span class="head-meta">${env.configured ? 'Composio configured' : 'Not configured'}</span>`)}
+    ${!env.configured ? notice('Composio is not configured. Add COMPOSIO_API_KEY as a Worker secret. No app connection can start until it is set.', 'warning', 'lock') : ''}
+    ${metrics([
+      { label: 'Customers', count: businesses.length, note: `${connectedCustomers} with an active app` },
+      { label: 'Healthy accounts', count: verified, note: 'read test passed' },
+      { label: 'Local calls', count: Number(project.local?.toolCalls || 0), note: `${number(project.local?.failures || 0)} failed` },
+      { label: 'Reported free capacity', count: reported ? remaining : 0, note: reported ? 'from the project usage API' : 'sync usage to read it' }
+    ])}
+    <div class="grid-main" style="margin-top:16px">
+      <div class="stack">
+        <section class="panel">
+          <div class="panel-head"><h2>Customers and connected apps</h2><span class="panel-meta">${businesses.length} tenant${businesses.length === 1 ? '' : 's'}</span></div>
+          ${businesses.length ? `<div class="table-wrap"><table class="data composio-customer-table"><thead><tr><th>Customer</th><th>Apps</th><th>Link</th><th>Calls / limit</th><th>n8n</th><th></th></tr></thead><tbody>
+            ${businesses.map((row) => {
+              const summary = composioConnectionSummary(row.connections);
+              return `<tr>
+                <td><strong>${esc(row.business.name)}</strong><span class="task-sub">${esc(row.business.status)} · ${esc(row.business.slug || row.business.id)}</span></td>
+                <td><span class="status-line"><span class="status-dot ${summary.verified ? 'live' : summary.connected ? 'attention' : 'idle'}"></span>${summary.verified ? `${summary.verified} healthy` : summary.connected ? `${summary.connected} active` : 'none'}</span><span class="task-sub">${esc((row.connections || []).map((item) => item.name).join(', ') || 'no accounts')}</span></td>
+                <td><span class="status-line"><span class="status-dot ${row.link?.status === 'active' ? 'live' : 'idle'}"></span>${esc(row.link?.status || 'not created')}</span><span class="task-sub">${esc(row.link?.hint || '—')}</span></td>
+                <td><strong>${number(row.usage?.toolCalls || 0)} / ${number(row.limits?.monthlyToolLimit || 0)}</strong><span class="composio-progress inline"><span style="width:${row.limits?.monthlyToolLimit ? Math.min(100, Math.round((Number(row.usage?.toolCalls || 0) / row.limits.monthlyToolLimit) * 100)) : 0}%"></span></span></td>
+                <td>${row.serviceToken?.configured ? '<span class="status-line"><span class="status-dot live"></span>configured</span>' : '<span class="customer-muted">off</span>'}</td>
+                <td class="num"><button class="button small secondary" type="button" data-composio-customer="${esc(row.business.id)}">Open</button></td>
+              </tr>`;
+            }).join('')}
+          </tbody></table></div>` : `<div class="panel-body">${empty('No customers yet', 'Create a customer tenant first. Then issue one private app link.', 'team')}</div>`}
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Project usage</h2><span class="panel-meta">official API + local guard</span></div>
+          <div class="panel-body">
+            <div class="composio-usage-head"><div><strong>${reported ? number(reportedCalls) : 'Not synced'}</strong><span>reported tool calls this month</span></div><div><strong>${number(project.local?.toolCalls || 0)}</strong><span>counted locally for the guard</span></div><div><strong>${reported ? number(remaining) : '—'}</strong><span>remaining on Hobby, if that is the plan</span></div></div>
+            <div class="composio-progress"><span style="width:${hobby.toolCallsPerMonth ? Math.min(100, Math.round((reportedCalls / hobby.toolCallsPerMonth) * 100)) : 0}%"></span></div>
+            <div class="form-actions" style="margin-top:12px"><button class="button secondary small" type="button" data-composio-sync-usage>${icon('refresh')} Sync project usage</button><span class="panel-meta">${reported ? `read ${esc(relative(reported.fetchedAt))}` : 'no cache yet'} · ${esc(project.limits?.source || 'plan not exposed by the API')}</span></div>
+            <div class="fact-list" style="margin-top:12px">
+              <div class="fact-row"><span>Configured plan</span><strong>${esc(project.limits?.plan || 'hobby')}</strong></div>
+              <div class="fact-row"><span>Hobby tool calls</span><strong>${number(hobby.toolCallsPerMonth || 0)} / month</strong></div>
+              <div class="fact-row"><span>Hobby managed-app calls</span><strong>${number(hobby.managedAppToolCallsPerMonth || 0)} / month</strong></div>
+              <div class="fact-row"><span>Hobby trigger events</span><strong>${number(hobby.triggerEventsPerMonth || 0)} / month</strong></div>
+              <div class="fact-row"><span>Local trigger events</span><strong>${number(project.local?.triggerEvents || 0)} · not enabled</strong></div>
+              <div class="fact-row"><span>Project guard</span><strong>${number(project.limits?.projectMonthlyToolLimit || 0)} calls / month</strong></div>
+            </div>
+            ${(reported?.byToolkit || []).length ? `<div class="composio-mini-list" style="margin-top:12px">${reported.byToolkit.map((row) => `<div><span class="composio-mini-mark">${esc(String(row.key || '?').slice(0, 2).toUpperCase())}</span><span><strong>${esc(row.key)}</strong><small>${number(row.count)} calls · ${number(row.events)} events</small></span></div>`).join('')}</div>` : ''}
+            <p class="section-note" style="margin-top:10px">The Composio API does not report the plan name or trigger usage. The plan above is a configured assumption. Trigger events are not enabled in Avenoris; the local count stays zero. No upgrade or payment is ever started here.</p>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Failures and API errors</h2><span class="panel-meta">last ${(env.recentFailures || []).length} records</span></div>
+          ${(env.recentFailures || []).length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Time</th><th>Customer</th><th>App</th><th>Status</th><th>Detail</th></tr></thead><tbody>${env.recentFailures.map((row) => `<tr><td>${esc(timeFormat.format(new Date(row.createdAt)))}</td><td>${esc(row.businessName)}</td><td>${esc(row.toolkit)}</td><td>${statusPill(row.status)}</td><td>${esc(short(row.detail || row.code || '—', 80))}</td></tr>`).join('')}</tbody></table></div>` : `<div class="panel-body"><div class="small-empty">No failed Composio call is stored.</div></div>`}
+        </section>
+      </div>
+      <div class="stack">
+        ${panel('App catalog', 'read only', `<div class="panel-body"><div class="composio-mini-list">${(env.catalog || []).map((entry) => `<div><span class="composio-mini-mark">${esc(entry.mark)}</span><span><strong>${esc(entry.name)}</strong><small>${esc(entry.category)}${entry.google ? ' · Google optional' : ''}</small></span></div>`).join('')}</div><p class="section-note" style="margin-top:10px">Only harmless read tools are enabled. Write actions are not part of this layer.</p></div>`)}
+        ${panel('Tenant boundary', 'enforced in SQL', `<div class="panel-body"><p class="section-note" style="margin:0">Every app row stores the real business id. A customer link resolves to one business. An n8n service token resolves to one business. A tool call re-checks that the connected account belongs to that business before it reaches Composio.</p></div>`)}
+        ${panel('Google restriction', 'not bypassed', `<div class="panel-body"><p class="section-note" style="margin:0">Google may block or expire a connection when its OAuth app is unverified or in testing. Avenoris records that result and asks the customer to reconnect. It does not bypass Google verification, age rules or consent policy.</p></div>`)}
+      </div>
+    </div>`;
+}
+
+function renderComposioPage() {
+  const env = state.data?.composio;
+  if (!env || env.__unavailable) {
+    $('#view').innerHTML = `${pageHead('Connections / Apps', 'App connections', 'Composio connects customer accounts without exposing provider tokens to Avenoris.')}
+      ${notice(env?.message || 'The Composio API is unavailable. No connection state is inferred.', 'warning')}`;
+    return;
+  }
+  $('#view').innerHTML = isPlatformOwner() && Array.isArray(env.businesses)
+    ? renderComposioOwner(env)
+    : renderComposioBusiness(env);
+}
+
+function composioRow(businessId) {
+  return (state.data?.composio?.businesses || []).find((row) => row.business.id === businessId) || null;
+}
+
+function openComposioCustomer(businessId) {
+  const row = composioRow(businessId);
+  if (!row) return;
+  state.composioInspectorBusiness = businessId;
+  const link = state.composioLink?.businessId === businessId ? state.composioLink : null;
+  const token = state.composioToken?.businessId === businessId ? state.composioToken : null;
+  const connections = row.connections || [];
+  openInspector(`
+    <p class="detail-kicker">Agency / App connections</p>
+    <div class="detail-head"><span class="glyph">${icon('team')}</span><div><h2 id="inspector-title">${esc(row.business.name)}</h2><p>${esc(row.business.slug || row.business.id)} · ${esc(row.business.status)}</p></div></div>
+    <section class="detail-section"><h3>Private customer link</h3>
+      <div class="detail-grid"><div class="detail-field"><span>Status</span><strong>${esc(row.link?.status || 'not created')}</strong></div><div class="detail-field"><span>Hint</span><strong>${esc(row.link?.hint || '—')}</strong></div><div class="detail-field"><span>Expires</span><strong>${esc(row.link?.expiresAt ? date(row.link.expiresAt) : '—')}</strong></div></div>
+      ${link ? `<div class="customer-secret"><span>New link, shown once</span><code>${esc(link.url)}</code><button class="button small secondary" type="button" data-composio-copy="${esc(link.url)}">Copy link</button></div>` : ''}
+      <div class="form-actions compact"><button class="button primary small" type="button" data-composio-create-link="${esc(businessId)}">${icon('refresh')} ${row.link?.status === 'active' ? 'Replace link' : 'Create link'}</button>${row.link?.status === 'active' ? `<button class="button danger small" type="button" data-composio-revoke-link="${esc(businessId)}">Revoke</button>` : ''}</div>
+      <p class="section-note">Send this one link to the customer. It opens only this tenant's app page and expires after 30 days.</p>
+    </section>
+    <section class="detail-section"><h3>Connected apps</h3>
+      ${connections.length ? `<div class="composio-detail-list">${connections.map((connection) => `<div class="composio-detail-row"><span class="composio-mark small">${esc(connection.mark)}</span><span><strong>${esc(connection.name)}</strong><small>${esc(connection.label || connection.statusReason || 'No account label')} · ${esc(connection.lastTestDetail || 'no read test')}</small></span><span class="state ${COMPOSIO_TONES[connection.status] || 'idle'}">${esc(composioLabel(connection.status))}</span><div><button class="button small secondary" type="button" data-composio-check="${esc(connection.toolkit)}" data-business-id="${esc(businessId)}">Check</button><button class="button small ghost" type="button" data-composio-disconnect="${esc(connection.toolkit)}" data-business-id="${esc(businessId)}">Disconnect</button></div></div>`).join('')}</div>` : '<p class="section-note">No app account is connected. The customer must open the private link.</p>'}
+    </section>
+    <section class="detail-section"><h3>Usage limit</h3>
+      <form id="composio-limits-form" data-business-id="${esc(businessId)}" class="form-stack compact-form">
+        <div class="form-row"><label class="field grow"><span>Monthly calls</span><input name="monthlyToolLimit" type="number" min="1" max="100000" value="${number(row.limits?.monthlyToolLimit || 500)}" required></label><label class="field grow"><span>Monthly failures</span><input name="monthlyFailureLimit" type="number" min="1" max="10000" value="${number(row.limits?.monthlyFailureLimit || 50)}" required></label></div>
+        <label class="composio-toggle"><input name="enabled" type="checkbox"${row.limits?.enabled ? ' checked' : ''}><span>Allow read calls for this customer</span></label>
+        <div class="form-actions compact"><button class="button small primary" type="submit">Save limit</button><span class="panel-meta">${number(row.usage?.toolCalls || 0)} used this month</span></div>
+      </form>
+    </section>
+    <section class="detail-section"><h3>n8n service token</h3>
+      <div class="detail-grid"><div class="detail-field"><span>Status</span><strong>${row.serviceToken?.configured ? 'configured' : 'not configured'}</strong></div><div class="detail-field"><span>Hint</span><strong>${esc(row.serviceToken?.hint || '—')}</strong></div></div>
+      ${token ? `<div class="customer-secret"><span>Token, shown once</span><code>${esc(token.token)}</code><button class="button small secondary" type="button" data-composio-copy="${esc(token.token)}">Copy</button></div><p class="section-note">Call <code>POST /api/public/composio/execute/${esc(businessId)}</code> with header <code>x-avenoris-composio-token</code> and a unique idempotency key. Only the read tools above are allowed.</p>` : ''}
+      <div class="form-actions compact"><button class="button small secondary" type="button" data-composio-service-token data-business-id="${esc(businessId)}">${row.serviceToken?.configured ? 'Rotate token' : 'Create token'}</button>${row.serviceToken?.configured ? `<button class="button small ghost" type="button" data-composio-service-token-revoke data-business-id="${esc(businessId)}">Revoke</button>` : ''}</div>
+    </section>`);
+}
+
+async function refreshComposio({ keepInspector = false } = {}) {
+  try {
+    const envelope = await api(isPlatformOwner() ? '/api/owner/composio' : '/api/business/integrations/composio');
+    state.data.composio = envelope;
+    renderPage();
+    if (keepInspector && isPlatformOwner() && state.composioInspectorBusiness) {
+      openComposioCustomer(state.composioInspectorBusiness);
+    }
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function syncComposioUsage() {
+  try {
+    await api('/api/owner/composio/usage', { method: 'POST', headers: csrfJson(), body: '{}' });
+    toast('Project usage synced from Composio.');
+    await refreshComposio();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function createComposioCustomerLink(businessId) {
+  try {
+    const result = await api(`/api/owner/composio/businesses/${encodeURIComponent(businessId)}/link`, { method: 'POST', headers: csrfJson(), body: '{}' });
+    state.composioLink = { businessId, ...result.link };
+    toast('Private app link created. Copy it now; it will not be shown again.');
+    await refreshComposio({ keepInspector: true });
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function revokeComposioCustomerLink(businessId) {
+  if (!window.confirm('Revoke this private app link? The customer cannot open it again.')) return;
+  try {
+    await api(`/api/owner/composio/businesses/${encodeURIComponent(businessId)}/link`, { method: 'DELETE', headers: csrfJson(), body: '{}' });
+    state.composioLink = null;
+    toast('Private app link revoked.');
+    await refreshComposio({ keepInspector: true });
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function issueComposioServiceToken(businessId = null) {
+  try {
+    const path = businessId
+      ? `/api/owner/composio/businesses/${encodeURIComponent(businessId)}/service-token`
+      : '/api/business/integrations/composio/service-token';
+    const result = await api(path, { method: 'POST', headers: csrfJson(), body: '{}' });
+    state.composioToken = { businessId, scope: businessId ? 'owner' : 'business', token: result.token.token, hint: result.token.hint };
+    toast('n8n service token created. Copy it now; it is shown once.');
+    if (businessId) await refreshComposio({ keepInspector: true });
+    else await refreshComposio();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function revokeComposioServiceToken(businessId = null) {
+  if (!window.confirm('Revoke the n8n service token? Workflows that use it will stop.')) return;
+  try {
+    const path = businessId
+      ? `/api/owner/composio/businesses/${encodeURIComponent(businessId)}/service-token`
+      : '/api/business/integrations/composio/service-token';
+    await api(path, { method: 'DELETE', headers: csrfJson(), body: '{}' });
+    state.composioToken = null;
+    toast('n8n service token revoked.');
+    if (businessId) await refreshComposio({ keepInspector: true });
+    else await refreshComposio();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function saveComposioLimits(form) {
+  const businessId = form.dataset.businessId;
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    const data = new FormData(form);
+    await api(`/api/owner/composio/businesses/${encodeURIComponent(businessId)}/limits`, {
+      method: 'PUT',
+      headers: csrfJson(),
+      body: JSON.stringify({
+        monthlyToolLimit: Number(data.get('monthlyToolLimit')),
+        monthlyFailureLimit: Number(data.get('monthlyFailureLimit')),
+        enabled: data.get('enabled') === 'on'
+      })
+    });
+    toast('Usage limit saved.');
+    await refreshComposio({ keepInspector: true });
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message);
+  }
+}
+
+async function checkComposioConnection(toolkit, businessId = null) {
+  const spreadsheet = document.querySelector(`[data-composio-test-input="${toolkit}"]`)?.value.trim();
+  try {
+    const path = businessId
+      ? `/api/owner/composio/businesses/${encodeURIComponent(businessId)}/connections/${encodeURIComponent(toolkit)}/check`
+      : `/api/business/integrations/composio/connections/${encodeURIComponent(toolkit)}/check`;
+    const result = await api(path, {
+      method: 'POST',
+      headers: csrfJson(),
+      body: JSON.stringify(spreadsheet ? { spreadsheetId: spreadsheet } : {})
+    });
+    toast(result.connection?.status === 'verified' ? 'Read test passed. The connection is healthy.' : `Connection is ${composioLabel(result.connection?.status)}.`);
+    await refreshComposio({ keepInspector: Boolean(businessId) });
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function disconnectComposioConnection(toolkit, businessId = null) {
+  if (!window.confirm('Disconnect this app and remove the account from Composio?')) return;
+  try {
+    const path = businessId
+      ? `/api/owner/composio/businesses/${encodeURIComponent(businessId)}/connections/${encodeURIComponent(toolkit)}/disconnect`
+      : `/api/business/integrations/composio/connections/${encodeURIComponent(toolkit)}/disconnect`;
+    await api(path, { method: 'POST', headers: csrfJson(), body: '{}' });
+    toast('The app account was removed.');
+    await refreshComposio({ keepInspector: Boolean(businessId) });
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function copyComposioValue(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    toast('Copied.');
+  } catch {
+    toast('Could not copy. Select the value and copy it manually.');
+  }
 }
 
 function renderIntegrationsPage() {
@@ -7024,6 +7389,23 @@ function init() {
     const notificationRead = target.closest('[data-notification-read]');
     if (notificationRead) { event.preventDefault(); markNotificationRead(notificationRead.dataset.notificationRead); return; }
     if (target.closest('[data-notification-read-all]')) { event.preventDefault(); markAllNotificationsRead(); return; }
+    if (target.closest('[data-composio-sync-usage]')) { event.preventDefault(); syncComposioUsage(); return; }
+    const composioCustomer = target.closest('[data-composio-customer]');
+    if (composioCustomer) { event.preventDefault(); openComposioCustomer(composioCustomer.dataset.composioCustomer); return; }
+    const composioCreateLink = target.closest('[data-composio-create-link]');
+    if (composioCreateLink) { event.preventDefault(); createComposioCustomerLink(composioCreateLink.dataset.composioCreateLink); return; }
+    const composioRevokeLink = target.closest('[data-composio-revoke-link]');
+    if (composioRevokeLink) { event.preventDefault(); revokeComposioCustomerLink(composioRevokeLink.dataset.composioRevokeLink); return; }
+    const composioCheck = target.closest('[data-composio-check]');
+    if (composioCheck) { event.preventDefault(); checkComposioConnection(composioCheck.dataset.composioCheck, composioCheck.dataset.businessId || null); return; }
+    const composioDisconnect = target.closest('[data-composio-disconnect]');
+    if (composioDisconnect) { event.preventDefault(); disconnectComposioConnection(composioDisconnect.dataset.composioDisconnect, composioDisconnect.dataset.businessId || null); return; }
+    const composioTokenRevoke = target.closest('[data-composio-service-token-revoke]');
+    if (composioTokenRevoke) { event.preventDefault(); revokeComposioServiceToken(composioTokenRevoke.dataset.businessId || null); return; }
+    const composioToken = target.closest('[data-composio-service-token]');
+    if (composioToken) { event.preventDefault(); issueComposioServiceToken(composioToken.dataset.businessId || null); return; }
+    const composioCopy = target.closest('[data-composio-copy]');
+    if (composioCopy) { event.preventDefault(); copyComposioValue(composioCopy.dataset.composioCopy); return; }
     const customerNew = target.closest('[data-customer-new]');
     if (customerNew) { event.preventDefault(); openCustomerCreate(); return; }
     const customerOpen = target.closest('[data-customer-open]');
@@ -7184,6 +7566,7 @@ function init() {
     if (event.target.id === 'customer-create-form') { event.preventDefault(); createCustomerFromForm(event.target); }
     if (event.target.id === 'customer-workflow-form') { event.preventDefault(); mapCustomerWorkflow(event.target); }
     if (event.target.id === 'customer-delete-form') { event.preventDefault(); deleteCustomerFromForm(event.target); }
+    if (event.target.id === 'composio-limits-form') { event.preventDefault(); saveComposioLimits(event.target); }
   });
 
   $('#view').addEventListener('input', (event) => {

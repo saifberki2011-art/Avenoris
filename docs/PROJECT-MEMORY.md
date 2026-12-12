@@ -1055,3 +1055,55 @@ is calendar-based.
   checks pass. The fix is not deployed. A true full dump still needs an
   authenticated `bun x wrangler d1 export <database> --remote --output=<file>.sql`,
   then a restore into a fresh database. Production remains on `37addbb`.
+
+### 2026-12-12 — Composio app integration layer
+
+- Branch `mission/composio-integration` starts at `9aa303f`, which preserves the
+  unfinished customer-onboarding work. The previous mission is not continued.
+  Existing agents, Groq Free, n8n, auth, tenant isolation and customer pages
+  were left in place.
+- Added migration `0024_composio.sql`: auth configs, tenant connections,
+  single-use callback states, hashed customer links, hashed n8n service tokens,
+  per-tenant limits, local usage, redacted executions, project usage cache and
+  events. It is applied by the existing boot migration runner; no remote D1
+  migration was run and production is unchanged.
+- Added `deploy/tenant/composio.js` and `composio-routes.js`, wired from
+  `platform-routes.js`. The official v3.1 base and managed auth-config scopes
+  were checked against the current docs. Only eight apps and their read tools
+  are allowed. Composio holds provider tokens; D1 never stores them.
+- Security model: real `business_id` on every row; Composio user id
+  `avenoris_<business uuid>`; callback state and account id checked against the
+  pending tenant row; link and service tokens stored only as SHA-256 hashes;
+  customer links use `x-avenoris-apps`; n8n uses
+  `x-avenoris-composio-token`; local monthly limits fail closed; execution args
+  and results are redacted; write tools are refused before the provider call.
+- Added owner and business **App connections** UI, customer page `/apps`, a
+  private link flow, disconnect/check controls, limits, n8n token rotation,
+  reported usage, per-toolkit usage, recent failures and plan assumptions.
+  `/apps` redirects to the private page. Customer and agency surfaces stay
+  separate; no public marketing page was added.
+- Local browser inspection at 1440x900 and 390x844: owner page and customer
+  page render; all eight apps show; the mobile table shows customer, app health
+  and Open without page overflow; customer page keeps the link in the URL
+  fragment then sessionStorage; with no key, Connect fails with the truthful
+  "Composio is not configured" error and does not redirect. This is UI evidence,
+  not a real connection test.
+- `bun run check:composio` passes 95 checks with a real Worker, real local D1,
+  real sessions and the Composio HTTP boundary mocked. It covers auth, two
+  isolated customers, links and revocation, Gmail/Sheets/Slack flows, callback
+  replay and account mismatch, expiry, reconnect, cross-tenant denial, n8n
+  reads, idempotency, write denial, 429 retry and exhaustion, 500 failure,
+  usage sync, limits, redaction and tenant deletion.
+- Full `bun run check` exits 0 with 1,920 assertions across the existing suites
+  plus Composio. No paid provider, real Composio account, OAuth screen or
+  external tool call was used. `deploy/check-composio-live.mjs` is the read-only
+  live probe; it skips without `COMPOSIO_API_KEY`.
+- Not verified: any real Composio connection or read action, Google consent and
+  verification, Microsoft admin consent, Slack/Notion/HubSpot managed-app
+  availability, real plan/trigger reporting and a real n8n workflow. The
+  Composio API does not expose the project plan or trigger usage. No write
+  action or trigger is implemented. The layer is not deployed and no production
+  secret, DNS, live connection or paid plan was changed.
+- `check-dashboard` originally failed because the dev harness mapped the test's
+  `__Host-` session cookie twice. The dev harness now maps only the browser
+  cookie name and keeps the test header; `check-dashboard` passes 26 checks.
