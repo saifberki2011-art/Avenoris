@@ -32,6 +32,7 @@ const migrations = [
   "0009_execution.sql",
   "0010_agent_center.sql",
   "0011_agent_daily_usage.sql",
+  "0021_ai_budget.sql", "0022_ai_minute_budget.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrations) {
@@ -661,6 +662,29 @@ assert(
 );
 
 /* --------------------------------------------------------------- approvals */
+
+const formattingTask = await request("/api/business/agents/assistant/tasks", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { prompt: "Return a short onboarding checklist in plain text. Label it DRAFT." },
+});
+assert(formattingTask.response.status === 201, "a formatting instruction runs normally");
+assert(
+  formattingTask.payload.status === "completed",
+  "plain-text output and a draft label are not mistaken for a customer message",
+);
+const negatedTask = await request("/api/business/agents/scheduling/tasks", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { prompt: "List the details needed for Tuesday. Do not book it." },
+});
+assert(negatedTask.response.status === 201, "a negated booking instruction runs normally");
+assert(
+  negatedTask.payload.status === "completed",
+  "a request that says not to book is not held for booking approval",
+);
 
 const approval = await request("/api/business/agents/support/tasks", {
   method: "POST",

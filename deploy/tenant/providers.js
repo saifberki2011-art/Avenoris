@@ -404,8 +404,12 @@ export function resolveProviderChain(env = {}, options = {}) {
   const agentRequested = readString(env, "AI_AGENT_PROVIDER");
   let requested;
   if (freeOnly) {
+    /* A configured free key is a deliberate opt-in and is preferred over the
+       keyless default. The keyless provider stays the last-resort free option
+       only when it is named explicitly or AI_KEYLESS_FALLBACK is set. */
     if (agentRequested && isFreeAgentProvider(agentRequested)) requested = agentRequested;
     else if (isFreeAgentProvider(globalRequested)) requested = globalRequested;
+    else if (readString(env, "GROQ_API_KEY")) requested = "groq";
     else requested = "pollinations";
   } else {
     requested = chatRequested;
@@ -678,7 +682,12 @@ export class OpenAICompatibleProvider {
       );
     }
     if (!response.ok) {
-      throw httpProviderError(response.status, this.providerId, await providerErrorDetail(response));
+      throw httpProviderError(
+        response.status,
+        this.providerId,
+        await providerErrorDetail(response),
+        response.headers,
+      );
     }
     let payload;
     try {
@@ -1125,7 +1134,15 @@ export class AnthropicProvider {
       if (response.status === 400 || response.status === 422) {
         return { ok: false, detail: detail || `HTTP ${response.status}` };
       }
-      return { ok: false, error: httpProviderError(response.status, this.providerId, detail) };
+      return {
+        ok: false,
+        error: httpProviderError(
+          response.status,
+          this.providerId,
+          detail,
+          response.headers,
+        ),
+      };
     }
     let payload;
     try {
@@ -1211,7 +1228,12 @@ export class GeminiProvider {
       );
     }
     if (!response.ok) {
-      throw httpProviderError(response.status, this.providerId, await providerErrorDetail(response));
+      throw httpProviderError(
+        response.status,
+        this.providerId,
+        await providerErrorDetail(response),
+        response.headers,
+      );
     }
     let payload;
     try {
@@ -1279,7 +1301,33 @@ function unreachableMessage(error) {
     : "The AI provider could not be reached.";
 }
 
-function httpProviderError(status, providerId, detail = "") {
+/* Groq reports a relative reset. `retry-after` is seconds on a 429; the
+   `x-ratelimit-reset-requests` value can look like `1m26.4s` or `7.66s`. */
+function retryAfterSeconds(headers) {
+  if (!headers || typeof headers.get !== "function") return null;
+  const retry = headers.get("retry-after");
+  if (retry) {
+    const seconds = Number(retry);
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds);
+    const date = Date.parse(retry);
+    if (Number.isFinite(date)) return Math.max(0, Math.ceil((date - Date.now()) / 1000));
+  }
+  const reset = headers.get("x-ratelimit-reset-requests");
+  if (!reset) return null;
+  let total = 0;
+  let matched = false;
+  const pattern = /(\d+(?:\.\d+)?)(ms|h|m|s)/g;
+  let match;
+  while ((match = pattern.exec(reset))) {
+    matched = true;
+    const value = Number(match[1]);
+    const unit = match[2];
+    total += unit === "ms" ? value / 1000 : unit === "m" ? value * 60 : unit === "h" ? value * 3600 : value;
+  }
+  return matched ? Math.ceil(total) : null;
+}
+
+function httpProviderError(status, providerId, detail = "", headers = null) {
   /* The keyless free provider answers 402 when its next free slot is not ready
      yet. That is a quota answer, not a bad request: retrying at once cannot
      help. Any other provider's 402 means payment or credit is required; it
@@ -1306,26 +1354,40 @@ function httpProviderError(status, providerId, detail = "") {
       providerId,
     );
   }
-  const retryable = status === 429 || status >= 500;
+  /* A 429 means the provider's own window is closed. Waiting 200 ms cannot
+     reopen it, and a retry only consumes another request against the same
+     exhausted bucket. It is reported at once with the provider reset when
+     the provider sent one. */
+  const retryable = status >= 500;
   const code =
     status === 401 || status === 403
       ? "AI_PROVIDER_AUTH_FAILED"
       : status === 429
         ? "AI_PROVIDER_RATE_LIMITED"
         : "AI_PROVIDER_ERROR";
+  const seconds = status === 429 ? retryAfterSeconds(headers) : null;
   const base =
     status === 401 || status === 403
       ? "The AI provider rejected the key."
       : status === 429
-        ? "The AI provider is rate limiting requests. Try again later."
+        ? "The AI provider reached its rate limit. It was not retried."
         : "The AI provider rejected the request.";
-  return new ProviderError(
+  const error = new ProviderError(
     code,
-    detail ? `${base} Provider said: ${detail}` : base,
+    seconds
+      ? `${base} The provider window resets in ${seconds} seconds.${detail ? ` Provider said: ${detail}` : ""}`
+      : detail
+        ? `${base} Provider said: ${detail}`
+        : base,
     status === 429 ? 429 : 502,
     retryable,
     providerId,
   );
+  if (seconds !== null) {
+    error.retryAfterSeconds = seconds;
+    error.retryAt = new Date(Date.now() + seconds * 1000).toISOString();
+  }
+  return error;
 }
 
 function validatedResult(output, payload, providerId) {
@@ -1519,6 +1581,8 @@ export class ProviderRuntime {
             ok: false,
             code: normalized.code,
             retryable: normalized.retryable,
+            retryAt: normalized.retryAt || null,
+            retryAfterSeconds: normalized.retryAfterSeconds ?? null,
             attempts: attempt + 1,
             latencyMs: Date.now() - startedAt,
             message: normalized.message,

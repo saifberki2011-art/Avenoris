@@ -8,6 +8,7 @@
 
 import { PERMISSION_LEVEL_TOOLS, effectiveTools } from "./tools.js";
 import { denyN8nOperation } from "./n8n-api.js";
+import { MAX_QUEUED_ATTEMPTS } from "./ai-budget.js";
 
 export class AgentCenterError extends Error {
   constructor(code, message, status = 400, detail = null) {
@@ -1002,6 +1003,8 @@ export async function runAgentTask({
   parentTaskId = null,
   attempt = 1,
   clientKey = "session",
+  priority = "normal",
+  reuseTaskId = null,
   options = {},
   now = new Date().toISOString(),
 }) {
@@ -1070,39 +1073,42 @@ export async function runAgentTask({
         isCustom: true,
       }
     : null;
-  const taskId = crypto.randomUUID();
+  const taskId = reuseTaskId || crypto.randomUUID();
   const taskTitleText = title || taskTitle(prompt) || "Agent task";
-  try {
-    await store.createTask({
-      id: taskId,
+  const previousTask = reuseTaskId ? await store.getTask(businessId, taskId) : null;
+  if (!reuseTaskId) {
+    try {
+      await store.createTask({
+        id: taskId,
+        businessId,
+        userId: user.id,
+        agentId: agent.id,
+        title: taskTitleText,
+        prompt,
+        now,
+      });
+    } catch (error) {
+      if (dailyClaimDay) {
+        await platformStore.releaseAgentDailyTask({
+          businessId,
+          agentKey: agent.agent_key,
+          day: dailyClaimDay,
+        });
+      }
+      throw error;
+    }
+    await platformStore.createTaskRuntime({
+      taskId,
       businessId,
-      userId: user.id,
-      agentId: agent.id,
-      title: taskTitleText,
-      prompt,
+      agentKey: agent.agent_key,
+      attempt,
+      retryOf,
+      parentTaskId,
+      modelProvider: custom ? profile?.model_provider || null : null,
+      modelName: custom ? profile?.model_name || null : null,
       now,
     });
-  } catch (error) {
-    if (dailyClaimDay) {
-      await platformStore.releaseAgentDailyTask({
-        businessId,
-        agentKey: agent.agent_key,
-        day: dailyClaimDay,
-      });
-    }
-    throw error;
   }
-  await platformStore.createTaskRuntime({
-    taskId,
-    businessId,
-    agentKey: agent.agent_key,
-    attempt,
-    retryOf,
-    parentTaskId,
-    modelProvider: custom ? profile?.model_provider || null : null,
-    modelName: custom ? profile?.model_name || null : null,
-    now,
-  });
   await platformStore.recordAgentEvent({
     businessId,
     agentId: agent.id,
@@ -1151,6 +1157,8 @@ export async function runAgentTask({
       context,
       images,
       clientKey,
+      priority,
+      useCache: !retryOf,
       purpose: "agent",
       customAgent: definition,
     });
@@ -1164,6 +1172,135 @@ export async function runAgentTask({
   }
   const finishedAt = new Date().toISOString();
   const runtimeAfter = await platformStore.getTaskRuntime(businessId, taskId).catch(() => null);
+
+  /* A budget or provider-rate hold is not a failure. The task keeps its id,
+     prompt and context, is stored as queued, and one bounded resume job is
+     scheduled for the provider's next release. A held task is never retried in
+     a tight loop. */
+  if (!result?.ok && result?.queue) {
+    const previousApproval = safeJson(previousTask?.approval_json, {}) || {};
+    const queueCount = Number(previousApproval.queueCount || 0) + 1;
+    if (queueCount <= MAX_QUEUED_ATTEMPTS) {
+      const retryAt =
+        (result.retryAt && Date.parse(result.retryAt) > Date.now()
+          ? result.retryAt
+          : new Date(Date.now() + 15 * 60 * 1000).toISOString());
+      const hold = {
+        queued: true,
+        code: result.code || "AI_BUDGET_EXHAUSTED",
+        message: result.message || "The task is waiting for free AI capacity.",
+        retryAt,
+        priority,
+        clientKey,
+        context,
+        attempt,
+        queueCount,
+      };
+      await store.finishTask({
+        id: taskId,
+        businessId,
+        status: "queued",
+        output: null,
+        approval: hold,
+        now: finishedAt,
+      });
+      await platformStore.markTaskRuntimeQueued(businessId, taskId, finishedAt);
+      await platformStore.recordAgentEvent({
+        businessId,
+        agentId: agent.id,
+        agentKey: agent.agent_key,
+        taskId,
+        stage: "task.queued",
+        status: "waiting",
+        detail: `Waiting for free AI capacity (${hold.code}). Next attempt after ${retryAt}.`,
+        payload: { code: hold.code, retryAt, queueCount },
+        now: finishedAt,
+      });
+      await platformStore.enqueueJob({
+        id: `ai-resume-${taskId}-${queueCount}`,
+        businessId,
+        kind: "ai.task_resume",
+        payload: { taskId, userId: user.id, businessId },
+        runAt: retryAt,
+        maxAttempts: 1,
+        now: finishedAt,
+      }).catch(() => null);
+      await store.addActivity({
+        businessId,
+        actorUserId: user.id,
+        kind: "approval",
+        detail: `${agent.name} · queued for free AI capacity (${hold.code})`,
+        now: finishedAt,
+      });
+      return {
+        ok: false,
+        queued: true,
+        taskId,
+        task: await taskDetail({ store, platformStore, membership, taskId }),
+        error: {
+          code: hold.code,
+          message: hold.message,
+          retryable: true,
+          retryAt,
+        },
+      };
+    }
+
+    /* The bounded automatic attempts are spent. Keep the task and its result
+       slot intact instead of turning a capacity wait into a failure. Only an
+       explicit owner resume can try again after capacity returns. */
+    const retryAt =
+      result.retryAt && Date.parse(result.retryAt) > Date.now()
+        ? result.retryAt
+        : null;
+    const held = {
+      ...previousApproval,
+      queued: true,
+      manualResumeRequired: true,
+      code: result.code || "AI_BUDGET_EXHAUSTED",
+      message: result.message || "The task is waiting for free AI capacity.",
+      retryAt,
+      priority,
+      clientKey,
+      context,
+      attempt,
+      queueCount,
+    };
+    await store.finishTask({
+      id: taskId,
+      businessId,
+      status: "queued",
+      output: null,
+      approval: held,
+      now: finishedAt,
+    });
+    await platformStore.markTaskRuntimeQueued(businessId, taskId, finishedAt);
+    await platformStore.recordAgentEvent({
+      businessId,
+      agentId: agent.id,
+      agentKey: agent.agent_key,
+      taskId,
+      stage: "task.held",
+      status: "waiting",
+      detail: "The automatic capacity attempts are spent. The owner can resume this task after capacity returns.",
+      payload: { code: held.code, retryAt, queueCount, manualResumeRequired: true },
+      now: finishedAt,
+    });
+    return {
+      ok: false,
+      queued: true,
+      manualResume: true,
+      taskId,
+      task: await taskDetail({ store, platformStore, membership, taskId }),
+      error: {
+        code: "AI_BUDGET_MANUAL_RESUME",
+        message:
+          "The automatic capacity attempts are spent. This task is kept and can be resumed by the owner after capacity returns.",
+        retryable: false,
+        retryAt,
+      },
+    };
+  }
 
   if (!result?.ok) {
     await store.finishTask({
@@ -1499,6 +1636,153 @@ export async function taskDetail({ store, platformStore, membership, taskId }) {
     runtime: taskRuntimeView(runtime),
     timeline: events.map(eventView),
   };
+}
+
+/* Resume a task that a budget or rate limit put on hold. The same task row is
+   reused, so its prompt, title, tenant scope and history stay intact. The
+   transition from queued to running is claimed once, so two watchers cannot
+   execute the same held task. */
+export async function resumeQueuedTask({
+  store,
+  platformStore,
+  businessId,
+  taskId,
+  options = {},
+  now = new Date().toISOString(),
+}) {
+  const task = await store.getTask(businessId, taskId);
+  if (!task) {
+    throw new AgentCenterError("TASK_NOT_FOUND", "Task not found in this workspace.", 404);
+  }
+  if (task.status !== "queued") {
+    return { ok: false, skipped: true, taskId, reason: "The task is not queued." };
+  }
+  const held = safeJson(task.approval_json, {}) || {};
+  if (!held.queued) {
+    throw new AgentCenterError(
+      "TASK_NOT_HELD",
+      "This queued task is not waiting for AI capacity.",
+      409,
+    );
+  }
+  const agents = await store.listBusinessAgents(businessId);
+  const agent = agents.find((row) => row.id === task.agent_id);
+  const userRow = task.user_id ? await store.findUserById(task.user_id) : null;
+  const membership = userRow ? await store.getMembership(userRow.id, businessId) : null;
+  const configRow = agent
+    ? await platformStore.getAgentConfig(businessId, agent.agent_key)
+    : null;
+  const failure =
+    !agent
+      ? "The agent for this task no longer exists."
+      : !agent.enabled || Number(agent.platform_disabled || 0) === 1
+        ? "The agent is paused. Resume it before retrying this task."
+        : configRow && Number(configRow.enabled) === 0
+          ? "The agent is disabled for the workspace."
+          : !userRow || !membership
+            ? "The operator who created this task is no longer active in this workspace."
+            : null;
+  if (failure) {
+    await store
+      .finishTask({
+        id: taskId,
+        businessId,
+        status: "failed",
+        output: null,
+        approval: { ...held, queued: false, failedReason: failure },
+        now,
+      })
+      .catch(() => null);
+    await platformStore.markTaskRuntimeFinished(businessId, taskId, now).catch(() => null);
+    throw new AgentCenterError("TASK_NOT_RESUMABLE", failure, 409);
+  }
+  const claim = await store.run(
+    `UPDATE tasks SET status = 'running', updated_at = ?
+      WHERE business_id = ? AND id = ? AND status = 'queued'`,
+    now,
+    businessId,
+    taskId,
+  );
+  if (Number(claim?.meta?.changes || 0) !== 1) {
+    return { ok: false, skipped: true, taskId, reason: "The task was already claimed." };
+  }
+  await platformStore.recordAgentEvent({
+    businessId,
+    agentId: agent.id,
+    agentKey: agent.agent_key,
+    taskId,
+    stage: "task.resumed",
+    status: "running",
+    detail: `Resuming a held task (${held.code || "AI_BUDGET_EXHAUSTED"}).`,
+    payload: { code: held.code || null, queueCount: held.queueCount || 0 },
+    now,
+  });
+  try {
+    return await runAgentTask({
+      store,
+      platformStore,
+      membership,
+      user: { id: userRow.id, name: userRow.display_name },
+      agent,
+      prompt: task.prompt,
+      context: typeof held.context === "string" ? held.context : "",
+      title: task.title,
+      retryOf: taskId,
+      parentTaskId: taskId,
+      attempt: Number(held.attempt || 1) + 1,
+      clientKey: held.clientKey || `resume:${businessId}`,
+      priority: held.priority || "normal",
+      reuseTaskId: taskId,
+      options,
+      now,
+    });
+  } catch (error) {
+    await store
+      .finishTask({
+        id: taskId,
+        businessId,
+        status: "failed",
+        output: null,
+        approval: { ...held, queued: false, failedReason: String(error?.message || "Resume failed.") },
+        now: new Date().toISOString(),
+      })
+      .catch(() => null);
+    await platformStore.markTaskRuntimeFinished(businessId, taskId, new Date().toISOString()).catch(() => null);
+    throw error;
+  }
+}
+
+export async function resumeQueuedTasks({
+  store,
+  platformStore,
+  businessId,
+  options = {},
+  limit = 5,
+  now = new Date().toISOString(),
+}) {
+  const rows = await platformStore.all(
+    `SELECT id FROM tasks WHERE business_id = ? AND status = 'queued'
+      ORDER BY updated_at ASC LIMIT ?`,
+    businessId,
+    Math.min(Math.max(Number(limit) || 5, 1), 10),
+  );
+  const results = [];
+  for (const row of rows) {
+    try {
+      const result = await resumeQueuedTask({
+        store,
+        platformStore,
+        businessId,
+        taskId: row.id,
+        options,
+        now,
+      });
+      results.push({ taskId: row.id, ok: Boolean(result?.ok), queued: Boolean(result?.queued), skipped: Boolean(result?.skipped) });
+    } catch (error) {
+      results.push({ taskId: row.id, ok: false, code: error?.code || "RESUME_FAILED" });
+    }
+  }
+  return { attempted: rows.length, results };
 }
 
 export async function retryTask({

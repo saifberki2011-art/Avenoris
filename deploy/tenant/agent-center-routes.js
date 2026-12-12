@@ -15,6 +15,8 @@ import {
   cancelTask,
   createAgent,
   removeAgent,
+  resumeQueuedTask,
+  resumeQueuedTasks,
   retryTask,
   runAgentTask,
   setAgentPaused,
@@ -22,6 +24,7 @@ import {
   taskDetail,
   updateAgentProfile,
 } from "./agent-center.js";
+import { budgetSnapshot, saveBudgetSettings } from "./ai-budget.js";
 import {
   AssistantError,
   assistantHistory,
@@ -117,6 +120,10 @@ async function limit(platformStore, key, max, windowMs = 60_000) {
   }
 }
 
+async function budgetView(platformStore, businessId) {
+  return budgetSnapshot(platformStore, businessId);
+}
+
 function errorJson(error) {
   const status = Number(error?.status) || 500;
   const code = error?.code || "AGENT_CENTER_ERROR";
@@ -169,6 +176,7 @@ async function runAgentTaskRoute({ store, platformStore, membership, context, op
     prompt,
     context: contextText,
     title: clean(body?.title, 120),
+    priority: clean(body?.priority, 16) || "normal",
     clientKey: `session:${context.user.id}`,
     options,
   });
@@ -181,6 +189,8 @@ export async function handleAgentCenterRequest(request, env, { store, context, o
 
   const isAgentCenter =
     path === "/api/business/agent-center" ||
+    path === "/api/business/ai-budget" ||
+    path === "/api/business/ai-budget/resume" ||
     path === "/api/business/agent-events" ||
     path === "/api/business/agents" ||
     path === "/api/business/agents/switch" ||
@@ -328,7 +338,7 @@ export async function handleAgentCenterRequest(request, env, { store, context, o
           severity: category === "agent_blocked" ? "warning" : "info",
         }).catch(() => null);
       }
-      return json(result, result.ok ? 201 : 502);
+      return json(result, result.queued ? 202 : result.ok ? 201 : 502);
     }
 
     const agentPauseMatch = /^\/api\/business\/agents\/([A-Za-z0-9-]{1,64})\/(pause|resume)$/.exec(path);
@@ -386,6 +396,98 @@ export async function handleAgentCenterRequest(request, env, { store, context, o
       });
       const payload = await buildAgentCenter({ store, platformStore, membership, options });
       return json({ ok: true, deleted: true, agents: payload.agents });
+    }
+
+    /* ------------------------------------------------------ AI budget */
+
+    if (path === "/api/business/ai-budget" && method === "GET") {
+      requirePermission(membership, "usage.read");
+      return json({ ok: true, budget: await budgetView(platformStore, membership.business_id) });
+    }
+    if (path === "/api/business/ai-budget" && method === "PUT") {
+      requireOwner(membership);
+      requirePermission(membership, "settings.manage");
+      requireCsrf(request, context.session);
+      await limit(platformStore, `ai-budget:${membership.business_id}`, 20, 60_000);
+      const body = await readJson(request, 24 * 1024);
+      const saved = await saveBudgetSettings({
+        platformStore,
+        businessId: membership.business_id,
+        userId: context.user.id,
+        input: body,
+        now: nowIso(),
+      });
+      await store.audit({
+        actorUserId: context.user.id,
+        businessId: membership.business_id,
+        action: "ai.budget_updated",
+        targetType: "ai_budget",
+        targetId: membership.business_id,
+        metadata: {
+          dailyTokenLimit: saved.settings.dailyTokenLimit,
+          dailyRequestLimit: saved.settings.dailyRequestLimit,
+          minuteTokenLimit: saved.settings.minuteTokenLimit,
+          minuteRequestLimit: saved.settings.minuteRequestLimit,
+          monthlyTokenLimit: saved.settings.monthlyTokenLimit,
+          monthlyRequestLimit: saved.settings.monthlyRequestLimit,
+          urgentReservePercent: saved.settings.urgentReservePercent,
+          agents: saved.settings.agents.map((agent) => ({
+            key: agent.key,
+            dailyTokenLimit: agent.dailyTokenLimit,
+            dailyRequestLimit: agent.dailyRequestLimit,
+            priority: agent.priority,
+          })),
+        },
+        now: nowIso(),
+      });
+      return json({
+        ok: true,
+        budget: await budgetView(platformStore, membership.business_id),
+        saved: { oversubscribed: saved.oversubscribed },
+      });
+    }
+    if (path === "/api/business/ai-budget/resume" && method === "POST") {
+      requireOwner(membership);
+      requirePermission(membership, "ai.execute");
+      requireCsrf(request, context.session);
+      await limit(platformStore, `ai-resume:${membership.business_id}`, 10, 60_000);
+      const result = await resumeQueuedTasks({
+        store,
+        platformStore,
+        businessId: membership.business_id,
+        options,
+        now: nowIso(),
+      });
+      await store.audit({
+        actorUserId: context.user.id,
+        businessId: membership.business_id,
+        action: "ai.queue_resumed",
+        targetType: "ai_budget",
+        targetId: membership.business_id,
+        metadata: { attempted: result.attempted },
+        now: nowIso(),
+      });
+      return json({
+        ok: true,
+        result,
+        budget: await budgetView(platformStore, membership.business_id),
+      });
+    }
+    const heldTaskResumeMatch = /^\/api\/business\/tasks\/([A-Za-z0-9-]{1,64})\/resume$/.exec(path);
+    if (heldTaskResumeMatch && method === "POST") {
+      requireOwner(membership);
+      requirePermission(membership, "ai.execute");
+      requireCsrf(request, context.session);
+      await limit(platformStore, `task-resume:${membership.business_id}`, 20, 60_000);
+      const result = await resumeQueuedTask({
+        store,
+        platformStore,
+        businessId: membership.business_id,
+        taskId: heldTaskResumeMatch[1],
+        options,
+        now: nowIso(),
+      });
+      return json(result, result.ok ? 201 : 202);
     }
 
     /* ------------------------------------------------------ task lifecycle */

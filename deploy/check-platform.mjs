@@ -27,7 +27,8 @@ const migrations = [
   "0005_legacy_knowledge_permissions.sql",
   "0006_orchestrator.sql",
   "0007_platform.sql",
-  "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql", "0011_agent_daily_usage.sql",
+  "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql",   "0011_agent_daily_usage.sql",
+  "0021_ai_budget.sql", "0022_ai_minute_budget.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrations) {
@@ -122,6 +123,10 @@ globalThis.fetch = async (input, init = {}) => {
     if (state.groq === "429-once") {
       state.groq = "ok";
       return response({ error: "rate limited" }, 429);
+    }
+    if (state.groq === "503-once") {
+      state.groq = "ok";
+      return response({ error: "provider busy" }, 503);
     }
     return response({
       choices: [{ message: { content: "Groq answer." } }],
@@ -283,7 +288,7 @@ assert(fallback.fallbackUsed === true, "fallback usage is reported");
 assert(fallback.output === "Gemini fallback answer.", "the fallback response is returned");
 assert(fallback.attempts.some((attempt) => attempt.code === "AI_PROVIDER_ERROR"), "the failed attempt is recorded");
 
-state.groq = "429-once";
+state.groq = "503-once";
 const retryEnv = { ...env, AI_RETRY_PER_PROVIDER: "1" };
 const retried = await createProviderRuntime({ env: retryEnv }).runtime.execute({
   agent: { systemPrompt: "test", config: {} },
@@ -683,6 +688,18 @@ assert(
   /^[0-9a-f]{64}$/.test(String(n8nTriggerCall.headers["x-avenoris-signature"] || "")),
   "the trigger also carries the raw-hex HMAC signature",
 );
+const dryTriggered = await request(`/api/business/n8n/workflows/${workflowId}/run`, {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+assert(dryTriggered.response.status === 202, "a manual run without a payload is accepted");
+const dryCall = state.calls
+  .filter((call) => call.url.includes("n8n.test/webhook/avenoris-email"))
+  .at(-1);
+const dryPayload = JSON.parse(dryCall?.body || "{}").payload || {};
+assert(dryPayload.dryRun === true, "a manual run without a payload defaults to a truthful dry run");
 const n8nJob = await d1
   .prepare(
     "SELECT max_attempts FROM background_jobs WHERE business_id = ? AND kind = 'n8n.trigger' ORDER BY created_at DESC LIMIT 1",
@@ -1553,6 +1570,21 @@ const exportText = JSON.stringify(exportResponse.payload);
 assert(!exportText.includes("re_test_key"), "an export omits stored provider keys");
 assert(!exportText.includes("n8n-test-key"), "an export omits the n8n key");
 assert(exportResponse.payload.tables.documents.length >= 1, "the export contains tenant documents");
+assert(
+  Array.isArray(exportResponse.payload.tables.ai_budget_settings) &&
+    Array.isArray(exportResponse.payload.tables.ai_budget_ledger),
+  "the export contains the AI budget and its usage ledger",
+);
+assert(
+  Array.isArray(exportResponse.payload.tables.leads) &&
+    Array.isArray(exportResponse.payload.tables.automations),
+  "the export contains potential customers and automations",
+);
+assert(
+  !exportText.includes("vapid_private_enc") &&
+    !exportText.includes("p256dh"),
+  "the export omits push private and subscription keys",
+);
 assert(!exportText.includes("api_key_enc"), "an export strips encrypted credential columns");
 assert(Array.isArray(exportResponse.payload.tables.workflow_runs), "the export includes workflow run history");
 assert(

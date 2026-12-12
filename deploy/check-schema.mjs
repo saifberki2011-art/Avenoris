@@ -52,6 +52,11 @@ for (const name of [
   "n8n_sync_state",
   "vps_metric_snapshots",
   "vps_metric_tokens",
+  "ai_budget_settings",
+  "ai_agent_budgets",
+  "ai_budget_ledger",
+  "ai_budget_events",
+  "ai_result_cache",
 ]) {
   ok(tables.has(name), `table exists after upgrade: ${name}`);
 }
@@ -74,6 +79,8 @@ for (const name of [
   "0012_owner_secrets.sql",
   "0017_n8n_sync_metrics.sql",
   "0018_prospects_notifications.sql",
+  "0021_ai_budget",
+  "0022_ai_minute_budget",
 ]) {
   ok(recorded.has(name), `version is recorded: ${name}`);
 }

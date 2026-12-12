@@ -22,6 +22,7 @@ for (const file of [
   "0007_platform.sql",
   "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql",
   "0011_agent_daily_usage.sql",
+  "0021_ai_budget.sql", "0022_ai_minute_budget.sql",
 ]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }

@@ -641,6 +641,7 @@ async function handleBusinessAi(request, store, context, options) {
       prompt,
       context: aiContext,
       clientKey: request.headers.get("cf-connecting-ip") || "session",
+      priority: typeof body.priority === "string" ? body.priority.slice(0, 16) : "normal",
     });
   } catch {
     await store.finishTask({
@@ -655,12 +656,23 @@ async function handleBusinessAi(request, store, context, options) {
   }
 
   if (!result?.ok) {
+    /* A budget or provider-rate hold keeps the task instead of failing it. The
+       owner can resume it from the task list or let the scheduled queue run. */
+    const hold = result?.queue
+      ? {
+          queued: true,
+          code: result.code || "AI_BUDGET_EXHAUSTED",
+          message: result.message || "Waiting for free AI capacity.",
+          retryAt: result.retryAt || null,
+          priority: "normal",
+        }
+      : null;
     await store.finishTask({
       id: taskId,
       businessId: membership.business_id,
-      status: "failed",
+      status: result?.queue ? "queued" : "failed",
       output: null,
-      approval: null,
+      approval: hold,
       now: nowIso(),
     });
     if (result?.requestId && result?.provider && result?.model) {
@@ -694,6 +706,8 @@ async function handleBusinessAi(request, store, context, options) {
           code: result?.code ?? "AI_ENGINE_ERROR",
           message: result?.message ?? "The AI engine could not complete the request.",
           retryable: Boolean(result?.retryable),
+          queued: Boolean(result?.queue),
+          retryAt: result?.retryAt || null,
         },
       },
       result?.httpStatus ?? 502,

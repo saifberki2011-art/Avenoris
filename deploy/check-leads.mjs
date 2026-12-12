@@ -25,6 +25,7 @@ const migrations = [
   "0009_execution.sql",
   "0010_agent_center.sql",
   "0011_agent_daily_usage.sql",
+  "0021_ai_budget.sql", "0022_ai_minute_budget.sql",
   "0012_owner_secrets.sql",
   "0013_assistant_control_mode.sql",
   "0014_assistant_attachments.sql",

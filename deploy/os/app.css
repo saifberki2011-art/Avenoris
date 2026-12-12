@@ -1180,6 +1180,7 @@ button.city-core:focus-visible { outline: 2px solid var(--accent); outline-offse
 .chain-arrow { display: grid; place-items: center; color: var(--line-strong); }
 .chain-arrow .icon { width: 14px; height: 14px; }
 .runtime-card { position: relative; overflow: hidden; padding: 20px; border: 1px solid var(--accent-line); border-radius: 14px; background: var(--accent-soft); }
+.runtime-feature { display: block; }
 .runtime-mark { display: grid; width: 38px; height: 38px; place-items: center; border: 1px solid var(--accent-line); border-radius: 9px; color: var(--accent); background: #fffaf6; }
 .runtime-mark .icon { width: 22px; height: 22px; }
 .runtime-card h2 { margin-top: 12px; font-size: 19px; font-weight: 500; letter-spacing: -0.02em; }
@@ -1188,6 +1189,15 @@ button.city-core:focus-visible { outline: 2px solid var(--accent); outline-offse
 .runtime-card .state { margin-top: 12px; background: var(--surface); }
 
 /* Charts */
+.budget-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; margin: 16px 0; }
+.budget-figure { margin-top: 4px; color: var(--ink); font-size: 26px; font-weight: 500; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.budget-figure span { color: var(--muted); font-family: var(--mono); font-size: 10.5px; font-weight: 400; letter-spacing: 0; }
+.budget-input { width: 100%; min-width: 84px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); color: var(--ink); font: 11px var(--mono); text-align: right; }
+.budget-used { display: block; margin-bottom: 3px; color: var(--muted); font: 10px var(--mono); white-space: nowrap; }
+select.budget-input { text-align: left; }
+.budget-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (max-width: 720px) { .budget-summary { grid-template-columns: 1fr; gap: 16px; } }
+
 .bar-list { display: grid; gap: 13px; padding: 2px 0; }
 .bar-row { display: grid; grid-template-columns: minmax(96px, 138px) minmax(80px, 1fr) 68px; align-items: center; gap: 12px; }
 .bar-label { display: flex; min-width: 0; align-items: center; gap: 7px; color: var(--ink-2); font-size: 11.5px; }

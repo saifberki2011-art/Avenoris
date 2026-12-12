@@ -1243,6 +1243,21 @@ export class PlatformStore {
       "task_runtime",
       "assistant_messages",
       "ai_usage",
+      "agent_daily_usage",
+      "ai_budget_settings",
+      "ai_agent_budgets",
+      "ai_budget_ledger",
+      "ai_budget_events",
+      "ai_result_cache",
+      "leads",
+      "lead_events",
+      "lead_drafts",
+      "lead_research_runs",
+      "automations",
+      "automation_runs",
+      "notification_events",
+      "notification_preferences",
+      "paid_ai_approvals",
       "audit_log",
       "background_jobs",
       "integration_events",
@@ -1611,6 +1626,19 @@ export class PlatformStore {
       `UPDATE task_runtime SET finished_at = ?, updated_at = ?
         WHERE business_id = ? AND task_id = ?`,
       now,
+      now,
+      businessId,
+      taskId,
+    );
+  }
+
+  /* A budget hold is not a finish. Clear a stale finish marker so the queue is
+     visible as waiting, not as a completed task with an error. */
+  async markTaskRuntimeQueued(businessId, taskId, now) {
+    await this.run(
+      `UPDATE task_runtime
+          SET finished_at = NULL, cancelled_at = NULL, updated_at = ?
+        WHERE business_id = ? AND task_id = ?`,
       now,
       businessId,
       taskId,

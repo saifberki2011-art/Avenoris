@@ -1023,7 +1023,12 @@ export async function handlePlatformTenantRequest(request, env, { store, context
           businessId,
           userId: context.user.id,
           workflowId,
-          payload: body.payload,
+          /* The dashboard Run button is a safe manual check. Without an
+             explicit payload it must be a dry run, not an empty live event. */
+          payload:
+            body.payload && typeof body.payload === "object"
+              ? body.payload
+              : { dryRun: true },
           trigger: "manual",
           now: nowIso(),
         });

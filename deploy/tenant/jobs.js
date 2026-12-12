@@ -8,6 +8,7 @@
 
 import { executeN8nTrigger } from "./n8n.js";
 import { TenantStore } from "./store.js";
+import { resumeQueuedTask } from "./agent-center.js";
 import { recoverOrchestration, startQueuedOrchestration } from "./orchestrator.js";
 import { notify } from "./push.js";
 import { recoverWorkflow, startQueuedWorkflow } from "./workflow-runner.js";
@@ -93,6 +94,26 @@ export async function runDueJobs({
           id: job.id,
           leaseToken: job.lease_token,
           progress: { runId: payload.runId, stage: "executed", result: started },
+          now: nowIso(),
+        });
+      } else if (job.kind === "ai.task_resume") {
+        if (typeof executeBusinessAi !== "function") {
+          throw Object.assign(new Error("The held task needs the AI runtime."), {
+            code: "EXECUTION_AI_UNAVAILABLE",
+          });
+        }
+        const resumed = await resumeQueuedTask({
+          store: new TenantStore(env.DB),
+          platformStore,
+          businessId: job.business_id,
+          taskId: payload.taskId,
+          options: { executeBusinessAi },
+          now: nowIso(),
+        });
+        await platformStore.updateJobProgress({
+          id: job.id,
+          leaseToken: job.lease_token,
+          progress: { taskId: payload.taskId, stage: "resumed", result: resumed },
           now: nowIso(),
         });
       } else if (job.kind === "workflow.watch") {

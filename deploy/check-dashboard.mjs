@@ -52,6 +52,18 @@ try {
   assert(!/https?:\/\//i.test(html), "dashboard has no external asset URLs");
   assert(!/<script[^>]+src=/i.test(html), "dashboard has no external scripts");
 
+  const productScript = await fetch(`${origin}/os/app.js`).then((response) => response.text());
+  assert(productScript.includes('id="ai-budget-panel"'), "product client includes the AI budget panel");
+  assert(
+    productScript.includes("const inputValue") &&
+      !productScript.includes('value="${number(settings.dailyTokenLimit)}"'),
+    "budget inputs use raw integer values, not localized separators",
+  );
+  assert(
+    productScript.includes('class="runtime-card runtime-feature"'),
+    "the provider feature card is not laid out as a sidebar row",
+  );
+
   const script = html.match(/<script>([\s\S]*)<\/script>/i)?.[1];
   assert(Boolean(script), "dashboard has an inline script");
   // Parse only; browser interaction is manually verified.

@@ -890,3 +890,93 @@ real backend, real data, real execution, real control and real results.
   only writes; the owner session, business, seven agents and the n8n connection
   were checked after the deploy.
 - Test executions 43–52 remain in n8n; the API key cannot delete them.
+
+## 2026-12-12 — Groq free-tier budget and agent token controls
+
+- A real key probe returned 1,000 requests/day and 8,000 tokens/minute for
+  `openai/gpt-oss-20b`; Groq documents 30 requests/minute and 200,000
+tokens/day. The day limit refills continuously (86.4 seconds per request), so
+the internal window is rolling 24 hours, not UTC midnight. The monthly window
+is calendar-based.
+- Internal default is 70% of the free allowance: 140,000 tokens and 700
+  requests/day, 3,600,000 tokens and 18,000 requests/month. Per-agent daily
+  caps are Assistant 35,000/175, Research 28,000/140, Sales 21,000/105,
+  Operations 18,000/90, Developer 17,000/85, Support 11,000/55 and Scheduling
+  10,000/50. The per-agent caps add up to the combined cap.
+- 15% of every cap is reserved for `priority: "urgent"`; normal work stops at
+  85% and is queued. Admission is one conditional ledger insert, so parallel
+  requests cannot overrun the cap. Provider-reported tokens replace the
+  estimate at settlement. A budget read failure fails closed.
+- Agent output is capped at 320 tokens. Identical tenant-scoped requests reuse
+  a stored answer for 900 seconds and spend no tokens; `AI_CACHE_TTL_SECONDS=0`
+  disables it. A budget or 429 hold keeps the task id, stores `queued` with the
+  provider reset time, schedules one bounded resume job and never loops.
+- Owner API and dashboard: `GET`/`PUT /api/business/ai-budget`, two resume
+  routes, usage/remaining values, per-agent caps, priority, warnings at 70/85/95%
+  and queued tasks. Limits are adjustable without a deploy.
+- Tests: `check:budget` 73 assertions (ledger, rolling window, monthly cap,
+  reserve, cache, queue, resume, 429 no-retry, dashboard visibility) and the
+  full `bun run check` exit 0. The local browser check caught and fixed two UI
+  bugs: localized numbers in `type=number` fields became `140.000`, and the
+  provider feature card inherited the sidebar flex row, leaving a large blank
+  panel. `check:dashboard` now guards both.
+- Production release at 20:04 UTC: site `646e50d9-3d79-4794-82dc-11d51b3434e8`,
+  environment `73efc86d-4fc1-4dc5-863b-5dd8a2260402`, operation
+  `dad080a9-4fbe-4503-ab5b-a202402341fa`, `published: true`. Migration
+  `0021_ai_budget` applied; health reports `schema.pending: []`.
+- Production secrets: `GROQ_API_KEY` and `AI_AGENT_PROVIDER=groq` are stored
+  server-side only. Health now reports agent provider `groq`, model
+  `openai/gpt-oss-20b`, free-only chain, while chat remains Claude and blocked.
+  No key is in this file or any commit.
+- Live task on 2026-12-12: one harmless assistant draft completed on Groq in
+  the owner workspace; `ai_usage` recorded 224 input + 166 output = 390 tokens
+  on `openai/gpt-oss-20b`, and the budget panel showed 390/140,000 tokens and
+  1/700 requests. The identical second request was served by `cache` with 0
+  tokens and cache hits rose to 1. Claude was not called.
+- Still open: the 8,000 tokens/minute provider guard has no separate internal
+  per-minute ledger; a burst still relies on the 429-to-queue path. No paid AI
+  credit was used.
+
+### 2026-12-12 — per-minute protection and first-five readiness pass
+
+- Added migration `0022_ai_minute_budget` and a rolling 60-second ledger guard
+  of 5,600 tokens / 21 requests, adjustable in the dashboard. The minute caps
+  are enforced in the same conditional insert as the daily, monthly and
+  per-agent caps, so simultaneous requests cannot overrun them. `retryAt` is
+  the exact expiry time when enough minute or daily rows free capacity, never
+  the oldest row or UTC midnight.
+- Increased the automatic hold limit behavior: after three queued attempts the
+  task stays queued with `manualResumeRequired` and is not failed. A ledger
+  write failure returns `AI_BUDGET_UNAVAILABLE`, keeps the task queued and
+  makes no provider call.
+- Fixed three live defects: plain-text/draft labels and negated actions no
+  longer create false approval gates; the owner export now includes AI budgets,
+  the ledger, agents, leads, automations and notifications without push or
+  provider secrets; a manual n8n run with no payload is now a truthful
+  `{dryRun:true}` execution and the dashboard label/button say dry check.
+- Live seven-agent test in production: assistant, research, sales, operations,
+  developer, support and scheduling each returned a completed real Groq answer
+  (390, 336, 359, 360, 384, 418 and 339 tokens). Ledger totals matched: 2,977
+  tokens / 8 requests, attributed per agent. Support and scheduling drafts that
+  contained sensitive wording were approved and completed; task history and
+  timelines were stored.
+- Real dashboard Claude delegation remains blocked: the Research request failed
+  with "This task needs Claude... Approve one paid run, or add a free provider"
+  and created no agent task. No paid credit was used. The $9.70 Kunavo balance
+  is visible, but `ANTHROPIC_API_KEY` is not a deployed secret, so chat fails
+  closed.
+- n8n mapping `ebfc12f9-1a23-4651-8ac0-d3939c13527c` is healthy and synced to
+  workflow `vMVtsZ7Eb2PSuPN8`. A dashboard dry run created n8n execution 58;
+  its node list has no email node, and the response reports `sent:false`.
+- Security probes in production: unauthenticated business and owner APIs return
+  401, a write without CSRF returns 403, an invalid n8n signature returns 401,
+  and health/monitoring/error payloads contain no key-shaped value.
+- Backups before this release: `.backups/prod-business-2026-12-12-final.json`
+  (38 tables, 193 rows, SHA-256 `50ade27f...250cdf`),
+  `.backups/prod-budget-2026-12-12-final.json` (2,977 tokens / 8 requests,
+  SHA-256 `8c56bfc8...da7970`) and the earlier full D1 dump
+  `.backups/prod-d1-2026-12-12-pre-release.sql`.
+- Tests: `check:budget` 104 assertions (including six parallel admissions against
+  a 3,000-token minute cap, request-minute caps, exact release, bounded holds,
+  ledger outage); `check:agents` 193; `check:platform` 246; full `bun run check`
+  exits 0. No paid provider is called by any test.

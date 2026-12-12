@@ -697,7 +697,7 @@ async function loadWorkspace() {
       optional('/api/business/agent-center'),
       optional('/api/business/assistant/history')
     ]);
-    const [usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerAudit, ownerRequests, leadsData, notificationsData] = await Promise.all([
+    const [usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerAudit, ownerRequests, leadsData, notificationsData, budgetData] = await Promise.all([
       optional('/api/business/ai-usage'),
       optional('/api/business/usage-limits'),
       optional('/api/business/team'),
@@ -720,10 +720,11 @@ async function loadWorkspace() {
       isPlatformOwner() ? optional('/api/owner/audit') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/requests') : Promise.resolve(null),
       optional('/api/business/leads'),
-      optional('/api/business/notifications')
+      optional('/api/business/notifications'),
+      optional('/api/business/ai-budget')
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, agentCenter, assistantHistory, usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerRequests, leads: leadsData, notifications: notificationsData };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, agentCenter, assistantHistory, usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerRequests, leads: leadsData, notifications: notificationsData, aiBudget: budgetData };
     state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
@@ -798,7 +799,7 @@ function showApp() {
 }
 
 async function loadPlatformWorkspace() {
-  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, agentCenter: null, assistantHistory: null, usage: null, usageLimits: null, team: null, owner: null, ownerRequests: null, agents: null, automations: null };
+  state.data = { overview: null, botCity: null, agentsRaw: null, tasks: null, activity: null, ai: null, health: null, agentCenter: null, assistantHistory: null, usage: null, usageLimits: null, team: null, owner: null, ownerRequests: null, agents: null, automations: null, aiBudget: null };
   showApp();
   renderNav();
   try {
@@ -2743,7 +2744,7 @@ function renderN8nPage() {
         <div id="n8n-remote-list" class="stack" style="gap:6px"></div>
       </div></form>
       <div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>Workflow</th><th>Mode</th><th>Mapping</th><th>Active</th><th></th></tr></thead><tbody>
-        ${workflows.map((workflow) => `<tr><td>${esc(workflow.name)}</td><td>${esc(workflow.mode)}</td><td>${esc(workflow.webhookPath || workflow.remoteId || '—')}</td><td>${workflow.active ? 'yes' : 'no'}</td><td><button class="text-link" type="button" data-n8n-run="${esc(workflow.id)}">Run</button> · <button class="text-link" type="button" data-n8n-delete="${esc(workflow.id)}">Delete</button></td></tr>`).join('') || '<tr><td colspan="5"><div class="small-empty">No workflows registered.</div></td></tr>'}
+        ${workflows.map((workflow) => `<tr><td>${esc(workflow.name)}</td><td>${esc(workflow.mode)}</td><td>${esc(workflow.webhookPath || workflow.remoteId || '—')}</td><td>${workflow.active ? 'yes' : 'no'}</td><td><button class="text-link" type="button" data-n8n-run="${esc(workflow.id)}">Run dry check</button> · <button class="text-link" type="button" data-n8n-delete="${esc(workflow.id)}">Delete</button></td></tr>`).join('') || '<tr><td colspan="5"><div class="small-empty">No workflows registered.</div></td></tr>'}
       </tbody></table></div>
     </section>
     <section class="section">
@@ -3462,6 +3463,137 @@ async function savePushPreferences(form) {
   }
 }
 
+/* — AI budget — */
+function aiBudgetPanel() {
+  const envelope = state.data?.aiBudget;
+  const budget = envelope && !envelope.__unavailable ? envelope.budget || null : null;
+  if (!budget) {
+    return `<section class="panel" id="ai-budget-panel">
+      <div class="panel-head"><h2>Daily AI budget</h2><span class="panel-meta">unavailable</span></div>
+      <div class="panel-body">${notice(envelope?.message || 'The budget endpoint is not available to this session.', 'warning')}</div>
+    </section>`;
+  }
+  const settings = budget.settings || {};
+  const warnings = budget.warnings || [];
+  const canEdit = isOwner();
+  const minute = budget.minute || {};
+  const tokenShare = Math.min(1, Number(budget.used?.tokenPercent || 0) / 100);
+  const requestShare = Math.min(1, Number(budget.used?.requestPercent || 0) / 100);
+  const minuteShare = Math.min(1, Number(minute.tokenPercent || 0) / 100);
+  const warningText = warnings.length
+    ? warnings.slice(0, 3).map((warning) => warning.message).join(' ')
+    : '';
+  const inputValue = (value) => String(Math.round(Number(value) || 0));
+  const agentInput = (agent, field, min, max, step) => `<input class="budget-input" type="number" min="${min}" max="${max}" step="${step}" value="${inputValue(agent[field])}" data-agent-field="${field}" aria-label="${esc(agent.label)} ${field === 'dailyTokenLimit' ? 'token' : 'request'} limit">`;
+  const agentRows = (budget.agents || []).map((agent) => {
+    const pct = Math.max(Number(agent.tokenPercent || 0), Number(agent.requestPercent || 0));
+    const status = pct >= 100 ? 'at cap' : pct >= 85 ? 'close' : pct >= 70 ? 'watch' : 'within budget';
+    return `<tr data-agent-key="${esc(agent.key)}">
+      <td class="primary"><span class="agent-name">${esc(agent.label)}</span><span class="panel-meta" style="display:block">${esc(agent.priority)} priority</span></td>
+      <td class="num">${canEdit ? `<span class="budget-used">${number(agent.usedTokens)} used</span>${agentInput(agent, 'dailyTokenLimit', 100, 200000, 100)}` : `${number(agent.usedTokens)} / ${number(agent.dailyTokenLimit)}`}</td>
+      <td class="num">${canEdit ? `<span class="budget-used">${number(agent.usedRequests)} used</span>${agentInput(agent, 'dailyRequestLimit', 1, 1000, 1)}` : `${number(agent.usedRequests)} / ${number(agent.dailyRequestLimit)}`}</td>
+      <td>${canEdit ? `<select class="budget-input" data-agent-field="priority" aria-label="${esc(agent.label)} priority">${['high', 'normal', 'low'].map((value) => `<option value="${value}"${agent.priority === value ? ' selected' : ''}>${value}</option>`).join('')}</select>` : esc(agent.priority)}</td>
+      <td><span class="status-line">${statusDot(pct >= 100 ? 'failed' : pct >= 70 ? 'attention' : 'live')}${esc(status)}</span></td>
+    </tr>`;
+  }).join('');
+  return `<section class="panel" id="ai-budget-panel">
+    <div class="panel-head"><h2>Daily AI budget</h2><span class="panel-meta">rolling 24 hours · free provider only</span></div>
+    <div class="panel-body">
+      ${warnings.length ? notice(warningText, warnings.some((warning) => warning.severity === 'critical') ? 'bad' : 'warning') : notice('All seven agents are within their daily free allowance.', '', 'check')}
+      <div class="budget-summary">
+        <div>
+          <span class="panel-meta">Tokens</span>
+          <div class="budget-figure">${number(budget.used?.tokens || 0)}<span> / ${number(settings.dailyTokenLimit)}</span></div>
+          <div class="bar-track" style="margin-top:8px"><span class="bar-fill" style="display:block;--p:${tokenShare}"></span></div>
+          <span class="panel-meta">${number(budget.remaining?.tokens || 0)} tokens left</span>
+        </div>
+        <div>
+          <span class="panel-meta">Requests</span>
+          <div class="budget-figure">${number(budget.used?.requests || 0)}<span> / ${number(settings.dailyRequestLimit)}</span></div>
+          <div class="bar-track" style="margin-top:8px"><span class="bar-fill" style="display:block;--p:${requestShare}"></span></div>
+          <span class="panel-meta">${number(budget.remaining?.requests || 0)} requests left</span>
+        </div>
+        <div>
+          <span class="panel-meta">This minute</span>
+          <div class="budget-figure">${number(minute.tokens || 0)}<span> / ${number(minute.tokenLimit || settings.minuteTokenLimit)}</span></div>
+          <div class="bar-track" style="margin-top:8px"><span class="bar-fill" style="display:block;--p:${minuteShare}"></span></div>
+          <span class="panel-meta">${number(minute.remainingTokens || 0)} tokens · ${number(minute.remainingRequests || 0)} requests left</span>
+        </div>
+      </div>
+      <div class="fact-list">
+        <div class="fact-row"><span>Free allowance</span><strong>1,000 requests · 200,000 tokens per day</strong></div>
+        <div class="fact-row"><span>Provider minute guard</span><strong>30 requests · 8,000 tokens</strong></div>
+        <div class="fact-row"><span>Internal minute cap</span><strong>${number(settings.minuteRequestLimit)} requests · ${number(settings.minuteTokenLimit)} tokens</strong></div>
+        <div class="fact-row"><span>Internal daily cap</span><strong>70% · ${number(settings.dailyTokenLimit)} tokens · ${number(settings.dailyRequestLimit)} requests</strong></div>
+        <div class="fact-row"><span>Urgent reserve</span><strong>${esc(settings.urgentReservePercent)}% held for urgent tasks</strong></div>
+        <div class="fact-row"><span>This month</span><strong>${number(budget.month?.tokens || 0)} / ${number(settings.monthlyTokenLimit)} tokens · ${number(budget.month?.requests || 0)} / ${number(settings.monthlyRequestLimit)} requests</strong></div>
+        <div class="fact-row"><span>Next minute capacity</span><strong>${minute.nextReleaseAt ? esc(date(minute.nextReleaseAt)) : 'available now'}</strong></div>
+        <div class="fact-row"><span>Next daily capacity</span><strong>${budget.nextWindowReleaseAt ? esc(date(budget.nextWindowReleaseAt)) : 'full allowance available'}</strong></div>
+        <div class="fact-row"><span>Reused answers</span><strong>${number(budget.cacheHits || 0)} in the window</strong></div>
+        <div class="fact-row"><span>Queued tasks</span><strong>${number(budget.queuedTasks || 0)} waiting for capacity</strong></div>
+      </div>
+      <p class="section-note">The cap leaves 30% of Groq's allowance unused for retries, failed calls and growth. A normal task stops at 85% of its budget; the last 15% is held for tasks marked urgent. An identical agent request within 15 minutes reuses the stored answer and spends no tokens. Source: Groq rate limits and a real header probe, checked ${esc(budget.checkedAt || '12 Dec 2026')}.</p>
+      ${canEdit ? `<div class="form-row" style="margin-top:12px">
+        <div class="field"><label for="budget-token-limit">Daily token cap</label><input id="budget-token-limit" type="number" min="1000" max="200000" step="1000" value="${inputValue(settings.dailyTokenLimit)}" data-budget-field="dailyTokenLimit"></div>
+        <div class="field"><label for="budget-request-limit">Daily request cap</label><input id="budget-request-limit" type="number" min="10" max="1000" step="10" value="${inputValue(settings.dailyRequestLimit)}" data-budget-field="dailyRequestLimit"></div>
+        <div class="field"><label for="budget-minute-token-limit">Minute token cap</label><input id="budget-minute-token-limit" type="number" min="3000" max="8000" step="100" value="${inputValue(settings.minuteTokenLimit)}" data-budget-field="minuteTokenLimit"></div>
+        <div class="field"><label for="budget-minute-request-limit">Minute request cap</label><input id="budget-minute-request-limit" type="number" min="5" max="30" step="1" value="${inputValue(settings.minuteRequestLimit)}" data-budget-field="minuteRequestLimit"></div>
+        <div class="field"><label for="budget-month-token-limit">Monthly token cap</label><input id="budget-month-token-limit" type="number" min="10000" max="6000000" step="10000" value="${inputValue(settings.monthlyTokenLimit)}" data-budget-field="monthlyTokenLimit"></div>
+        <div class="field"><label for="budget-month-request-limit">Monthly request cap</label><input id="budget-month-request-limit" type="number" min="100" max="30000" step="100" value="${inputValue(settings.monthlyRequestLimit)}" data-budget-field="monthlyRequestLimit"></div>
+      </div>` : ''}
+    </div>
+    <div class="table-wrap"><table class="data">
+      <thead><tr><th>Specialist</th><th class="num">Tokens used / cap</th><th class="num">Requests used / cap</th><th>Priority</th><th>State</th></tr></thead>
+      <tbody>${agentRows}</tbody>
+    </table></div>
+    ${canEdit ? `<div class="panel-foot"><button class="button primary" type="button" data-budget-save>Save budget</button><span class="spacer"></span><button class="button secondary" type="button" data-budget-resume ${Number(budget.queuedTasks || 0) ? '' : 'disabled'}>Resume queued</button></div>` : ''}
+  </section>`;
+}
+
+async function saveAiBudget() {
+  const panel = $('#ai-budget-panel');
+  if (!panel) return;
+  const field = (name) => Number(panel.querySelector(`[data-budget-field="${name}"]`)?.value);
+  const agents = [...panel.querySelectorAll('[data-agent-key]')].map((row) => ({
+    key: row.dataset.agentKey,
+    dailyTokenLimit: Number(row.querySelector('[data-agent-field="dailyTokenLimit"]')?.value),
+    dailyRequestLimit: Number(row.querySelector('[data-agent-field="dailyRequestLimit"]')?.value),
+    priority: row.querySelector('[data-agent-field="priority"]')?.value || 'normal'
+  }));
+  try {
+    await api('/api/business/ai-budget', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({
+        dailyTokenLimit: field('dailyTokenLimit'),
+        dailyRequestLimit: field('dailyRequestLimit'),
+        minuteTokenLimit: field('minuteTokenLimit'),
+        minuteRequestLimit: field('minuteRequestLimit'),
+        monthlyTokenLimit: field('monthlyTokenLimit'),
+        monthlyRequestLimit: field('monthlyRequestLimit'),
+        agents
+      })
+    });
+    toast('AI budget saved.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function resumeAiBudgetQueue() {
+  try {
+    const result = await api('/api/business/ai-budget/resume', {
+      method: 'POST',
+      headers: { 'x-csrf-token': state.me.csrfToken }
+    });
+    toast(result.result?.attempted ? `${result.result.attempted} queued task(s) attempted.` : 'No task is waiting for capacity.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 /* — AI engine — */
 function renderAiEnginePage() {
   const ai = state.data.ai?.ai || {};
@@ -3484,6 +3616,8 @@ function renderAiEnginePage() {
             <div style="margin-top:12px">${notice('The dashboard chat may use Claude. The seven agents execute only on free providers; Claude is rejected for agent work.', '')}</div>
           </div>
         </section>
+
+        ${aiBudgetPanel()}
 
         <section class="panel">
           <div class="panel-head"><h2>Configured engine</h2><span class="panel-meta">session scoped</span></div>
@@ -3550,7 +3684,7 @@ function renderAiEnginePage() {
       </div>
 
       <div class="stack">
-        <section class="runtime-card">
+        <section class="runtime-card runtime-feature">
           <span class="runtime-mark">${icon('cloud')}</span>
           <h2>${esc(providerLabel(ai.provider))}</h2>
           <p class="runtime-sub">${ai.freeTier ? 'Free cloud tier' : 'Cloud AI engine'}</p>
@@ -6130,8 +6264,8 @@ async function runTool(form) {
 
 async function runN8nWorkflow(id) {
   try {
-    await api(`/api/business/n8n/workflows/${id}/run`, { method: 'POST', headers: csrfJson(), body: '{}' });
-    toast('Workflow queued; refreshing the execution record.');
+    await api(`/api/business/n8n/workflows/${id}/run`, { method: 'POST', headers: csrfJson(), body: JSON.stringify({ payload: { dryRun: true } }) });
+    toast('Dry run queued; no message will be sent. Refreshing the execution record.');
     setTimeout(() => loadWorkspace(), 700);
   } catch (error) {
     toast(error.message);
@@ -6616,6 +6750,10 @@ function init() {
     if (pushTest) { event.preventDefault(); sendTestPush(); return; }
     const paidApproval = target.closest('[data-paid-approval]');
     if (paidApproval) { event.preventDefault(); requestPaidApproval(); return; }
+    const budgetSave = target.closest('[data-budget-save]');
+    if (budgetSave) { event.preventDefault(); saveAiBudget(); return; }
+    const budgetResume = target.closest('[data-budget-resume]');
+    if (budgetResume) { event.preventDefault(); resumeAiBudgetQueue(); return; }
     const installButton = target.closest('[data-install-app]');
     if (installButton) { event.preventDefault(); installApp(); return; }
     const workflowTemplate = target.closest('[data-workflow-template]');

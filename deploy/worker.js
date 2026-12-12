@@ -20,6 +20,15 @@ import { runDueJobs } from "./tenant/jobs.js";
 import { tickAutomations } from "./tenant/automations.js";
 import { AGENT_TOOL_DEFAULTS, PERMISSION_LEVEL_TOOLS } from "./tenant/tools.js";
 import { UsageLimitError, assertUsageAllowed } from "./tenant/limits.js";
+import {
+  AI_AGENT_LIMITS,
+  admitAgentRequest,
+  aiCacheKey,
+  estimateAgentRequestTokens,
+  readCachedResult,
+  settleAgentRequest,
+  writeCachedResult,
+} from "./tenant/ai-budget.js";
 
 const DEFAULT_PROVIDER = "cloudflare-workers-ai";
 const DEFAULT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -608,8 +617,20 @@ function containsPhrase(text, phrase) {
 }
 
 function findApprovalTrigger(agent, prompt) {
+  /* A formatting instruction is not an external action. Drop output-shape
+     phrases and clauses the operator explicitly negated before looking for a
+     sensitive verb, so "plain text", "label it DRAFT" and "do not book it"
+     do not park a harmless draft behind a misleading approval gate. */
+  const active = String(prompt || "")
+    .split(/[.!?;\n]+/)
+    .filter((clause) => !/\b(do not|don't|never|without|avoid)\b/i.test(clause))
+    .join(". ");
+  const text = active
+    .replace(/\bplain\s+text\b/gi, "plain")
+    .replace(/\btext\s+format\b/gi, "format")
+    .replace(/\blabel\s+(?:it|this|the\s+(?:output|result|answer|response))\b[^,.;]*/gi, "");
   const triggers = [...SENSITIVE_ACTIONS, ...agent.approvalTriggers];
-  return triggers.find((trigger) => containsPhrase(prompt, trigger)) ?? null;
+  return triggers.find((trigger) => containsPhrase(text, trigger)) ?? null;
 }
 
 function asTokenCount(value) {
@@ -1647,9 +1668,142 @@ async function executeBusinessAi(input, env) {
     )
     .slice(0, 2);
 
+  /* Free agent work is budgeted before the provider is called. The ledger row
+     is the admission slot: it is inserted in one conditional statement and its
+     token estimate counts against the rolling window until the real usage is
+     known. A cached answer returns before admission because it makes no
+     provider call and spends no tokens. */
+  const budgetStore =
+    purpose === "agent" && input?.business?.id && env?.DB ? new PlatformStore(env.DB) : null;
+  const agentOutputTokens = Math.min(
+    Number(agent.config?.maxOutputTokens || AI_AGENT_LIMITS.maxOutputTokens),
+    AI_AGENT_LIMITS.maxOutputTokens,
+  );
+  const executingAgent =
+    purpose === "agent"
+      ? {
+          ...agent,
+          config: { ...(agent.config || {}), maxOutputTokens: agentOutputTokens },
+        }
+      : agent;
+  let cacheKey = null;
+  let budgetLease = null;
+  let estimatedTokens = 0;
+  const configuredCacheTtl = Number(env?.AI_CACHE_TTL_SECONDS);
+  const cacheTtlSeconds =
+    Number.isFinite(configuredCacheTtl) && configuredCacheTtl >= 0
+      ? Math.min(configuredCacheTtl, AI_AGENT_LIMITS.maxCacheTtlSeconds)
+      : AI_AGENT_LIMITS.cacheTtlSeconds;
+  if (purpose === "agent" && budgetStore) {
+    if (images.length === 0 && input?.useCache !== false && cacheTtlSeconds > 0) {
+      cacheKey = await aiCacheKey({
+        agentKey,
+        provider: activeProvider?.id || "",
+        model: requestedModel,
+        systemPrompt: executingAgent.systemPrompt || "",
+        prompt,
+        context: businessContext,
+      });
+      const cached = await readCachedResult({
+        platformStore: budgetStore,
+        businessId: input.business.id,
+        agentKey,
+        cacheKey,
+        now: new Date(),
+      }).catch(() => null);
+      if (cached) {
+        const approvalTrigger = input.skipApproval ? null : findApprovalTrigger(agent, prompt);
+        return {
+          ok: true,
+          requestId,
+          purpose,
+          provider: "cache",
+          providerLabel: "Cached result",
+          model: cached.model,
+          status: approvalTrigger ? "needs_approval" : "completed",
+          output: cached.output,
+          approval: approvalTrigger
+            ? {
+                required: true,
+                reason: `The request contains a sensitive action ("${approvalTrigger}"). Output is a draft; no external action was executed.`,
+                policy: "Sensitive external actions require human approval.",
+              }
+            : null,
+          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, provider: "cache" },
+          cached: true,
+          cacheSavedTokens: cached.tokensSaved,
+          cacheHitCount: cached.hitCount,
+          latencyMs: 0,
+          attempts: [],
+          costMicros: null,
+          costBasis: null,
+          fallbackUsed: false,
+        };
+      }
+    }
+    estimatedTokens = estimateAgentRequestTokens({
+      systemPrompt: executingAgent.systemPrompt || "",
+      prompt,
+      context: businessContext,
+      maxOutputTokens: agentOutputTokens,
+    });
+    try {
+      budgetLease = await admitAgentRequest({
+        platformStore: budgetStore,
+        businessId: input.business.id,
+        agentKey,
+        provider: activeProvider?.id || resolved.requested,
+        model: requestedModel,
+        estimatedTokens,
+        priority: input.priority || "normal",
+        now: new Date(),
+      });
+    } catch {
+      /* A budget check that cannot be read fails closed. The task stays
+         retryable and no provider request is sent. */
+      return {
+        ok: false,
+        requestId,
+        httpStatus: 503,
+        code: "AI_BUDGET_UNAVAILABLE",
+        message:
+          "The AI budget could not be checked, so no provider call was made. The task can be retried.",
+        retryable: true,
+        queue: true,
+        retryAt: null,
+        purpose,
+        provider: requestedProvider,
+        model: requestedModel,
+        latencyMs: 0,
+      };
+    }
+    if (!budgetLease.allowed) {
+      return {
+        ok: false,
+        requestId,
+        httpStatus: 429,
+        code: budgetLease.code,
+        message: budgetLease.message,
+        retryable: false,
+        queue: true,
+        retryAt: budgetLease.retryAt,
+        purpose,
+        provider: activeProvider?.id || resolved.requested,
+        model: requestedModel,
+        latencyMs: 0,
+        budget: {
+          used: budgetLease.snapshot?.used || null,
+          month: budgetLease.snapshot?.month || null,
+          warnings: budgetLease.snapshot?.warnings || [],
+          agentKey,
+        },
+      };
+    }
+  }
+
   try {
     const result = await runtime.execute({
-      agent,
+      agent: executingAgent,
       prompt,
       context: businessContext,
       images,
@@ -1660,6 +1814,30 @@ async function executeBusinessAi(input, env) {
     });
     const latencyMs = Date.now() - startedAt;
     monitor.recordSuccess({ usage: result.usage, latencyMs });
+    if (budgetLease?.ledgerId) {
+      await settleAgentRequest({
+        platformStore: budgetStore,
+        ledgerId: budgetLease.ledgerId,
+        usage: result.usage,
+        status: "completed",
+        estimatedTokens,
+        now: new Date(),
+      }).catch(() => null);
+    }
+    if (cacheKey && result.output && images.length === 0) {
+      await writeCachedResult({
+        platformStore: budgetStore,
+        businessId: input.business.id,
+        agentKey,
+        provider: result.provider,
+        model: result.model,
+        cacheKey,
+        output: result.output,
+        tokensSaved: Number(result.usage?.totalTokens || estimatedTokens) || 0,
+        ttlSeconds: cacheTtlSeconds,
+        now: new Date(),
+      }).catch(() => null);
+    }
     /* A one-shot paid approval is consumed only after a paid provider actually
        answered. A fallback to a free provider leaves it unused. */
     let paidApprovalUsed = false;
@@ -1697,11 +1875,32 @@ async function executeBusinessAi(input, env) {
       costMicros: result.costMicros,
       costBasis: result.costBasis,
       fallbackUsed: result.fallbackUsed,
+      cached: false,
     };
   } catch (error) {
     const latencyMs = Date.now() - startedAt;
     const code = error?.code || "AI_ENGINE_ERROR";
     monitor.recordFailure({ code, latencyMs });
+    if (budgetLease?.ledgerId) {
+      await settleAgentRequest({
+        platformStore: budgetStore,
+        ledgerId: budgetLease.ledgerId,
+        usage: null,
+        status: "failed",
+        estimatedTokens,
+        now: new Date(),
+      }).catch(() => null);
+    }
+    const retryAt =
+      error?.retryAt ||
+      (Array.isArray(error?.attempts)
+        ? error.attempts.map((attempt) => attempt?.retryAt).find(Boolean) || null
+        : null);
+    const queue =
+      code === "AI_PROVIDER_RATE_LIMITED" ||
+      code === "AI_BUDGET_EXHAUSTED" ||
+      code === "AI_BUDGET_RESERVED" ||
+      Boolean(retryAt);
     return {
       ok: false,
       requestId,
@@ -1712,6 +1911,9 @@ async function executeBusinessAi(input, env) {
           ? error.message
           : "The configured AI providers could not complete the request.",
       retryable: Boolean(error?.retryable),
+      queue,
+      retryAt,
+      purpose,
       provider: requestedProvider,
       model: requestedModel,
       attempts: error?.attempts || [],

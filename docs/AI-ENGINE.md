@@ -28,6 +28,11 @@ When no free entry is ready, the task fails with
 there is no Claude fallback. The provider that actually ran is recorded in
 `ai_usage.provider` and shown on the task.
 
+When no free provider is named and `GROQ_API_KEY` exists, agents use Groq. An
+explicit `AI_AGENT_PROVIDER` or free `AI_PROVIDER` still wins, and a paid name
+is refused. The keyless Pollinations provider remains the default only when no
+keyed free provider is configured.
+
 ## Implemented
 
 - Central `AvenorisAIEngine` in `deploy/worker.js`.
@@ -44,11 +49,13 @@ there is no Claude fallback. The provider that actually ran is recorded in
   primary. A 402 from it is `AI_PROVIDER_RATE_LIMITED` (HTTP 429, not retried);
   a 402 from any other provider is `AI_PROVIDER_PAYMENT_REQUIRED` (HTTP 402).
 - Provider selection from `AI_PROVIDER` plus an ordered
-  `AI_FALLBACK_PROVIDERS` chain, and separate chat/agent overrides. A retryable failure (timeout, 429, 5xx,
-  network) is retried on the same provider up to `AI_RETRY_PER_PROVIDER`, then
-  the next configured provider is tried. A non-retryable 4xx stops retries on
-  that provider and moves on, because the rejection can be provider-specific.
-  All attempts are recorded in `ai_usage.provider_attempts_json`.
+  `AI_FALLBACK_PROVIDERS` chain, and separate chat/agent overrides. A retryable
+  failure (timeout, 5xx, network) is retried on the same provider up to
+  `AI_RETRY_PER_PROVIDER`, then the next configured provider is tried. A
+  non-retryable 4xx stops retries on that provider and moves on, because the
+  rejection can be provider-specific. HTTP 429 is never retried at once: it is
+  reported with the provider reset time and the agent task is queued. All
+  attempts are recorded in `ai_usage.provider_attempts_json`.
 - Tenant agent configuration is loaded once, inside `executeBusinessAi`, so the
   direct AI route, workflow steps and orchestrator specialists all receive the
   same 2,000-character owner instructions and the same platform-disable check.
@@ -80,7 +87,8 @@ there is no Claude fallback. The provider that actually ran is recorded in
   call; each step is persisted as a task and can pause at the approval gate.
 - `GET /api/ai/status` remains a public operator diagnostic report.
 - 25 second provider timeout, 12 KiB body limit, 4,000 character prompt limit,
-  2,000 character context limit, 512 output tokens and a 1,024-token cap.
+  2,000 character context limit. Agent output is capped at 320 tokens (512
+  hard maximum), and the runtime input cap remains 1,024-token estimation.
 - Server-enforced approval gating for sensitive actions (`send`, `email`,
   `reply`, `notify`, `update`, `delete`, `deploy`, `merge`, `refund`, `book`,
   `publish`, `submit` and similar) for every agent, plus agent-specific triggers.
@@ -123,6 +131,76 @@ The engine is stateless per request. Multiple tenant tasks can execute
 concurrently through separate provider calls. Provider prompts are not appended
 to logs or returned to clients.
 
+## Groq free-tier budget
+
+The agent budget uses the provider's real limits, not a guess. A probe of the
+configured account returned `x-ratelimit-limit-requests: 1000` and
+`x-ratelimit-limit-tokens: 8000` per minute for `openai/gpt-oss-20b`. Groq's
+documentation for that model lists 30 requests/minute and 200,000 tokens/day.
+The requests-per-day limit refills continuously: a single request's reset was
+86.4 seconds, which is 86,400 / 1,000. The budget therefore uses a rolling
+24-hour window, not UTC midnight. The monthly window is calendar-based.
+
+A 70% safety margin leaves room for estimation error and provider retries:
+
+| Scope | Daily tokens | Daily requests |
+| --- | ---: | ---: |
+| All seven agents | 140,000 | 700 |
+| Assistant | 35,000 | 175 |
+| Research | 28,000 | 140 |
+| Sales | 21,000 | 105 |
+| Operations | 18,000 | 90 |
+| Developer | 17,000 | 85 |
+| Support | 11,000 | 55 |
+| Scheduling | 10,000 | 50 |
+
+The internal per-minute guard is 5,600 tokens and 21 requests, 70% of Groq's
+8,000 tokens/minute and 30 requests/minute. It is stored in
+`ai_budget_settings` and adjustable by the owner. A rolling 60-second ledger
+window counts reserved tokens until settlement, then the provider's actual
+tokens. Both the token and request minute caps are enforced in the same
+conditional insert as the daily caps, so parallel agents cannot exceed them.
+
+| Scope | Minute tokens | Minute requests |
+| --- | ---: | ---: |
+| All agents | 5,600 | 21 |
+
+The combined monthly cap is 3,600,000 tokens and 18,000 requests. Per-agent
+totals add up to the combined daily cap. Assistant and Research receive the
+largest shares because coordination and analysis carry the most work; Support
+and Scheduling are lower because their tasks are short and often cacheable. The
+first five customers share one workspace budget, which keeps each customer's
+average within a small fraction of the free allowance.
+
+- 15% of each cap is a reserve for `priority: "urgent"`. Normal work stops at
+  85% and is queued; urgent work may use the reserve but never the hard cap.
+- Admission is one conditional insert into `ai_budget_ledger`, so two parallel
+  requests cannot both consume the last slot. The estimate counts until the
+  provider reports real usage; settlement replaces it. The insert checks the
+  rolling minute window, rolling daily window, monthly window, and the agent's
+  shared daily and minute room in one SQL statement.
+- Every request records agent, provider, model, input/output tokens and status.
+  `ai_budget_events` keeps threshold warnings at 70%, 85% and 95%.
+- An identical request for the same tenant, agent, provider, model, prompt and
+  context reuses a stored answer for 900 seconds. A cache hit makes no provider
+  call and spends no tokens. `AI_CACHE_TTL_SECONDS=0` disables the cache;
+  retries and explicitly uncached calls skip it.
+- A budget or 429 hold preserves the task as `queued` with `retryAt`, schedules
+  one bounded `ai.task_resume` job and reuses the same task id on resume. The
+  retry time is the first moment enough minute or daily ledger rows expire for
+  the request, never simply the oldest row or the next UTC midnight. After
+  three holds the task stays queued with `manualResumeRequired` for an explicit
+  owner resume. There is no loop of guaranteed-failing retries.
+- If the budget ledger cannot be read, agent work fails closed with
+  `AI_BUDGET_UNAVAILABLE` and no provider call.
+
+The owner adjusts the combined, per-agent and monthly caps at
+`GET`/`PUT /api/business/ai-budget`. The dashboard shows used and remaining
+tokens and requests, the current warning level, queued tasks and recent budget
+blocks. `POST /api/business/ai-budget/resume` resumes all queued tasks;
+`POST /api/business/tasks/:id/resume` resumes one. A cap is validated against a
+floor so it cannot be set to zero by accident.
+
 ## Configuration
 
 All values are server-side. Never put them in frontend code or public assets.
@@ -149,6 +227,9 @@ All values are server-side. Never put them in frontend code or public assets.
 | `AI_PRICE_<PROVIDER>_INPUT_PER_MTOK` / `..._OUTPUT_PER_MTOK` | Optional USD per 1M tokens; without it cost is `null` |
 | `AI_MODEL` | Optional; must remain on the selected provider's allowlist |
 | `AI_DISABLED_AGENTS` | Optional comma-separated agent IDs disabled by policy |
+| `AI_KEYLESS_FALLBACK` | Optional `1`; appends keyless Pollinations after configured free providers |
+| `AI_CACHE_TTL_SECONDS` | Optional agent result cache TTL, default 900, maximum 3600; `0` disables it |
+| `AI_AGENT_PROVIDER` | Optional free agent primary; a paid name is refused |
 | `AVENORIS_LEGACY_AI_ENABLED` | Must be exactly `true` for the legacy route |
 
 When `AI_PROVIDER=cloudflare-workers-ai`, a Workers AI binding named `AI` is
@@ -227,6 +308,7 @@ approval task, and only the decision route can execute it, once.
 ```bash
 bun run check:ai
 bun run check:separation
+bun run check:budget
 bun run check:agents
 bun run check:tenant
 bun run check:platform
@@ -234,7 +316,10 @@ bun run check:platform
 
 `check:separation` proves the chat/agent chains are distinct, that a paid
 approval cannot enter an agent chain, that paid fallbacks are filtered, and that
-the agent runtime makes no Claude request. `check:agents` runs the full
+the agent runtime makes no Claude request. `check:budget` proves the rolling
+and monthly caps, per-agent limits, urgent reserve, cache reuse, provider token
+settlement, queued resume and the no-retry 429 path against a local D1 and a
+fake provider; it makes no real provider call. `check:agents` runs the full
 Worker-to-orchestrator-to-agent path with Claude for chat and a stubbed free
 provider for the agents, including the failure path and the recorded usage.
 
