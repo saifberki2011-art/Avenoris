@@ -20,7 +20,7 @@ import {
 import { PlatformStore } from "./platform-store.js";
 import { automationIntegrationUsage } from "./automations.js";
 import { processDocument, searchBusinessBrain, storeUpload } from "./documents.js";
-import { encryptionConfigured, sealJson } from "./crypto.js";
+import { encryptionConfigured, openJson, sealJson } from "./crypto.js";
 import {
   INTEGRATION_CATALOG,
   beginOAuth,
@@ -153,6 +153,62 @@ function parseJson(value, fallback) {
   } catch {
     return fallback;
   }
+}
+
+const GOOGLE_CLIENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{8,198}\.apps\.googleusercontent\.com$/;
+const GOOGLE_CLIENT_SECRET_PATTERN = /^[A-Za-z0-9._~-]{10,200}$/;
+
+function googleAppView(row) {
+  return {
+    app: "google",
+    configured: Boolean(row),
+    clientId: row?.client_id || "",
+    hasClientSecret: Boolean(row?.client_secret_enc),
+    testStatus: row?.test_status || "untested",
+    testDetail: row?.test_detail || "",
+    testedAt: row?.tested_at || null,
+    updatedAt: row?.updated_at || null,
+  };
+}
+
+function googleAppCredentials(body) {
+  const clientId = typeof body?.clientId === "string" ? body.clientId.trim() : "";
+  const clientSecret = typeof body?.clientSecret === "string" ? body.clientSecret.trim() : "";
+  if (!GOOGLE_CLIENT_ID_PATTERN.test(clientId)) {
+    throw new TenantError(
+      "INVALID_GOOGLE_CLIENT_ID",
+      "Enter a Google OAuth client id that ends with .apps.googleusercontent.com.",
+      400,
+    );
+  }
+  if (!GOOGLE_CLIENT_SECRET_PATTERN.test(clientSecret)) {
+    throw new TenantError(
+      "INVALID_GOOGLE_CLIENT_SECRET",
+      "Enter a client secret of 10 to 200 characters with no spaces.",
+      400,
+    );
+  }
+  return { clientId, clientSecret };
+}
+
+async function auditTenantOAuthApp(platformStore, {
+  actorUserId,
+  businessId,
+  action,
+  clientId,
+  detail,
+  now,
+}) {
+  await platformStore.run(
+    `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+     VALUES (?, ?, ?, ?, 'tenant_oauth_app', 'google', ?, ?)`,
+    crypto.randomUUID(),
+    actorUserId,
+    businessId,
+    action,
+    JSON.stringify({ clientId: clientId || null, detail: detail || null }),
+    now,
+  );
 }
 
 function documentView(row) {
@@ -561,15 +617,111 @@ export async function handlePlatformTenantRequest(request, env, { store, context
 
     if (path === "/api/business/integrations" && method === "GET") {
       requirePermission(membership, "settings.manage");
+      const tenantOAuthApp = await platformStore.getTenantOAuthApp(businessId, "google");
       return json({
         ok: true,
         encryptionConfigured: encryptionConfigured(env),
         callbackUrl: integrationCallbackUrl(env),
-        catalog: providerCatalogView(env),
+        catalog: providerCatalogView(env, { tenantApps: { google: tenantOAuthApp } }),
+        googleApp: googleAppView(tenantOAuthApp),
         connections: await listIntegrationConnections({ platformStore, businessId }),
         usage: await automationIntegrationUsage({ platformStore, businessId }),
         events: await platformStore.listIntegrationEvents(businessId, 15),
       });
+    }
+
+    /* The customer-owned Google app is prototype-only. The secret is sealed
+       before storage and is never returned in any response. The mock test
+       deliberately makes no network request to Google. */
+    if (path === "/api/business/integrations/google-app" && method === "POST") {
+      requireOwner(membership);
+      requirePermission(membership, "settings.manage");
+      requireCsrf(request, context.session);
+      await limit(platformStore, `google-app:${businessId}`, 10, 60_000);
+      const credentials = googleAppCredentials(await readJson(request, 8 * 1024));
+      const now = nowIso();
+      const row = await platformStore.upsertTenantOAuthApp({
+        id: crypto.randomUUID(),
+        businessId,
+        app: "google",
+        clientId: credentials.clientId,
+        clientSecretEnc: await sealJson(env, { clientSecret: credentials.clientSecret }),
+        userId: context.user.id,
+        now,
+      });
+      await auditTenantOAuthApp(platformStore, {
+        actorUserId: context.user.id,
+        businessId,
+        action: "integration.google_app_saved",
+        clientId: credentials.clientId,
+        detail: "Credentials saved; mock test not run.",
+        now,
+      });
+      return json({ ok: true, googleApp: googleAppView(row) }, 201);
+    }
+
+    if (path === "/api/business/integrations/google-app" && method === "DELETE") {
+      requireOwner(membership);
+      requirePermission(membership, "settings.manage");
+      requireCsrf(request, context.session);
+      await limit(platformStore, `google-app:${businessId}`, 10, 60_000);
+      const existing = await platformStore.getTenantOAuthApp(businessId, "google");
+      await platformStore.deleteTenantOAuthApp(businessId, "google");
+      await auditTenantOAuthApp(platformStore, {
+        actorUserId: context.user.id,
+        businessId,
+        action: "integration.google_app_removed",
+        clientId: existing?.client_id || null,
+        detail: existing ? "Customer-owned app credentials removed." : "No credentials were stored.",
+        now: nowIso(),
+      });
+      return json({ ok: true, googleApp: googleAppView(null) });
+    }
+
+    if (path === "/api/business/integrations/google-app/test" && method === "POST") {
+      requireOwner(membership);
+      requirePermission(membership, "settings.manage");
+      requireCsrf(request, context.session);
+      await limit(platformStore, `google-app:${businessId}`, 10, 60_000);
+      const row = await platformStore.getTenantOAuthApp(businessId, "google");
+      if (!row) {
+        throw new TenantError(
+          "GOOGLE_APP_NOT_CONFIGURED",
+          "Save the customer-owned Google app credentials before running the mock test.",
+          409,
+        );
+      }
+      let passed = false;
+      let detail = "The stored credentials are invalid. Save them again.";
+      try {
+        const stored = await openJson(env, row.client_secret_enc);
+        passed =
+          GOOGLE_CLIENT_ID_PATTERN.test(String(row.client_id || "")) &&
+          GOOGLE_CLIENT_SECRET_PATTERN.test(String(stored?.clientSecret || ""));
+        detail = passed
+          ? "Mock test passed. No request was sent to Google."
+          : "The stored credentials are invalid. Save them again.";
+      } catch {
+        detail = "The stored client secret could not be decrypted. Save it again.";
+      }
+      const now = nowIso();
+      const updated = await platformStore.updateTenantOAuthAppTest({
+        businessId,
+        app: "google",
+        testStatus: passed ? "passed" : "failed",
+        testDetail: detail,
+        testedAt: now,
+        now,
+      });
+      await auditTenantOAuthApp(platformStore, {
+        actorUserId: context.user.id,
+        businessId,
+        action: "integration.google_app_tested",
+        clientId: row.client_id,
+        detail: passed ? "Mock test passed." : "Mock test failed.",
+        now,
+      });
+      return json({ ok: true, googleApp: googleAppView(updated) });
     }
 
     /* Read and append are separate actions, not a generic proxy: only these

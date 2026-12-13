@@ -30,6 +30,7 @@ const migrations = [
   "0010_agent_center.sql",
   "0011_agent_daily_usage.sql",
   "0021_ai_budget.sql", "0022_ai_minute_budget.sql",
+  "0025_tenant_oauth_apps.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrations) {

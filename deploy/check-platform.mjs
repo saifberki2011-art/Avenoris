@@ -29,6 +29,7 @@ const migrations = [
   "0007_platform.sql",
   "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql",   "0011_agent_daily_usage.sql",
   "0021_ai_budget.sql", "0022_ai_minute_budget.sql",
+  "0025_tenant_oauth_apps.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrations) {
@@ -638,6 +639,185 @@ assert(
 assert(
   (await platformStore.getIntegration(a.business.id, "google_calendar")) === null,
   "the credential is deleted only after confirmed revocation",
+);
+
+/* ------------------------------------------- customer-owned OAuth app */
+
+const googleAppInitial = await request("/api/business/integrations", { cookie: a.cookie });
+assert(
+  googleAppInitial.payload.googleApp?.configured === false,
+  "a new tenant has no customer-owned Google app",
+);
+
+const badGoogleId = await request("/api/business/integrations/google-app", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { clientId: "not-a-google-client", clientSecret: "mock-secret-a-123456" },
+});
+assert(badGoogleId.response.status === 400, "a malformed Google client id is rejected");
+const badGoogleSecret = await request("/api/business/integrations/google-app", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { clientId: "100000000001-a.apps.googleusercontent.com", clientSecret: "short" },
+});
+assert(badGoogleSecret.response.status === 400, "a short Google client secret is rejected");
+assert(
+  (await platformStore.getTenantOAuthApp(a.business.id, "google")) === null,
+  "invalid credentials are not stored",
+);
+
+const aGoogleId = "100000000001-a.apps.googleusercontent.com";
+const aGoogleSecret = "mock-secret-a-123456";
+const aGoogleSave = await request("/api/business/integrations/google-app", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: { clientId: aGoogleId, clientSecret: aGoogleSecret },
+});
+assert(aGoogleSave.response.status === 201, "tenant A can save its own Google app credentials");
+assert(aGoogleSave.payload.googleApp.configured === true, "tenant A reports the app as configured");
+assert(aGoogleSave.payload.googleApp.testStatus === "untested", "a saved app starts untested");
+assert(
+  !JSON.stringify(aGoogleSave.payload).includes(aGoogleSecret),
+  "the client secret is never returned when it is saved",
+);
+
+const bGoogleId = "200000000002-b.apps.googleusercontent.com";
+const bGoogleSecret = "mock-secret-b-654321";
+const bGoogleSave = await request("/api/business/integrations/google-app", {
+  method: "POST",
+  cookie: b.cookie,
+  csrf: b.csrf,
+  body: { clientId: bGoogleId, clientSecret: bGoogleSecret },
+});
+assert(bGoogleSave.response.status === 201, "tenant B can save a separate Google app");
+assert(bGoogleSave.payload.googleApp.clientId === bGoogleId, "tenant B sees its own client id");
+
+const aGoogleRow = await platformStore.getTenantOAuthApp(a.business.id, "google");
+assert(aGoogleRow.client_id === aGoogleId, "tenant A's client id is stored on its own row");
+assert(
+  aGoogleRow.client_secret_enc && !aGoogleRow.client_secret_enc.includes(aGoogleSecret),
+  "the client secret is encrypted at rest",
+);
+assert(
+  (await openJson(env, aGoogleRow.client_secret_enc)).clientSecret === aGoogleSecret,
+  "the encrypted client secret opens with the server key",
+);
+
+const aGoogleView = await request("/api/business/integrations", { cookie: a.cookie });
+const bGoogleView = await request("/api/business/integrations", { cookie: b.cookie });
+assert(
+  aGoogleView.payload.googleApp.clientId === aGoogleId &&
+    !JSON.stringify(aGoogleView.payload).includes(bGoogleId),
+  "tenant A cannot read tenant B's Google app",
+);
+assert(
+  bGoogleView.payload.googleApp.clientId === bGoogleId &&
+    !JSON.stringify(bGoogleView.payload).includes(aGoogleId),
+  "tenant B cannot read tenant A's Google app",
+);
+assert(
+  !JSON.stringify(aGoogleView.payload).includes(aGoogleSecret) &&
+    !JSON.stringify(bGoogleView.payload).includes(bGoogleSecret),
+  "the API never returns either client secret",
+);
+
+const aGoogleStart = await request("/api/business/integrations/google_gmail_read/connect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+const bGoogleStart = await request("/api/business/integrations/google_gmail_read/connect", {
+  method: "POST",
+  cookie: b.cookie,
+  csrf: b.csrf,
+  body: {},
+});
+assert(
+  new URL(aGoogleStart.payload.authorizationUrl).searchParams.get("client_id") === aGoogleId,
+  "tenant A's OAuth start uses tenant A's app",
+);
+assert(
+  new URL(bGoogleStart.payload.authorizationUrl).searchParams.get("client_id") === bGoogleId,
+  "tenant B's OAuth start uses tenant B's app",
+);
+
+const callsBeforeMock = state.calls.length;
+const aGoogleTest = await request("/api/business/integrations/google-app/test", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+assert(aGoogleTest.payload.googleApp.testStatus === "passed", "the mock connection test passes");
+assert(
+  aGoogleTest.payload.googleApp.testDetail.includes("No request was sent to Google"),
+  "the mock test says that no Google request was sent",
+);
+assert(
+  !JSON.stringify(aGoogleTest.payload).includes(aGoogleSecret),
+  "the mock test never returns the client secret",
+);
+assert(
+  state.calls.slice(callsBeforeMock).every((call) => !/googleapis|accounts\.google/.test(call.url)),
+  "the mock test makes no Google network request",
+);
+
+await d1
+  .prepare("UPDATE tenant_oauth_apps SET client_secret_enc = ? WHERE business_id = ? AND app = 'google'")
+  .bind("v1:invalid:invalid", a.business.id)
+  .run();
+const aGoogleFailed = await request("/api/business/integrations/google-app/test", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+assert(
+  aGoogleFailed.payload.googleApp.testStatus === "failed",
+  "an unreadable stored secret reports a failed test",
+);
+assert(
+  aGoogleFailed.payload.googleApp.testDetail.includes("could not be decrypted"),
+  "a failed test gives a safe reason without the secret",
+);
+
+const aAudit = await platformStore.all(
+  "SELECT action, metadata_json FROM audit_log WHERE business_id = ? AND target_type = 'tenant_oauth_app'",
+  a.business.id,
+);
+assert(aAudit.length >= 3, "the Google app changes are audited");
+assert(
+  !JSON.stringify(aAudit).includes(aGoogleSecret),
+  "the audit trail never contains the client secret",
+);
+
+const aGoogleDelete = await request("/api/business/integrations/google-app", {
+  method: "DELETE",
+  cookie: a.cookie,
+  csrf: a.csrf,
+});
+assert(aGoogleDelete.payload.googleApp.configured === false, "tenant A can remove its app");
+assert(
+  (await platformStore.getTenantOAuthApp(a.business.id, "google")) === null,
+  "tenant A's app row is deleted",
+);
+assert(
+  (await platformStore.getTenantOAuthApp(b.business.id, "google"))?.client_id === bGoogleId,
+  "removing tenant A's app does not touch tenant B",
+);
+const aGoogleFallback = await request("/api/business/integrations/google_gmail_read/connect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+assert(
+  new URL(aGoogleFallback.payload.authorizationUrl).searchParams.get("client_id") === "google-client-id",
+  "a tenant without its own app still uses the existing global OAuth app",
 );
 
 /* --------------------------------------------------------------------- n8n */

@@ -414,6 +414,81 @@ export class PlatformStore {
     await this.run("DELETE FROM oauth_states WHERE expires_at < ?", now);
   }
 
+  /* ---------------------------------------------------- tenant OAuth apps */
+
+  /* The app credentials belong to one tenant. Every lookup takes the
+     business_id from the verified session, never from the request body. */
+  async getTenantOAuthApp(businessId, app) {
+    return this.first(
+      "SELECT * FROM tenant_oauth_apps WHERE business_id = ? AND app = ? LIMIT 1",
+      businessId,
+      app,
+    );
+  }
+
+  async upsertTenantOAuthApp({
+    id,
+    businessId,
+    app,
+    clientId,
+    clientSecretEnc,
+    userId,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO tenant_oauth_apps
+         (id, business_id, app, client_id, client_secret_enc, test_status, test_detail, tested_at, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'untested', '', NULL, ?, ?, ?)
+       ON CONFLICT(business_id, app) DO UPDATE SET
+         client_id = excluded.client_id,
+         client_secret_enc = excluded.client_secret_enc,
+         test_status = 'untested',
+         test_detail = '',
+         tested_at = NULL,
+         created_by = excluded.created_by,
+         updated_at = excluded.updated_at`,
+      id,
+      businessId,
+      app,
+      clientId,
+      clientSecretEnc,
+      userId ?? null,
+      now,
+      now,
+    );
+    return this.getTenantOAuthApp(businessId, app);
+  }
+
+  async updateTenantOAuthAppTest({
+    businessId,
+    app,
+    testStatus,
+    testDetail,
+    testedAt,
+    now,
+  }) {
+    await this.run(
+      `UPDATE tenant_oauth_apps
+          SET test_status = ?, test_detail = ?, tested_at = ?, updated_at = ?
+        WHERE business_id = ? AND app = ?`,
+      testStatus,
+      testDetail,
+      testedAt,
+      now,
+      businessId,
+      app,
+    );
+    return this.getTenantOAuthApp(businessId, app);
+  }
+
+  async deleteTenantOAuthApp(businessId, app) {
+    await this.run(
+      "DELETE FROM tenant_oauth_apps WHERE business_id = ? AND app = ?",
+      businessId,
+      app,
+    );
+  }
+
   /* ---------------------------------------------------------------- n8n */
 
   async getN8nConnection(businessId) {
@@ -1223,6 +1298,7 @@ export class PlatformStore {
       "documents",
       "document_chunks",
       "integrations",
+      "tenant_oauth_apps",
       "n8n_connections",
       "n8n_workflows",
       "n8n_executions",
@@ -1297,6 +1373,7 @@ export class PlatformStore {
       "DELETE FROM document_chunks WHERE business_id = ?",
       "DELETE FROM documents WHERE business_id = ?",
       "DELETE FROM oauth_states WHERE business_id = ?",
+      "DELETE FROM tenant_oauth_apps WHERE business_id = ?",
       "DELETE FROM integrations WHERE business_id = ?",
       "DELETE FROM agent_configs WHERE business_id = ?",
       "DELETE FROM agent_platform_pauses WHERE business_id = ?",

@@ -63,6 +63,23 @@ try {
     productScript.includes('class="runtime-card runtime-feature"'),
     "the provider feature card is not laid out as a sidebar row",
   );
+  assert(
+    productScript.includes('Google connection') &&
+      productScript.includes('google-app-form') &&
+      productScript.includes('Connection test passed (mock)') &&
+      productScript.includes('Credentials saved (test only)'),
+    "the customer-owned Google connection page is in the product client",
+  );
+  const productCss = await fetch(`${origin}/os/app.css`).then((response) => response.text());
+  assert(
+    productCss.includes('.google-rail') && productCss.includes('.google-callback'),
+    "the Google connection page styles are served",
+  );
+  assert(
+    !productScript.includes('data-google-secret') &&
+      !productScript.includes('clientSecret: \'${'),
+    "the Google connection client does not embed a stored client secret",
+  );
 
   const script = html.match(/<script>([\s\S]*)<\/script>/i)?.[1];
   assert(Boolean(script), "dashboard has an inline script");

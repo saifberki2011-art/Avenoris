@@ -57,6 +57,7 @@ for (const name of [
   "ai_budget_ledger",
   "ai_budget_events",
   "ai_result_cache",
+  "tenant_oauth_apps",
 ]) {
   ok(tables.has(name), `table exists after upgrade: ${name}`);
 }
@@ -81,6 +82,7 @@ for (const name of [
   "0018_prospects_notifications.sql",
   "0021_ai_budget",
   "0022_ai_minute_budget",
+  "0025_tenant_oauth_apps",
 ]) {
   ok(recorded.has(name), `version is recorded: ${name}`);
 }

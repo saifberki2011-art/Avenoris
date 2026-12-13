@@ -122,6 +122,7 @@ const NAV_GROUPS = [
     items: [
       { id: 'ai-engine', label: 'AI engine', icon: 'ai' },
       { id: 'integrations', label: 'Integrations', icon: 'integrations' },
+      { id: 'google-connection', label: 'Google connection', icon: 'integrations' },
       { id: 'apps', label: 'App connections', icon: 'team' },
       { id: 'n8n', label: 'n8n workflows', icon: 'workflows' }
     ]
@@ -175,6 +176,7 @@ const AGENCY_NAV_GROUPS = [
     items: [
       { id: 'business-brains', label: 'Business brains', icon: 'memory' },
       { id: 'integrations', label: 'Integrations', icon: 'integrations' },
+      { id: 'google-connection', label: 'Google connection', icon: 'integrations' },
       { id: 'apps', label: 'App connections', icon: 'team' },
       { id: 'ai-engine', label: 'AI engine', icon: 'ai' },
       { id: 'n8n', label: 'n8n workflows', icon: 'workflows' }
@@ -978,6 +980,7 @@ function renderPage() {
     workflows: renderWorkflowsPage,
     orchestrator: renderOrchestratorPage,
     integrations: renderIntegrationsPage,
+    'google-connection': renderGoogleConnectionPage,
     apps: renderComposioPage,
     n8n: renderN8nPage,
     'ai-engine': renderAiEnginePage,
@@ -2876,6 +2879,249 @@ async function copyComposioValue(value) {
     toast('Copied.');
   } catch {
     toast('Could not copy. Select the value and copy it manually.');
+  }
+}
+
+/* — Customer-owned Google connection — */
+function googleAppState(app) {
+  if (!app?.configured) {
+    return {
+      label: 'Not configured',
+      tone: 'idle',
+      dot: 'idle',
+      detail: 'No customer-owned Google OAuth app is stored for this workspace.',
+    };
+  }
+  if (app.testStatus === 'passed') {
+    return {
+      label: 'Connection test passed (mock)',
+      tone: 'live',
+      dot: 'live',
+      detail: app.testDetail || 'The mock test passed. No request was sent to Google.',
+    };
+  }
+  if (app.testStatus === 'failed') {
+    return {
+      label: 'Connection test failed',
+      tone: 'failed',
+      dot: 'failed',
+      detail: app.testDetail || 'The stored credentials did not pass the mock test.',
+    };
+  }
+  return {
+    label: 'Credentials saved (test only)',
+    tone: 'attention',
+    dot: 'attention',
+    detail: 'The client secret is stored encrypted. Run the mock test to check the record.',
+  };
+}
+
+function googleAppTime(value) {
+  if (!value) return 'never';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'unknown' : timeFormat.format(date);
+}
+
+function googleConnectionRail(app) {
+  const testState = app.testStatus === 'passed'
+    ? 'done'
+    : app.testStatus === 'failed'
+      ? 'failed'
+      : app.configured
+        ? 'active'
+        : 'idle';
+  const testNote = app.testStatus === 'passed'
+    ? 'mock passed'
+    : app.testStatus === 'failed'
+      ? 'mock failed'
+      : app.configured
+        ? 'waiting'
+        : 'not started';
+  const stage = (index, label, state, note) => `<div class="google-rail-step ${state}">
+    <span class="google-rail-index">${index}</span>
+    <div><strong>${esc(label)}</strong><span>${esc(note)}</span></div>
+  </div>`;
+  return `<div class="google-rail">
+    ${stage('01', 'App credentials', app.configured ? 'done' : 'active', app.configured ? 'saved' : 'not configured')}
+    ${stage('02', 'Mock test', testState, testNote)}
+    ${stage('03', 'Real OAuth', 'idle', 'not in prototype')}
+  </div>`;
+}
+
+function renderGoogleConnectionPage() {
+  const envelope = state.data.integrations;
+  const unavailable = envelope?.__unavailable;
+  const app = envelope?.googleApp || { configured: false };
+  const appState = googleAppState(app);
+  const callbackUrl = envelope?.callbackUrl || '';
+  const steps = [
+    {
+      title: 'Choose the customer project',
+      copy: 'Create or select a Google Cloud project in the customer’s Google Workspace organization. The organization must own the project. A personal @gmail.com account cannot set an app to Internal.',
+    },
+    {
+      title: 'Set the audience to Internal',
+      copy: 'Open Google Auth Platform, then Audience, and select Internal. This keeps the app inside the customer’s organization and exempt from Google verification and CASA.',
+    },
+    {
+      title: 'Enable only the APIs you need',
+      copy: 'Enable Gmail API, Google Calendar API and Google Sheets API. Add Drive or Docs only when the workflow reads those files.',
+    },
+    {
+      title: 'Create a Web application client',
+      copy: 'Open Google Auth Platform, then Clients, and create a Web application. Add the callback URL below as an Authorized redirect URI. No other redirect URI is needed.',
+    },
+    {
+      title: 'Copy the app credentials',
+      copy: 'Copy the Client ID and Client secret. Enter them below. The secret is encrypted before it is stored and is never returned by the API.',
+    },
+  ];
+  const scopes = [
+    ['Gmail read', 'https://www.googleapis.com/auth/gmail.readonly'],
+    ['Calendar read', 'https://www.googleapis.com/auth/calendar.readonly'],
+    ['Sheets read', 'https://www.googleapis.com/auth/spreadsheets.readonly'],
+  ];
+
+  $('#view').innerHTML = `
+    ${pageHead('Workspace / Connections', 'Google connection', 'A customer-owned Internal app keeps Google verification and app ownership with the customer. This prototype stores and tests the app record only.', '<span class="head-meta">prototype · no Google request</span>')}
+    ${unavailable ? notice(`The integration API is unavailable (${envelope.code || envelope.status}). No credential state is inferred.`, 'bad') : ''}
+    ${notice('Prototype only. No Google Cloud project is created here, no consent screen opens, and no real account is connected. The mock test checks the stored record only.', 'warning', 'lock')}
+    ${!envelope?.encryptionConfigured ? notice('INTEGRATION_ENCRYPTION_KEY is not configured on the server. Credentials cannot be stored until it is set.', 'warning', 'lock') : ''}
+    <section class="section google-connection-hero">
+      <div class="google-connection-main">
+        <div class="section-head"><div><h2 class="section-title">Connection state</h2><p class="section-note">One app per workspace. The client secret is sealed on the server and never returned to the browser.</p></div></div>
+        <div class="google-state-panel">
+          <div class="google-state-top"><span class="state ${appState.tone}">${statusDot(appState.dot)}${esc(appState.label)}</span><span class="panel-meta">${app.configured ? `updated ${esc(googleAppTime(app.updatedAt))}` : 'no record'}</span></div>
+          <p class="section-note">${esc(appState.detail)}</p>
+          ${googleConnectionRail(app)}
+        </div>
+      </div>
+      <aside class="google-boundary-panel">
+        <span class="eyebrow">Trust boundary</span>
+        <div class="google-boundary">
+          <div class="google-boundary-node"><strong>Customer Google Cloud</strong><span>Internal OAuth app</span></div>
+          <span class="google-boundary-line"></span>
+          <div class="google-boundary-node"><strong>Avenoris D1</strong><span>Client secret sealed</span></div>
+          <span class="google-boundary-line"></span>
+          <div class="google-boundary-node"><strong>Tenant connection</strong><span>Not created here</span></div>
+        </div>
+        <p class="section-note">The customer owns the app and its users. Avenoris never receives their Google password.</p>
+      </aside>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Create the customer app</h2><p class="section-note">Do this while signed in as an administrator of the customer’s Google Workspace. Keep the app Internal.</p></div><span class="head-meta">5 steps</span></div>
+      <div class="google-steps">
+        ${steps.map((step, index) => `<div class="google-step">
+          <span class="google-step-index">${String(index + 1).padStart(2, '0')}</span>
+          <div><h3>${esc(step.title)}</h3><p>${esc(step.copy)}</p></div>
+        </div>`).join('')}
+      </div>
+      <div class="google-callback">
+        <div><span class="eyebrow">Authorized redirect URI</span>${callbackUrl ? `<code>${esc(callbackUrl)}</code>` : '<strong>Unavailable — APP_ORIGIN is not configured on the server</strong>'}</div>
+        ${callbackUrl ? `<button class="button small secondary" type="button" data-google-copy-callback="${esc(callbackUrl)}">Copy</button>` : ''}
+      </div>
+      <div class="google-scope-list">
+        ${scopes.map(([label, scope]) => `<div><span>${esc(label)}</span><code>${esc(scope)}</code></div>`).join('')}
+      </div>
+      <p class="section-note">The existing Sheets connector also appends rows, so it requests <code>spreadsheets</code>. Use <code>spreadsheets.readonly</code> only for a read-only connector.</p>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Save app credentials</h2><p class="section-note">The client secret is encrypted with the server key. It is never returned by the API or written to the page after saving.</p></div><span class="head-meta">${app.configured ? 'stored' : 'empty'}</span></div>
+      <form id="google-app-form" class="panel">
+        <div class="panel-body stack" style="gap:12px">
+          <div class="form-row">
+            <label class="field grow"><span>Client ID</span><input name="clientId" type="text" maxlength="200" autocomplete="off" spellcheck="false" value="${esc(app.clientId || '')}" placeholder="1234567890-...apps.googleusercontent.com" required></label>
+            <label class="field grow"><span>Client secret</span><input name="clientSecret" type="password" maxlength="200" autocomplete="off" placeholder="${app.hasClientSecret ? 'Stored encrypted — enter a new secret to replace' : 'Paste the client secret'}" required></label>
+          </div>
+          <div class="form-actions">
+            <button class="button primary" type="submit">Save credentials</button>
+            <button class="button secondary" type="button" data-google-app-test ${app.configured ? '' : 'disabled'}>Run mock test</button>
+            ${app.configured ? '<button class="button danger" type="button" data-google-app-remove>Remove</button>' : ''}
+            <span class="panel-meta">No request is sent to Google.</span>
+          </div>
+        </div>
+      </form>
+      ${app.testDetail ? `<div class="google-test-detail"><span class="state ${appState.tone}">${statusDot(appState.dot)}${esc(appState.label)}</span><p>${esc(app.testDetail)}</p><span class="panel-meta">${app.testedAt ? `tested ${esc(googleAppTime(app.testedAt))}` : 'not tested'}</span></div>` : ''}
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Personal Gmail fallback</h2><p class="section-note">A personal @gmail.com account cannot use an Internal app. Use a narrower path and state its limits.</p></div><span class="head-meta">not implemented</span></div>
+      <div class="google-fallback-grid">
+        <article class="panel"><div class="panel-head"><h3>Incoming email forwarding</h3><span class="panel-meta">incoming only</span></div><div class="panel-body"><p class="section-note">The customer creates a Gmail filter that forwards a named mailbox to an Avenoris ingestion address.</p><div class="google-limit"><span>Limits</span><p>Incoming mail only. No sent mail or full thread history. The customer must maintain the rule, and the mail leaves Google for Avenoris.</p></div></div></article>
+        <article class="panel"><div class="panel-head"><h3>Secret iCal URL</h3><span class="panel-meta">read only</span></div><div class="panel-body"><p class="section-note">The customer copies the secret address from Google Calendar settings. Avenoris can poll it read-only.</p><div class="google-limit"><span>Limits</span><p>No writes. The URL is a bearer secret, so anyone with it can read the calendar. Event details are exposed, and polling has a delay.</p></div></div></article>
+      </div>
+      ${notice('Neither fallback is implemented in this task. No forwarding address or iCal poller exists yet.', 'warning')}
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Before a real test</h2><p class="section-note">This page stops before any Google request. The items below are still required.</p></div></div>
+      <div class="panel"><div class="panel-body"><div class="fact-list">
+        <div class="fact-row"><span>Customer Workspace</span><strong>required for Internal</strong></div>
+        <div class="fact-row"><span>Customer-owned app</span><strong>created in their console</strong></div>
+        <div class="fact-row"><span>Real OAuth</span><strong>not performed</strong></div>
+        <div class="fact-row"><span>Google verification</span><strong>not required for Internal</strong></div>
+        <div class="fact-row"><span>Mock test</span><strong>local record only</strong></div>
+      </div></div></div>
+    </section>`;
+}
+
+async function saveGoogleApp(form) {
+  const clientId = String(form?.elements?.namedItem('clientId')?.value || '').trim();
+  const clientSecret = String(form?.elements?.namedItem('clientSecret')?.value || '').trim();
+  if (!clientId || !clientSecret) {
+    toast('Enter both the client ID and the client secret.');
+    return;
+  }
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    await api('/api/business/integrations/google-app', {
+      method: 'POST',
+      headers: csrfJson(),
+      body: JSON.stringify({ clientId, clientSecret }),
+    });
+    toast('Credentials saved. Run the mock test.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+    if (button) button.disabled = false;
+  }
+}
+
+async function testGoogleApp() {
+  try {
+    const payload = await api('/api/business/integrations/google-app/test', {
+      method: 'POST',
+      headers: csrfJson(),
+      body: '{}',
+    });
+    toast(payload.googleApp?.testStatus === 'passed'
+      ? 'Mock test passed. No request was sent to Google.'
+      : payload.googleApp?.testDetail || 'Mock test failed.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function removeGoogleApp() {
+  if (!window.confirm('Remove the customer-owned Google app credentials for this workspace?')) return;
+  try {
+    await api('/api/business/integrations/google-app', {
+      method: 'DELETE',
+      headers: csrfJson(),
+    });
+    toast('Customer-owned Google app credentials removed.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function copyGoogleCallback(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    toast('Callback URL copied.');
+  } catch {
+    toast('Could not copy. Select the URL and copy it manually.');
   }
 }
 
@@ -7352,6 +7598,12 @@ function init() {
     if (integrationHealth) { event.preventDefault(); checkIntegration(integrationHealth.dataset.integrationHealth); return; }
     const integrationDisconnect = target.closest('[data-integration-disconnect]');
     if (integrationDisconnect) { event.preventDefault(); disconnectIntegration(integrationDisconnect.dataset.integrationDisconnect); return; }
+    const googleAppTest = target.closest('[data-google-app-test]');
+    if (googleAppTest) { event.preventDefault(); testGoogleApp(); return; }
+    const googleAppRemove = target.closest('[data-google-app-remove]');
+    if (googleAppRemove) { event.preventDefault(); removeGoogleApp(); return; }
+    const googleCopy = target.closest('[data-google-copy-callback]');
+    if (googleCopy) { event.preventDefault(); copyGoogleCallback(googleCopy.dataset.googleCopyCallback); return; }
     const documentDelete = target.closest('[data-document-delete]');
     if (documentDelete) { event.preventDefault(); deleteDocument(documentDelete.dataset.documentDelete); return; }
     const claudeCheck = target.closest('[data-claude-check]');
@@ -7541,6 +7793,7 @@ function init() {
     if (event.target.id === 'settings-form') { event.preventDefault(); submitSettings(event.target); }
     if (event.target.id === 'memory-form') { event.preventDefault(); submitMemory(event.target); }
     if (event.target.id === 'orchestration-form') { event.preventDefault(); startOrchestration(event.target); }
+    if (event.target.id === 'google-app-form') { event.preventDefault(); saveGoogleApp(event.target); }
     if (event.target.dataset.integrationForm) { event.preventDefault(); submitIntegrationForm(event.target.dataset.integrationForm, event.target); }
     if (event.target.id === 'document-form') { event.preventDefault(); uploadDocument(event.target); }
     if (event.target.id === 'knowledge-search-form') { event.preventDefault(); searchKnowledge(event.target); }

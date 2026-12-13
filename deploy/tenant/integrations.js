@@ -219,10 +219,57 @@ export function oauthAppConfig(env, appId) {
   };
 }
 
-export function providerCatalogView(env) {
+/* A customer-owned app is optional. When the tenant saved one, it wins over
+   the server-wide app; otherwise the existing global flow is unchanged. */
+async function tenantOAuthAppConfig({ platformStore, env, businessId, appId }) {
+  const base = OAUTH_APPS[appId];
+  if (!base || typeof platformStore?.getTenantOAuthApp !== "function") return null;
+  const row = await platformStore.getTenantOAuthApp(businessId, appId);
+  if (!row) return null;
+  let stored;
+  try {
+    stored = await openJson(env, row.client_secret_enc);
+  } catch {
+    throw new IntegrationError(
+      "OAUTH_TENANT_APP_UNREADABLE",
+      "The customer-owned OAuth app secret cannot be decrypted with the current server key. Save it again.",
+      409,
+    );
+  }
+  const clientSecret = typeof stored?.clientSecret === "string" ? stored.clientSecret : "";
+  if (!row.client_id || !clientSecret) {
+    throw new IntegrationError(
+      "OAUTH_TENANT_APP_INCOMPLETE",
+      "The customer-owned OAuth app is incomplete. Save its client id and secret again.",
+      409,
+    );
+  }
+  return {
+    ...base,
+    clientId: row.client_id,
+    clientSecret,
+    configured: true,
+    missing: [],
+    source: "tenant",
+  };
+}
+
+export async function resolveOAuthApp({ platformStore, env, businessId, appId }) {
+  const tenantApp = await tenantOAuthAppConfig({
+    platformStore,
+    env,
+    businessId,
+    appId,
+  });
+  return tenantApp || oauthAppConfig(env, appId);
+}
+
+export function providerCatalogView(env, { tenantApps = {} } = {}) {
   return INTEGRATION_IDS.map((id) => {
     const entry = INTEGRATION_CATALOG[id];
     const oauth = entry.oauthApp ? oauthAppConfig(env, entry.oauthApp) : null;
+    const tenantApp = entry.oauthApp ? tenantApps[entry.oauthApp] : null;
+    const tenantConfigured = Boolean(tenantApp?.client_id && tenantApp?.client_secret_enc);
     return {
       id: entry.id,
       label: entry.label,
@@ -238,8 +285,9 @@ export function providerCatalogView(env) {
       })),
       docsUrl: entry.docsUrl,
       setup: entry.setup,
-      oauthConfigured: oauth ? oauth.configured : null,
-      oauthMissing: oauth ? oauth.missing : [],
+      oauthConfigured: oauth ? tenantConfigured || oauth.configured : null,
+      oauthMissing: tenantConfigured ? [] : oauth ? oauth.missing : [],
+      oauthSource: tenantConfigured ? "tenant" : oauth?.configured ? "server" : "missing",
       callbackUrl: entry.auth === "oauth2" ? integrationCallbackUrl(env) : "",
     };
   });
@@ -325,7 +373,12 @@ export async function beginOAuth({
       503,
     );
   }
-  const app = oauthAppConfig(env, entry.oauthApp);
+  const app = await resolveOAuthApp({
+    platformStore,
+    env,
+    businessId,
+    appId: entry.oauthApp,
+  });
   if (!app.configured) {
     throw new IntegrationError(
       "OAUTH_NOT_CONFIGURED",
@@ -431,7 +484,12 @@ export async function completeOAuth({
     );
   }
   const entry = catalogEntry(state.provider);
-  const app = oauthAppConfig(env, entry.oauthApp);
+  const app = await resolveOAuthApp({
+    platformStore,
+    env,
+    businessId: state.business_id,
+    appId: entry.oauthApp,
+  });
   if (!app.configured) {
     throw new IntegrationError("OAUTH_NOT_CONFIGURED", "OAuth client credentials are missing.", 503);
   }
@@ -713,7 +771,12 @@ async function checkCredentialsHealth({ env, provider, credentials }) {
 
 async function refreshOAuth({ platformStore, env, businessId, provider, stored, now }) {
   const entry = catalogEntry(provider);
-  const app = oauthAppConfig(env, entry.oauthApp);
+  const app = await resolveOAuthApp({
+    platformStore,
+    env,
+    businessId,
+    appId: entry.oauthApp,
+  });
   if (!app.configured) {
     throw new IntegrationError("OAUTH_NOT_CONFIGURED", "OAuth client credentials are missing.", 503);
   }

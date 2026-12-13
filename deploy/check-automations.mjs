@@ -39,6 +39,7 @@ const migrationFiles = [
   "0013_assistant_control_mode.sql",
   "0014_assistant_attachments.sql",
   "0015_automations_push.sql",
+  "0025_tenant_oauth_apps.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrationFiles) {
