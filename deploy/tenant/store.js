@@ -549,11 +549,21 @@ export class TenantStore {
     } catch {
       config = {};
     }
+    let inputSchema = {};
+    try {
+      inputSchema = JSON.parse(row.input_schema_json || "{}");
+    } catch {
+      inputSchema = {};
+    }
     return {
       id: row.id,
       name: row.name,
+      description: row.description || "",
       status: row.status,
       steps: Array.isArray(config.steps) ? config.steps : [],
+      inputSchema,
+      version: Number(row.version || 1),
+      sourceProposalId: row.source_proposal_id || null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -577,34 +587,271 @@ export class TenantStore {
     return row ? this.workflowView(row) : null;
   }
 
-  async createBusinessWorkflow({ id, businessId, name, steps, now }) {
-    await this.run(
-      `INSERT INTO workflows (id, business_id, name, status, config_json, created_at, updated_at)
-       VALUES (?, ?, ?, 'active', ?, ?, ?)`,
-      id,
-      businessId,
-      name,
-      JSON.stringify({ steps }),
-      now,
-      now,
-    );
+  async createBusinessWorkflow({
+    id,
+    businessId,
+    name,
+    steps,
+    description = "",
+    inputSchema = {},
+    sourceProposalId = null,
+    userId = null,
+    now,
+  }) {
+    const config = { steps };
+    await this.db.batch([
+      this.stmt(
+        `INSERT INTO workflows
+          (id, business_id, name, description, status, config_json,
+           input_schema_json, version, source_proposal_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'paused', ?, ?, 1, ?, ?, ?)`,
+        id,
+        businessId,
+        name,
+        description,
+        JSON.stringify(config),
+        JSON.stringify(inputSchema || {}),
+        sourceProposalId,
+        now,
+        now,
+      ),
+      this.stmt(
+        `INSERT INTO workflow_versions
+          (id, business_id, workflow_id, version, config_json, status,
+           created_by, created_at, activated_at)
+         VALUES (?, ?, ?, 1, ?, 'draft', ?, ?, NULL)`,
+        crypto.randomUUID(),
+        businessId,
+        id,
+        JSON.stringify({ ...config, description, inputSchema: inputSchema || {} }),
+        userId,
+        now,
+      ),
+    ]);
     return this.getBusinessWorkflow(businessId, id);
   }
 
-  async createWorkflowRun({ id, businessId, workflowId, inputText, userId, now }) {
+  async updateBusinessWorkflow({ id, businessId, name, description, steps, inputSchema, userId, now }) {
+    const current = await this.getBusinessWorkflow(businessId, id);
+    if (!current) return null;
+    const version = Number(current.version || 1) + 1;
+    const config = { steps };
+    await this.db.batch([
+      this.stmt(
+        `UPDATE workflows
+            SET name = ?, description = ?, config_json = ?, input_schema_json = ?,
+                version = ?, updated_at = ?
+          WHERE id = ? AND business_id = ?`,
+        name,
+        description,
+        JSON.stringify(config),
+        JSON.stringify(inputSchema || {}),
+        version,
+        now,
+        id,
+        businessId,
+      ),
+      this.stmt(
+        `INSERT INTO workflow_versions
+          (id, business_id, workflow_id, version, config_json, status,
+           created_by, created_at, activated_at)
+         VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, NULL)`,
+        crypto.randomUUID(),
+        businessId,
+        id,
+        version,
+        JSON.stringify({ ...config, description, inputSchema: inputSchema || {} }),
+        userId,
+        now,
+        now,
+      ),
+    ]);
+    return this.getBusinessWorkflow(businessId, id);
+  }
+
+  async setBusinessWorkflowStatus({ id, businessId, status, userId = null, now }) {
+    const workflow = await this.getBusinessWorkflow(businessId, id);
+    if (!workflow) return null;
+    await this.db.batch([
+      this.stmt(
+        `UPDATE workflows SET status = ?, updated_at = ? WHERE id = ? AND business_id = ?`,
+        status,
+        now,
+        id,
+        businessId,
+      ),
+      this.stmt(
+        `UPDATE workflow_versions
+            SET status = CASE WHEN ? = 'active' AND version = ? THEN 'active'
+                              WHEN ? = 'paused' AND version = ? THEN 'tested'
+                              ELSE status END,
+                activated_at = CASE WHEN ? = 'active' AND version = ? THEN COALESCE(activated_at, ?)
+                                    ELSE activated_at END
+          WHERE business_id = ? AND workflow_id = ?`,
+        status,
+        workflow.version,
+        status,
+        workflow.version,
+        status,
+        workflow.version,
+        now,
+        businessId,
+        id,
+      ),
+    ]);
+    await this.audit({
+      actorUserId: userId,
+      businessId,
+      action: status === "active" ? "workflow.activated" : "workflow.paused",
+      targetType: "workflow",
+      targetId: id,
+      metadata: { version: workflow.version },
+      now,
+    });
+    return this.getBusinessWorkflow(businessId, id);
+  }
+
+  async listWorkflowVersions(businessId, workflowId) {
+    return this.all(
+      `SELECT id, version, status, created_by, created_at, activated_at
+         FROM workflow_versions
+        WHERE business_id = ? AND workflow_id = ?
+        ORDER BY version DESC LIMIT 25`,
+      businessId,
+      workflowId,
+    );
+  }
+
+  async restoreWorkflowVersion({ businessId, workflowId, version, userId, now }) {
+    const row = await this.first(
+      `SELECT * FROM workflow_versions
+        WHERE business_id = ? AND workflow_id = ? AND version = ? LIMIT 1`,
+      businessId,
+      workflowId,
+      version,
+    );
+    if (!row) return null;
+    const current = await this.getBusinessWorkflow(businessId, workflowId);
+    if (!current) return null;
+    const nextVersion = Number(current.version || 1) + 1;
+    let config = {};
+    try {
+      config = JSON.parse(row.config_json || "{}");
+    } catch {
+      config = {};
+    }
+    await this.db.batch([
+      this.stmt(
+        `UPDATE workflows
+            SET description = ?, config_json = ?, input_schema_json = ?,
+                version = ?, updated_at = ?
+          WHERE id = ? AND business_id = ?`,
+        config.description || current.description || "",
+        JSON.stringify({ steps: Array.isArray(config.steps) ? config.steps : [] }),
+        JSON.stringify(config.inputSchema || {}),
+        nextVersion,
+        now,
+        workflowId,
+        businessId,
+      ),
+      this.stmt(
+        `INSERT INTO workflow_versions
+          (id, business_id, workflow_id, version, config_json, status,
+           created_by, created_at, activated_at)
+         VALUES (?, ?, ?, ?, ?, 'tested', ?, ?, NULL)`,
+        crypto.randomUUID(),
+        businessId,
+        workflowId,
+        nextVersion,
+        JSON.stringify(config),
+        userId,
+        now,
+      ),
+    ]);
+    return this.getBusinessWorkflow(businessId, workflowId);
+  }
+
+  async createWorkflowRun({ id, businessId, workflowId, inputText, userId, now, workflowVersion = 1, triggerEventId = null }) {
     await this.run(
       `INSERT INTO workflow_runs
-        (id, business_id, workflow_id, status, input_text, started_by, created_at, updated_at)
-       VALUES (?, ?, ?, 'running', ?, ?, ?, ?)`,
+        (id, business_id, workflow_id, status, input_text, workflow_version,
+         trigger_event_id, started_by, created_at, updated_at)
+       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)`,
       id,
       businessId,
       workflowId,
       inputText || "",
+      Number(workflowVersion || 1),
+      triggerEventId,
       userId,
       now,
       now,
     );
     return this.getWorkflowRun(businessId, id);
+  }
+
+  async linkWorkflowRun({ id, businessId, orchestrationId, now }) {
+    await this.run(
+      `UPDATE workflow_runs
+          SET orchestration_id = ?, updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      orchestrationId,
+      now,
+      id,
+      businessId,
+    );
+  }
+
+  async getWorkflowRunByOrchestration(businessId, orchestrationId) {
+    return this.first(
+      `SELECT * FROM workflow_runs
+        WHERE business_id = ? AND orchestration_id = ? LIMIT 1`,
+      businessId,
+      orchestrationId,
+    );
+  }
+
+  async createPlannedWorkflowStep({
+    id,
+    runId,
+    businessId,
+    stepIndex,
+    agentKey,
+    title,
+    instruction,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO workflow_run_steps
+        (id, run_id, business_id, step_index, agent_key, title, instruction,
+         status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+      id,
+      runId,
+      businessId,
+      stepIndex,
+      agentKey,
+      title,
+      instruction,
+      now,
+      now,
+    );
+  }
+
+  async updateWorkflowStepExecution({ id, businessId, status, taskId, output, error, now }) {
+    await this.run(
+      `UPDATE workflow_run_steps
+          SET status = ?, task_id = COALESCE(?, task_id), output = ?,
+              error = ?, updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      status,
+      taskId ?? null,
+      output ?? null,
+      error ?? null,
+      now,
+      id,
+      businessId,
+    );
   }
 
   async getWorkflowRun(businessId, runId) {
@@ -790,6 +1037,347 @@ export class TenantStore {
       businessId,
       taskId,
     );
+  }
+
+  async listAutomationTriggers(businessId) {
+    return this.all(
+      `SELECT t.id, t.workflow_id, t.workflow_version, t.name, t.status,
+              t.secret_hint, t.last_received_at, t.last_success_at, t.last_error,
+              t.created_at, t.updated_at, t.rotated_at, w.name AS workflow_name
+         FROM automation_triggers t
+         JOIN workflows w ON w.id = t.workflow_id AND w.business_id = t.business_id
+        WHERE t.business_id = ?
+        ORDER BY t.created_at DESC LIMIT 25`,
+      businessId,
+    );
+  }
+
+  async getAutomationTrigger(businessId, triggerId) {
+    return this.first(
+      "SELECT * FROM automation_triggers WHERE business_id = ? AND id = ? LIMIT 1",
+      businessId,
+      triggerId,
+    );
+  }
+
+  async getAutomationTriggerByWorkflow(businessId, workflowId) {
+    return this.first(
+      "SELECT * FROM automation_triggers WHERE business_id = ? AND workflow_id = ? ORDER BY created_at DESC LIMIT 1",
+      businessId,
+      workflowId,
+    );
+  }
+
+  async getAutomationTriggerBySecretHash(secretHash) {
+    return this.first(
+      "SELECT * FROM automation_triggers WHERE secret_hash = ? LIMIT 1",
+      secretHash,
+    );
+  }
+
+  async createAutomationTrigger({
+    id,
+    businessId,
+    workflowId,
+    workflowVersion,
+    name,
+    secretHash,
+    secretHint,
+    userId,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO automation_triggers
+        (id, business_id, workflow_id, workflow_version, name, secret_hash,
+         secret_hint, status, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'paused', ?, ?, ?)`,
+      id,
+      businessId,
+      workflowId,
+      Number(workflowVersion || 1),
+      name,
+      secretHash,
+      secretHint,
+      userId,
+      now,
+      now,
+    );
+    return this.getAutomationTrigger(businessId, id);
+  }
+
+  async rotateAutomationTrigger({ id, businessId, secretHash, secretHint, now }) {
+    await this.run(
+      `UPDATE automation_triggers
+          SET secret_hash = ?, secret_hint = ?, rotated_at = ?,
+              status = 'paused', updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      secretHash,
+      secretHint,
+      now,
+      now,
+      id,
+      businessId,
+    );
+    return this.getAutomationTrigger(businessId, id);
+  }
+
+  async markAutomationTriggerReceived({ id, businessId, error = null, now }) {
+    await this.run(
+      `UPDATE automation_triggers
+          SET last_received_at = ?, last_error = ?, updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      now,
+      error,
+      now,
+      id,
+      businessId,
+    );
+  }
+
+  async markAutomationTriggerSuccess({ id, businessId, now }) {
+    await this.run(
+      `UPDATE automation_triggers
+          SET last_success_at = ?, last_error = NULL, updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      now,
+      now,
+      id,
+      businessId,
+    );
+  }
+
+  async setAutomationTriggerStatus({ id, businessId, status, error = null, now }) {
+    await this.run(
+      `UPDATE automation_triggers
+          SET status = ?, last_error = ?, updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      status,
+      error,
+      now,
+      id,
+      businessId,
+    );
+    return this.getAutomationTrigger(businessId, id);
+  }
+
+  async recordTriggerEvent({
+    id,
+    businessId,
+    triggerId,
+    workflowId,
+    idempotencyKey,
+    payloadJson,
+    payloadHash,
+    now,
+  }) {
+    await this.run(
+      `INSERT OR IGNORE INTO automation_trigger_events
+        (id, business_id, trigger_id, workflow_id, idempotency_key,
+         payload_json, payload_hash, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'received', ?)`,
+      id,
+      businessId,
+      triggerId,
+      workflowId,
+      idempotencyKey,
+      payloadJson,
+      payloadHash,
+      now,
+    );
+    return this.first(
+      `SELECT * FROM automation_trigger_events
+        WHERE business_id = ? AND trigger_id = ? AND idempotency_key = ? LIMIT 1`,
+      businessId,
+      triggerId,
+      idempotencyKey,
+    );
+  }
+
+  async getTriggerEvent(businessId, eventId) {
+    return this.first(
+      "SELECT * FROM automation_trigger_events WHERE business_id = ? AND id = ? LIMIT 1",
+      businessId,
+      eventId,
+    );
+  }
+
+  async claimTriggerEvent({ id, businessId, now }) {
+    const result = await this.run(
+      `UPDATE automation_trigger_events
+          SET status = 'running', processed_at = ?
+        WHERE id = ? AND business_id = ? AND status = 'received'
+          AND workflow_run_id IS NULL`,
+      now,
+      id,
+      businessId,
+    );
+    return Number(result?.meta?.changes ?? result?.changes ?? 0) > 0;
+  }
+
+  async updateTriggerEvent({ id, businessId, status, workflowRunId = null, error = null, now }) {
+    await this.run(
+      `UPDATE automation_trigger_events
+          SET status = ?, workflow_run_id = COALESCE(?, workflow_run_id),
+              error = ?, processed_at = ?
+        WHERE id = ? AND business_id = ?`,
+      status,
+      workflowRunId,
+      error,
+      now,
+      id,
+      businessId,
+    );
+  }
+
+  async listTriggerEvents(businessId, limit = 20) {
+    const bounded = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    return this.all(
+      `SELECT * FROM automation_trigger_events
+        WHERE business_id = ? ORDER BY created_at DESC LIMIT ?`,
+      businessId,
+      bounded,
+    );
+  }
+
+  async getBusinessOwnerMembership(businessId) {
+    return this.first(
+      `SELECT u.* FROM business_memberships m
+         JOIN users u ON u.id = m.user_id
+        WHERE m.business_id = ? AND m.role = 'owner' AND m.status = 'active'
+        ORDER BY m.created_at ASC LIMIT 1`,
+      businessId,
+    );
+  }
+
+  async listAllAutomationProposals() {
+    return this.all(
+      `SELECT p.*, b.name AS business_name FROM automation_proposals p
+         JOIN businesses b ON b.id = p.business_id
+        ORDER BY p.created_at DESC LIMIT 50`,
+    );
+  }
+
+  async getAutomationProposalAny(proposalId) {
+    return this.first(
+      `SELECT p.*, b.name AS business_name FROM automation_proposals p
+         JOIN businesses b ON b.id = p.business_id
+        WHERE p.id = ? LIMIT 1`,
+      proposalId,
+    );
+  }
+
+  async listAutomationProposals(businessId) {
+    return this.all(
+      `SELECT * FROM automation_proposals
+        WHERE business_id = ? ORDER BY created_at DESC LIMIT 25`,
+      businessId,
+    );
+  }
+
+  async getAutomationProposal(businessId, proposalId) {
+    return this.first(
+      "SELECT * FROM automation_proposals WHERE business_id = ? AND id = ? LIMIT 1",
+      businessId,
+      proposalId,
+    );
+  }
+
+  async createAutomationProposal({
+    id,
+    businessId,
+    workspaceRequestId = null,
+    title,
+    problem,
+    solution = "",
+    trigger = {},
+    steps = [],
+    inputSchema = {},
+    integrations = [],
+    outputs = [],
+    approvals = [],
+    limitations = "",
+    userId,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO automation_proposals
+        (id, business_id, workspace_request_id, title, problem, solution,
+         trigger_json, steps_json, input_schema_json, integrations_json, outputs_json,
+         approvals_json, limitations, status, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)`,
+      id,
+      businessId,
+      workspaceRequestId,
+      title,
+      problem,
+      solution,
+      JSON.stringify(trigger || {}),
+      JSON.stringify(steps || []),
+      JSON.stringify(inputSchema || {}),
+      JSON.stringify(integrations || []),
+      JSON.stringify(outputs || []),
+      JSON.stringify(approvals || []),
+      limitations,
+      userId,
+      now,
+      now,
+    );
+    return this.getAutomationProposal(businessId, id);
+  }
+
+  async updateAutomationProposal({
+    id,
+    businessId,
+    title,
+    problem,
+    solution,
+    trigger,
+    steps,
+    inputSchema,
+    integrations,
+    outputs,
+    approvals,
+    limitations,
+    status,
+    reviewNote = null,
+    reviewedBy = null,
+    now,
+  }) {
+    await this.run(
+      `UPDATE automation_proposals
+          SET title = COALESCE(?, title), problem = COALESCE(?, problem),
+              solution = COALESCE(?, solution), trigger_json = COALESCE(?, trigger_json),
+              steps_json = COALESCE(?, steps_json), input_schema_json = COALESCE(?, input_schema_json),
+              integrations_json = COALESCE(?, integrations_json),
+              outputs_json = COALESCE(?, outputs_json), approvals_json = COALESCE(?, approvals_json),
+              limitations = COALESCE(?, limitations), status = COALESCE(?, status),
+              review_note = COALESCE(?, review_note), reviewed_by = COALESCE(?, reviewed_by),
+              reviewed_at = CASE WHEN ? IS NOT NULL THEN ? ELSE reviewed_at END,
+              submitted_at = CASE WHEN ? = 'in_review' THEN COALESCE(submitted_at, ?) ELSE submitted_at END,
+              updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      title ?? null,
+      problem ?? null,
+      solution ?? null,
+      trigger === undefined ? null : JSON.stringify(trigger),
+      steps === undefined ? null : JSON.stringify(steps),
+      inputSchema === undefined ? null : JSON.stringify(inputSchema),
+      integrations === undefined ? null : JSON.stringify(integrations),
+      outputs === undefined ? null : JSON.stringify(outputs),
+      approvals === undefined ? null : JSON.stringify(approvals),
+      limitations ?? null,
+      status ?? null,
+      reviewNote,
+      reviewedBy,
+      status ?? null,
+      now,
+      status ?? null,
+      now,
+      now,
+      id,
+      businessId,
+    );
+    return this.getAutomationProposal(businessId, id);
   }
 
   async finishWorkflowRun({ id, businessId, status, output, error, now }) {

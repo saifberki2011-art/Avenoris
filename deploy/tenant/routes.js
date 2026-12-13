@@ -36,6 +36,7 @@ import {
   WorkflowValidationError,
   createQueuedWorkflow,
   resumeWorkflowAfterDecision,
+  syncWorkflowRunFromOrchestration,
   workflowRunView,
   startWorkflow,
   templateById,
@@ -43,7 +44,7 @@ import {
 } from "./workflow-runner.js";
 import { PlatformStore } from "./platform-store.js";
 import { handleOAuthCallback, handlePlatformTenantRequest } from "./platform-routes.js";
-import { denyApprovedTool, executeApprovedTool } from "./tools.js";
+import { denyApprovedTool, executeApprovedTool, executeTool, TOOL_CATALOG } from "./tools.js";
 
 import {
   OrchestratorError,
@@ -67,6 +68,7 @@ import {
   handleNotificationReceipt,
 } from "./automation-routes.js";
 import { handleLeadRequest } from "./lead-routes.js";
+import { handleProposalRequest } from "./proposal-routes.js";
 
 const authRateBuckets = new Map();
 const RATE_WINDOW_MS = 15 * 60 * 1000;
@@ -1038,14 +1040,31 @@ async function handleBusinessWorkflows(request, store, context, options) {
   const membership = await activeMembership(context, store);
   if (request.method === "GET") {
     requirePermission(membership, "workflows.read");
-    const workflows = await store.listBusinessWorkflows(membership.business_id);
+    const workflows = (await store.listBusinessWorkflows(membership.business_id)).map((workflow) => ({
+      ...workflow,
+      steps: (workflow.steps || []).map((step) =>
+        step.tool?.name
+          ? {
+              ...step,
+              tool: {
+                ...step.tool,
+                risk: step.tool.risk || TOOL_CATALOG[step.tool.name]?.risk || "write",
+                approval: step.tool.approval || TOOL_CATALOG[step.tool.name]?.approval || "always",
+              },
+            }
+          : step,
+      ),
+    }));
     await sweepStaleWorkflowRuns(store, membership.business_id);
     const workflowNames = new Map(workflows.map((workflow) => [workflow.id, workflow.name]));
+    const workflowStepsById = new Map(workflows.map((workflow) => [workflow.id, workflow.steps || []]));
     const runs = await store.listWorkflowRuns(membership.business_id, "", 20);
     const allSteps = await store.listWorkflowRunStepsForRuns(
       membership.business_id,
       runs.map((run) => run.id),
     );
+    const triggers = await store.listAutomationTriggers(membership.business_id);
+    const triggerEvents = await store.listTriggerEvents(membership.business_id, 20);
     const stepsByRun = new Map();
     for (const step of allSteps) {
       const group = stepsByRun.get(step.run_id) || [];
@@ -1060,9 +1079,28 @@ async function handleBusinessWorkflows(request, store, context, options) {
           run,
           stepsByRun.get(run.id) || [],
           workflowNames.get(run.workflow_id) || "Workflow",
+          workflowStepsById.get(run.workflow_id) || [],
         ),
       ),
       templates: WORKFLOW_TEMPLATES,
+      triggers: triggers.map((trigger) => ({
+        ...automationTriggerView(trigger, options.env),
+        events: triggerEvents
+          .filter((event) => event.trigger_id === trigger.id)
+          .slice(0, 5)
+          .map((event) => ({ id: event.id, status: event.status, receivedAt: event.created_at })),
+      })),
+      triggerEvents: triggerEvents.map((event) => ({
+        id: event.id,
+        triggerId: event.trigger_id,
+        workflowId: event.workflow_id,
+        idempotencyKey: event.idempotency_key,
+        status: event.status,
+        error: event.error || null,
+        workflowRunId: event.workflow_run_id || null,
+        receivedAt: event.created_at,
+        processedAt: event.processed_at || null,
+      })),
     });
   }
 
@@ -1082,18 +1120,35 @@ async function handleBusinessWorkflows(request, store, context, options) {
   if (name.length < 2 || name.length > 100) {
     throw new TenantError("INVALID_WORKFLOW_NAME", "Use a workflow name between 2 and 100 characters.", 400);
   }
+  const description = typeof body.description === "string" ? body.description.trim().slice(0, 600) : "";
+  const inputSchema = body.inputSchema && typeof body.inputSchema === "object" ? body.inputSchema : {};
+  const sourceProposalId = typeof body.sourceProposalId === "string" ? body.sourceProposalId.trim() : null;
   let validated;
   try {
     validated = validateWorkflowSteps(steps, agentKeys);
   } catch (error) {
     rethrowWorkflow(error);
   }
+  if (
+    validated.some((step) => step.tool?.name) &&
+    context.user.platform_role !== "platform_owner"
+  ) {
+    throw new TenantError(
+      "TOOL_BINDING_OWNER_ONLY",
+      "Tool bindings are configured by the Avenoris owner through an approved proposal.",
+      403,
+    );
+  }
   const now = nowIso();
   const workflow = await store.createBusinessWorkflow({
     id: crypto.randomUUID(),
     businessId: membership.business_id,
     name,
+    description,
     steps: validated,
+    inputSchema,
+    sourceProposalId,
+    userId: context.user.id,
     now,
   });
   await store.audit({
@@ -1102,7 +1157,7 @@ async function handleBusinessWorkflows(request, store, context, options) {
     action: "workflow.created",
     targetType: "workflow",
     targetId: workflow.id,
-    metadata: { steps: validated.length },
+    metadata: { steps: validated.length, version: workflow.version, tools: validated.filter((step) => step.tool).length },
     now,
   });
   await store.addActivity({
@@ -1113,6 +1168,476 @@ async function handleBusinessWorkflows(request, store, context, options) {
     now,
   });
   return json({ ok: true, workflow }, 201);
+}
+
+function automationTriggerView(trigger, env) {
+  if (!trigger) return null;
+  const origin = String(env?.APP_ORIGIN || "").replace(/\/$/, "");
+  return {
+    id: trigger.id,
+    workflowId: trigger.workflow_id,
+    name: trigger.name,
+    status: trigger.status,
+    secretHint: trigger.secret_hint,
+    url: `${origin}/api/public/automation-trigger/${trigger.id}`,
+    lastReceivedAt: trigger.last_received_at || null,
+    lastSuccessAt: trigger.last_success_at || null,
+    lastError: trigger.last_error || null,
+    rotatedAt: trigger.rotated_at || null,
+    createdAt: trigger.created_at,
+  };
+}
+
+async function handleBusinessWorkflowDelivery(request, store, context, options, workflowId, action) {
+  const membership = await activeMembership(context, store);
+  assertOwner(membership);
+  if (action !== "versions") requireCsrf(request, context.session);
+  const workflow = await store.getBusinessWorkflow(membership.business_id, workflowId);
+  if (!workflow) throw new TenantError("WORKFLOW_NOT_FOUND", "Workflow not found.", 404);
+  const now = nowIso();
+  if (action === "versions") {
+    const versions = await store.listWorkflowVersions(membership.business_id, workflow.id);
+    return json({ ok: true, versions });
+  }
+  if (action === "trigger" && request.method === "POST") {
+    const body = await readJson(request, 4 * 1024);
+    const existing = await store.getAutomationTriggerByWorkflow(membership.business_id, workflow.id);
+    if (existing) {
+      return json({
+        ok: true,
+        trigger: automationTriggerView(existing, options.env),
+        secret: null,
+        note: "A trigger already exists. Rotate its secret to get a new one.",
+      });
+    }
+    const secret = randomToken(32);
+    const trigger = await store.createAutomationTrigger({
+      id: crypto.randomUUID(),
+      businessId: membership.business_id,
+      workflowId: workflow.id,
+      workflowVersion: workflow.version,
+      name: typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 80) : `${workflow.name} trigger`,
+      secretHash: await sha256(secret),
+      secretHint: secret.slice(0, 6),
+      userId: context.user.id,
+      now,
+    });
+    await store.addActivity({
+      businessId: membership.business_id,
+      actorUserId: context.user.id,
+      kind: "automation",
+      detail: `Incoming trigger created for ${workflow.name} (paused until activation).`,
+      now,
+    });
+    return json(
+      { ok: true, trigger: automationTriggerView(trigger, options.env), secret },
+      201,
+    );
+  }
+  if (action === "rotate" && request.method === "POST") {
+    const existing = await store.getAutomationTriggerByWorkflow(membership.business_id, workflow.id);
+    if (!existing) throw new TenantError("TRIGGER_NOT_FOUND", "Create the trigger first.", 404);
+    const secret = randomToken(32);
+    const trigger = await store.rotateAutomationTrigger({
+      id: existing.id,
+      businessId: membership.business_id,
+      secretHash: await sha256(secret),
+      secretHint: secret.slice(0, 6),
+      now,
+    });
+    await store.audit({
+      actorUserId: context.user.id,
+      businessId: membership.business_id,
+      action: "workflow.trigger_rotated",
+      targetType: "automation_trigger",
+      targetId: existing.id,
+      now,
+    });
+    return json({ ok: true, trigger: automationTriggerView(trigger, options.env), secret });
+  }
+  if (action === "activate" && request.method === "POST") {
+    if (workflow.sourceProposalId && context.user.platform_role !== "platform_owner") {
+      throw new TenantError(
+        "ACTIVATION_OWNER_ONLY",
+        "A proposal-sourced workflow is activated by the Avenoris owner.",
+        403,
+      );
+    }
+    const trigger = await store.getAutomationTriggerByWorkflow(membership.business_id, workflow.id);
+    if (!trigger) throw new TenantError("TRIGGER_NOT_FOUND", "Create a trigger before activation.", 400);
+    if (!Array.isArray(workflow.steps) || workflow.steps.length === 0) {
+      throw new TenantError("WORKFLOW_EMPTY", "Add at least one configured step before activation.", 400);
+    }
+    const activatedWorkflow = await store.setBusinessWorkflowStatus({
+      id: workflow.id,
+      businessId: membership.business_id,
+      status: "active",
+      userId: context.user.id,
+      now,
+    });
+    const activatedTrigger = await store.setAutomationTriggerStatus({
+      id: trigger.id,
+      businessId: membership.business_id,
+      status: "active",
+      now,
+    });
+    await store.addActivity({
+      businessId: membership.business_id,
+      actorUserId: context.user.id,
+      kind: "automation",
+      detail: `Workflow activated: ${workflow.name}`,
+      now,
+    });
+    return json({
+      ok: true,
+      workflow: activatedWorkflow,
+      trigger: automationTriggerView(activatedTrigger, options.env),
+    });
+  }
+  if (action === "pause" && request.method === "POST") {
+    const trigger = await store.getAutomationTriggerByWorkflow(membership.business_id, workflow.id);
+    const pausedWorkflow = await store.setBusinessWorkflowStatus({
+      id: workflow.id,
+      businessId: membership.business_id,
+      status: "paused",
+      userId: context.user.id,
+      now,
+    });
+    const pausedTrigger = trigger
+      ? await store.setAutomationTriggerStatus({
+          id: trigger.id,
+          businessId: membership.business_id,
+          status: "paused",
+          now,
+        })
+      : null;
+    if (workflow.sourceProposalId) {
+      await store.updateAutomationProposal({
+        id: workflow.sourceProposalId,
+        businessId: membership.business_id,
+        status: "paused",
+        now,
+      });
+    }
+    return json({
+      ok: true,
+      workflow: pausedWorkflow,
+      trigger: automationTriggerView(pausedTrigger, options.env),
+    });
+  }
+  if (action === "rollback" && request.method === "POST") {
+    const body = await readJson(request, 4 * 1024);
+    const version = Number(body.version);
+    if (!Number.isInteger(version) || version < 1) {
+      throw new TenantError("INVALID_VERSION", "Choose an existing workflow version.", 400);
+    }
+    const restored = await store.restoreWorkflowVersion({
+      businessId: membership.business_id,
+      workflowId: workflow.id,
+      version,
+      userId: context.user.id,
+      now,
+    });
+    if (!restored) throw new TenantError("VERSION_NOT_FOUND", "Workflow version not found.", 404);
+    const paused = await store.setBusinessWorkflowStatus({
+      id: workflow.id,
+      businessId: membership.business_id,
+      status: "paused",
+      userId: context.user.id,
+      now,
+    });
+    const trigger = await store.getAutomationTriggerByWorkflow(membership.business_id, workflow.id);
+    if (trigger) {
+      await store.setAutomationTriggerStatus({
+        id: trigger.id,
+        businessId: membership.business_id,
+        status: "paused",
+        now,
+      });
+    }
+    if (workflow.sourceProposalId) {
+      await store.updateAutomationProposal({
+        id: workflow.sourceProposalId,
+        businessId: membership.business_id,
+        status: "paused",
+        now,
+      });
+    }
+    await store.audit({
+      actorUserId: context.user.id,
+      businessId: membership.business_id,
+      action: "workflow.rolled_back",
+      targetType: "workflow",
+      targetId: workflow.id,
+      metadata: { fromVersion: workflow.version, toVersion: version, newVersion: restored.version },
+      now,
+    });
+    return json({ ok: true, workflow: paused });
+  }
+  return null;
+}
+
+function validateTriggerPayload(schema, body) {
+  const required = Array.isArray(schema.required) ? schema.required : [];
+  const properties = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+  const missing = required.filter(
+    (key) => body[key] === undefined || body[key] === null || body[key] === "",
+  );
+  const invalid = [];
+  for (const [key, rule] of Object.entries(properties)) {
+    if (body[key] === undefined || body[key] === null) continue;
+    const value = body[key];
+    if (rule?.type === "string" && typeof value !== "string") invalid.push(key);
+    if (typeof value === "string" && Number(rule?.maxLength) > 0 && value.length > Number(rule.maxLength)) {
+      invalid.push(key);
+    }
+    if (typeof value === "string" && rule?.format === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
+      invalid.push(key);
+    }
+    if (typeof value === "string" && rule?.format === "date-time" && Number.isNaN(Date.parse(value))) {
+      invalid.push(key);
+    }
+  }
+  return { missing, invalid: [...new Set(invalid)] };
+}
+
+async function handlePublicAutomationTrigger(request, env, store, options, triggerId) {
+  if (request.method !== "POST") {
+    throw new TenantError("METHOD_NOT_ALLOWED", "Use POST.", 405);
+  }
+  const platformStore = new PlatformStore(env.DB);
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  const windowStart = Math.floor(Date.now() / 60_000) * 60_000;
+  const ipLimit = await platformStore.rateLimitConsume({
+    key: `automation-trigger-ip:${ip}`,
+    windowStart,
+    max: 60,
+  });
+  if (!ipLimit.allowed) throw new TenantError("RATE_LIMITED", "Too many incoming requests.", 429);
+  const supplied =
+    request.headers.get("x-avenoris-trigger-key") ||
+    String(request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+  if (!supplied) throw new TenantError("TRIGGER_KEY_REQUIRED", "The trigger key is missing.", 401);
+  const trigger = await store.getAutomationTriggerBySecretHash(await sha256(supplied));
+  if (!trigger || trigger.id !== triggerId) {
+    throw new TenantError("TRIGGER_KEY_INVALID", "The trigger key is invalid.", 401);
+  }
+  const triggerLimit = await platformStore.rateLimitConsume({
+    key: `automation-trigger:${trigger.id}`,
+    windowStart,
+    max: 30,
+  });
+  if (!triggerLimit.allowed) throw new TenantError("RATE_LIMITED", "This trigger is receiving too many requests.", 429);
+  if (trigger.status !== "active") {
+    throw new TenantError("TRIGGER_INACTIVE", "This trigger is paused.", 409);
+  }
+  const length = Number(request.headers.get("content-length") || 0);
+  if (length > 16 * 1024) throw new TenantError("PAYLOAD_TOO_LARGE", "The payload is too large.", 413);
+  const raw = await request.text();
+  if (raw.length > 16 * 1024) throw new TenantError("PAYLOAD_TOO_LARGE", "The payload is too large.", 413);
+  let body;
+  try {
+    body = JSON.parse(raw || "{}");
+  } catch {
+    throw new TenantError("INVALID_JSON", "Send a JSON object.", 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new TenantError("INVALID_PAYLOAD", "Send one JSON object.", 400);
+  }
+  const idempotencyKey = String(
+    request.headers.get("idempotency-key") || body.idempotencyKey || "",
+  ).trim();
+  if (idempotencyKey.length < 8 || idempotencyKey.length > 100) {
+    throw new TenantError(
+      "IDEMPOTENCY_KEY_REQUIRED",
+      "Send an Idempotency-Key header between 8 and 100 characters.",
+      400,
+    );
+  }
+  const workflow = await store.getBusinessWorkflow(trigger.business_id, trigger.workflow_id);
+  if (!workflow) throw new TenantError("WORKFLOW_NOT_FOUND", "The linked workflow no longer exists.", 409);
+  if (workflow.status !== "active") {
+    throw new TenantError("WORKFLOW_INACTIVE", "The linked workflow is paused.", 409);
+  }
+  const now = nowIso();
+  const event = await store.recordTriggerEvent({
+    id: crypto.randomUUID(),
+    businessId: trigger.business_id,
+    triggerId: trigger.id,
+    workflowId: workflow.id,
+    idempotencyKey,
+    payloadJson: JSON.stringify(body),
+    payloadHash: await sha256(JSON.stringify(body)),
+    now,
+  });
+  await store.markAutomationTriggerReceived({ id: trigger.id, businessId: trigger.business_id, now });
+  if (!event) throw new TenantError("EVENT_NOT_RECORDED", "The incoming event could not be stored.", 500);
+  await store.audit({
+    actorUserId: null,
+    businessId: trigger.business_id,
+    action: "automation.trigger_received",
+    targetType: "automation_trigger_event",
+    targetId: event.id,
+    metadata: { triggerId: trigger.id, idempotencyKey },
+    now,
+  });
+  if (event.payload_hash !== (await sha256(JSON.stringify(body)))) {
+    throw new TenantError("IDEMPOTENCY_CONFLICT", "This idempotency key was used with another payload.", 409);
+  }
+  if (event.workflow_run_id || event.status !== "received") {
+    return json({ ok: true, duplicate: true, eventId: event.id, status: event.status }, 200);
+  }
+  const claimed = await store.claimTriggerEvent({
+    id: event.id,
+    businessId: trigger.business_id,
+    now,
+  });
+  if (!claimed) {
+    return json({ ok: true, duplicate: true, eventId: event.id, status: "running" }, 200);
+  }
+  const schema =
+    workflow.inputSchema && typeof workflow.inputSchema === "object"
+      ? workflow.inputSchema
+      : {};
+  const { missing, invalid } = validateTriggerPayload(schema, body);
+  if (missing.length || invalid.length) {
+    const detail = [
+      missing.length ? `missing: ${missing.join(", ")}` : "",
+      invalid.length ? `invalid: ${invalid.join(", ")}` : "",
+    ]
+      .filter(Boolean)
+      .join("; ");
+    await store.updateTriggerEvent({
+      id: event.id,
+      businessId: trigger.business_id,
+      status: "needs_information",
+      error: `Request needs correction (${detail})`,
+      now,
+    });
+    return json(
+      {
+        ok: false,
+        eventId: event.id,
+        status: "needs_information",
+        missing,
+        invalid,
+        error: {
+          code: "INVALID_INFORMATION",
+          message: "Some required booking information is missing or invalid.",
+        },
+      },
+      422,
+    );
+  }
+  let creator = trigger.created_by ? await store.findUserById(trigger.created_by) : null;
+  let membership = creator ? await store.getMembership(creator.id, trigger.business_id) : null;
+  if (!creator || !membership || membership.status !== "active") {
+    const owner = await store.getBusinessOwnerMembership(trigger.business_id);
+    creator = owner || null;
+    membership = owner ? await store.getMembership(owner.id, trigger.business_id) : null;
+  }
+  if (!creator || !membership || membership.status !== "active") {
+    await store.updateTriggerEvent({
+      id: event.id,
+      businessId: trigger.business_id,
+      status: "failed",
+      error: "The business has no active owner to run this automation.",
+      now,
+    });
+    throw new TenantError("TRIGGER_OWNER_INACTIVE", "The workspace has no active owner.", 409);
+  }
+  const context = { user: { id: creator.id, name: creator.display_name || creator.email, email: creator.email } };
+  try {
+    if (schema.preflight === "calendar.availability") {
+      const preflight = await executeTool({
+        platformStore,
+        env,
+        businessId: trigger.business_id,
+        userId: creator.id,
+        agentKey: "scheduling",
+        toolName: "calendar.check_availability",
+        input: { start: body.start, end: body.end },
+        idempotencyKey: `trigger-preflight:${event.id}`,
+        now,
+      });
+      if (!preflight.output?.available) {
+        await store.updateTriggerEvent({
+          id: event.id,
+          businessId: trigger.business_id,
+          status: "rejected",
+          error: "The requested time is unavailable.",
+          now,
+        });
+        return json(
+          {
+            ok: false,
+            eventId: event.id,
+            status: "rejected",
+            available: false,
+            error: {
+              code: "TIME_UNAVAILABLE",
+              message: "The requested time is not available. Choose another time.",
+            },
+          },
+          409,
+        );
+      }
+    }
+    if (executionMode(options.env) === "background") {
+      const run = await createQueuedWorkflow({
+        store,
+        context,
+        membership,
+        workflow,
+        options,
+        inputText: JSON.stringify(body),
+        triggerEventId: event.id,
+        now,
+      });
+      await store.updateTriggerEvent({
+        id: event.id,
+        businessId: trigger.business_id,
+        status: "queued",
+        workflowRunId: run.id,
+        now,
+      });
+      nudgeJobs(options, options.env);
+      return json(
+        { ok: true, eventId: event.id, status: "queued", workflowRunId: run.id, duplicate: false },
+        202,
+      );
+    }
+    const run = await startWorkflow({
+      store,
+      context,
+      membership,
+      workflow,
+      options,
+      inputText: JSON.stringify(body),
+      triggerEventId: event.id,
+    });
+    const updated = await store.getTriggerEvent(trigger.business_id, event.id);
+    if (updated?.status === "completed") {
+      await store.markAutomationTriggerSuccess({ id: trigger.id, businessId: trigger.business_id, now });
+    }
+    return json({
+      ok: true,
+      eventId: event.id,
+      status: updated?.status || run?.status || "received",
+      workflowRunId: run?.id || updated?.workflow_run_id || null,
+      duplicate: false,
+      run,
+    });
+  } catch (error) {
+    await store.updateTriggerEvent({
+      id: event.id,
+      businessId: trigger.business_id,
+      status: "failed",
+      error: String(error?.message || "The triggered workflow failed.").slice(0, 300),
+      now,
+    });
+    throw error;
+  }
 }
 
 async function handleBusinessWorkflowRun(request, store, context, options, workflowId) {
@@ -1351,7 +1876,11 @@ async function decideTask({ request, store, env, context, membership, task, opti
   // rejection closes the run; it never leaves it silently waiting.
   let workflowRun = null;
   const workflowStep = await store.getWorkflowStepByTask(membership.business_id, task.id);
-  if (workflowStep) {
+  const workflowRunRow = workflowStep
+    ? await store.getWorkflowRun(membership.business_id, workflowStep.run_id)
+    : null;
+  const workflowIsOrchestrated = Boolean(workflowRunRow?.orchestration_id);
+  if (workflowStep && !workflowIsOrchestrated) {
     try {
       workflowRun = await resumeWorkflowAfterDecision({
         store,
@@ -1409,7 +1938,7 @@ async function decideTask({ request, store, env, context, membership, task, opti
   const toolOrchestratorStep = pendingTool
     ? await store.getOrchestratorStepByApprovalTask(membership.business_id, task.id)
     : null;
-  if (!workflowStep) {
+  if (!workflowStep || workflowIsOrchestrated) {
     const orchestratorStep = pendingTool
       ? null
       : await store.getOrchestratorStepByTask(membership.business_id, task.id);
@@ -1503,7 +2032,7 @@ async function decideTask({ request, store, env, context, membership, task, opti
       });
     }
   }
-  if (toolOrchestratorStep && !workflowStep) {
+  if (toolOrchestratorStep && (!workflowStep || workflowIsOrchestrated)) {
     try {
       orchestration = await resumeOrchestrationAfterToolDecision({
         store,
@@ -1571,6 +2100,13 @@ async function decideTask({ request, store, env, context, membership, task, opti
         now: nowIso(),
       });
     }
+  }
+  if (workflowIsOrchestrated && orchestration?.id) {
+    workflowRun = await syncWorkflowRunFromOrchestration(
+      store,
+      membership.business_id,
+      orchestration.id,
+    );
   }
   const finalStatus =
     (decision === "approve" && toolExecution?.status === "failed") ||
@@ -2038,8 +2574,10 @@ export async function handleTenantRequest(request, env, options = {}) {
     ["/api/business/ai-usage", ["GET"]],
     ["/api/business/memory", ["GET", "POST"]],
     ["/api/business/workflows", ["GET", "POST"]],
+    ["/api/business/proposals", ["GET", "POST"]],
     ["/api/business/orchestrations", ["GET", "POST"]],
     ["/api/owner/overview", ["GET"]],
+    ["/api/owner/proposals", ["GET"]],
     ["/api/owner/audit", ["GET"]],
     ["/api/owner/requests", ["GET"]],
   ]);
@@ -2051,6 +2589,12 @@ export async function handleTenantRequest(request, env, options = {}) {
   const ownerBusinessMatch = /^\/api\/owner\/businesses\/([A-Za-z0-9-]{1,64})$/.exec(path);
   const memoryItemMatch = /^\/api\/business\/memory\/([A-Za-z0-9-]{1,64})$/.exec(path);
   const workflowRunMatch = /^\/api\/business\/workflows\/([A-Za-z0-9-]{1,64})\/run$/.exec(path);
+  const workflowDeliveryMatch =
+    /^\/api\/business\/workflows\/([A-Za-z0-9-]{1,64})\/(trigger|rotate|activate|pause|rollback|versions)$/.exec(path);
+  const publicTriggerMatch = /^\/api\/public\/automation-trigger\/([A-Za-z0-9-]{1,64})$/.exec(path);
+  const proposalCustomerMatch = /^\/api\/business\/proposals\/([A-Za-z0-9-]{1,64})$/.exec(path);
+  const proposalOwnerMatch =
+    /^\/api\/owner\/proposals\/([A-Za-z0-9-]{1,64})\/(review|implement|activate)$/.exec(path);
   const orchestrationMatch = /^\/api\/business\/orchestrations\/([A-Za-z0-9-]{1,64})$/.exec(path);
   const orchestrationResumeMatch =
     /^\/api\/business\/orchestrations\/([A-Za-z0-9-]{1,64})\/resume$/.exec(path);
@@ -2069,6 +2613,16 @@ export async function handleTenantRequest(request, env, options = {}) {
         : memoryItemMatch
           ? ["PATCH", "DELETE"]
         : workflowRunMatch
+          ? ["POST"]
+        : workflowDeliveryMatch
+          ? workflowDeliveryMatch[1] && workflowDeliveryMatch[2] === "versions"
+            ? ["GET"]
+            : ["POST"]
+        : publicTriggerMatch
+          ? ["POST"]
+        : proposalCustomerMatch
+          ? ["GET", "PATCH"]
+        : proposalOwnerMatch
           ? ["POST"]
         : orchestrationResumeMatch || orchestrationVerifyMatch || orchestrationCancelMatch
           ? ["POST"]
@@ -2089,6 +2643,15 @@ export async function handleTenantRequest(request, env, options = {}) {
     /* A cron has no Origin and no cookie. It authenticates with the stored
        scheduler key for one workspace, so it runs before same-origin and
        session checks. Every other route keeps both. */
+    if (publicTriggerMatch) {
+      return await handlePublicAutomationTrigger(
+        request,
+        env,
+        store,
+        options,
+        publicTriggerMatch[1],
+      );
+    }
     const publicAutomation = await handleAutomationPublicRequest(request, env);
     if (publicAutomation) return publicAutomation;
     const receipt = await handleNotificationReceipt(request, env);
@@ -2120,6 +2683,13 @@ export async function handleTenantRequest(request, env, options = {}) {
     }
 
     const context = await requireSession(request, store);
+
+    const proposalResponse = await handleProposalRequest(request, env, {
+      store,
+      context,
+      options,
+    });
+    if (proposalResponse) return proposalResponse;
 
     /* Potential-customer research and reports. The active business comes from
        the verified session; no request field can select a tenant. */
@@ -2245,6 +2815,16 @@ export async function handleTenantRequest(request, env, options = {}) {
         context,
         options,
         workflowRunMatch[1],
+      );
+    }
+    if (workflowDeliveryMatch) {
+      return await handleBusinessWorkflowDelivery(
+        request,
+        store,
+        context,
+        options,
+        workflowDeliveryMatch[1],
+        workflowDeliveryMatch[2],
       );
     }
     if (memoryItemMatch) {

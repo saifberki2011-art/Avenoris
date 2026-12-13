@@ -706,7 +706,7 @@ async function loadWorkspace() {
       optional('/api/business/agent-center'),
       optional('/api/business/assistant/history')
     ]);
-    const [usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerAudit, ownerRequests, leadsData, notificationsData, budgetData] = await Promise.all([
+    const [usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerAudit, ownerRequests, ownerProposals, proposals, leadsData, notificationsData, budgetData] = await Promise.all([
       optional('/api/business/ai-usage'),
       optional('/api/business/usage-limits'),
       optional('/api/business/team'),
@@ -728,12 +728,14 @@ async function loadWorkspace() {
       isPlatformOwner() ? optional('/api/owner/overview') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/audit') : Promise.resolve(null),
       isPlatformOwner() ? optional('/api/owner/requests') : Promise.resolve(null),
+      isPlatformOwner() ? optional('/api/owner/proposals') : Promise.resolve(null),
+      optional('/api/business/proposals'),
       optional('/api/business/leads'),
       optional('/api/business/notifications'),
       optional('/api/business/ai-budget')
     ]);
     if (owner && ownerAudit && !ownerAudit.__unavailable) owner.audit = ownerAudit.audit || [];
-    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, agentCenter, assistantHistory, usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerRequests, leads: leadsData, notifications: notificationsData, aiBudget: budgetData };
+    state.data = { overview, botCity, agentsRaw, tasks, activity, ai, health, agentCenter, assistantHistory, usage, usageLimits, team, memory, workflows, orchestrations, integrations, documents, tools, toolExecutions, monitoring, computerSessions, n8n, n8nDiagnostics, automations, n8nCenter, vpsMetrics, errors, owner, ownerRequests, ownerProposals, proposals, leads: leadsData, notifications: notificationsData, aiBudget: budgetData };
     state.lastSync = new Date();
     $('#error-banner').hidden = true;
     showApp();
@@ -816,10 +818,11 @@ async function loadPlatformWorkspace() {
   showApp();
   renderNav();
   try {
-    const [owner, audit, requests, customers, health, automations] = await Promise.all([
+    const [owner, audit, requests, proposals, customers, health, automations] = await Promise.all([
       optional('/api/owner/overview'),
       optional('/api/owner/audit'),
       optional('/api/owner/requests'),
+      optional('/api/owner/proposals'),
       optional('/api/owner/customers'),
       optional('/api/health'),
       state.me?.activeBusiness ? optional('/api/business/automations') : Promise.resolve(null)
@@ -827,6 +830,7 @@ async function loadPlatformWorkspace() {
     state.data.owner = owner;
     state.data.automations = automations;
     state.data.ownerRequests = requests;
+    state.data.ownerProposals = proposals;
     state.data.customers = customers;
     state.data.health = health;
     if (owner && !owner.__unavailable && audit && !audit.__unavailable) owner.audit = audit.audit || [];
@@ -1163,7 +1167,7 @@ async function runFreeAgentCheck(agentId) {
       <p class="detail-copy">Stored state and workspace data were read. No provider was called and no tokens were used.</p>
       <section class="detail-section"><h3>Checks</h3><div class="detail-list">${(result.checks || []).map((check) => `<div class="detail-list-row"><span>${esc(check.label)}<small>${esc(check.detail)}</small></span><b>${check.ok ? 'OK' : 'Fix'}</b></div>`).join('')}</div></section>
       <p class="panel-meta">Checked ${esc(relative(result.checkedAt))} · 0 tokens</p>`);
-    toast('Free check done. No Claude tokens used.');
+    toast('Free check done. No provider tokens used.');
     await refreshAgentCenter({ render: false });
   } catch (error) {
     toast(error.message);
@@ -1215,7 +1219,7 @@ function renderCommand() {
   const chatReady = assistantAvailable();
   const chatPanel = panel(
     'Avenoris chat',
-    chatReady ? `Claude · ${esc(ai.model || 'answer, delegate or plan')}` : 'inactive',
+    chatReady ? `${esc(providerLabel(ai.provider))} · ${esc(ai.model || 'answer, delegate or plan')}` : 'inactive',
     `<div class="panel-body">
       <div class="command-thread" id="command-thread">
         ${chatUnavailable
@@ -1223,8 +1227,8 @@ function renderCommand() {
           : chatMessages.length
             ? chatMessages.map(assistantMessageRow).join('')
             : `<div class="small-empty">${esc(ai.configured
-                ? 'Ask what the agents are doing, or give one instruction. Claude answers from the stored workspace data and can hand the work to an agent.'
-                : 'The AI engine is not connected yet. Add the Claude key in Keys, then reload.')}</div>`}
+                ? 'Ask what the agents are doing, or give one instruction. The configured assistant answers from the stored workspace data and can hand the work to an agent.'
+                : 'The AI engine is not connected yet. Add a provider key in Keys, then reload.')}</div>`}
       </div>
       ${chatReady
         ? assistantComposer({
@@ -1234,7 +1238,7 @@ function renderCommand() {
             note: 'One model request per message. Up to 3 photos or files. No tool runs without your approval.',
           })
         : notice(!ai.configured
-            ? 'Claude is not connected. Add the key in Keys. Nothing is sent to a provider.'
+            ? 'The AI engine is not connected. Add a provider key in Keys. Nothing is sent to a provider.'
             : !can('ai.execute')
               ? 'This role cannot send instructions.'
               : 'No agent is available by server policy.', 'warning', 'lock')}
@@ -2222,12 +2226,45 @@ function renderApprovalsPage() {
 }
 
 /* — Workflows — */
-function workflowCard(workflow, canManage) {
+function workflowCard(workflow, canManage, trigger) {
   const steps = workflow.steps || [];
+  const secret = state.triggerSecret?.workflowId === workflow.id ? state.triggerSecret : null;
+  const tools = steps.filter((step) => step.tool?.name);
   return `<article class="workflow-card">
-    <div class="workflow-card-head"><div><h3>${esc(workflow.name)}</h3><span class="workflow-meta">${plural(steps.length, 'step')} · ${plural(workflow.runs || 0, 'run')}</span></div>${statePill(workflow.status === 'active' ? 'configured' : 'paused', workflow.status)}</div>
-    <ol class="workflow-step-list">${steps.map((step) => `<li><span>${esc(step.title)}</span><b>${esc(step.agentKey)}</b></li>`).join('')}</ol>
-    ${canManage ? `<div class="workflow-actions"><input class="workflow-input" data-workflow-input="${esc(workflow.id)}" maxlength="1000" placeholder="Optional context for this run" aria-label="Context for ${esc(workflow.name)}"><button class="button small primary" type="button" data-workflow-run="${esc(workflow.id)}">Run workflow</button><span class="workflow-meta">executes the real AI engine</span></div>` : '<span class="workflow-meta">Owner approval is required to run.</span>'}
+    <div class="workflow-card-head"><div><h3>${esc(workflow.name)}</h3><span class="workflow-meta">v${number(workflow.version || 1)} · ${plural(steps.length, 'step')} · ${plural(workflow.runs || 0, 'run')} · ${plural(tools.length, 'tool binding')}</span></div>${statePill(workflow.status === 'active' ? 'configured' : 'paused', workflow.status)}</div>
+    ${workflow.description ? `<p class="workflow-meta">${esc(workflow.description)}</p>` : ''}
+    <ol class="workflow-step-list">${steps.map((step) => `<li><span>${esc(step.title)}</span><b>${esc(step.agentKey)}${step.tool?.name ? ` · ${esc(step.tool.name)} · ${esc(step.tool.risk || 'write')} risk` : ''}</b></li>`).join('')}</ol>
+    <div class="workflow-trigger-box">
+      <div class="workflow-card-head"><div><strong>Incoming trigger</strong><span class="workflow-meta">${trigger ? `${esc(trigger.status)} · secret ${esc(trigger.secretHint)}… · ${plural(trigger.events?.length || 0, 'event')}` : 'not created'}</span></div>${trigger ? statePill(trigger.status) : ''}</div>
+      ${trigger ? `<code class="workflow-url">${esc(trigger.url)}</code><span class="workflow-meta">Send POST JSON with the <code>x-avenoris-trigger-key</code> and <code>Idempotency-Key</code> headers.</span>${trigger.lastError ? `<p class="workflow-error">${esc(trigger.lastError)}</p>` : ''}` : '<span class="workflow-meta">Create a paused trigger, give its one-time secret to the customer, then activate explicitly.</span>'}
+      ${secret ? `<div class="notice warning"><strong>Copy this secret now</strong><p>It is shown once and cannot be read again.</p><code class="workflow-url">${esc(secret.secret)}</code><button class="button small ghost" type="button" data-copy-trigger-secret>Copy secret</button></div>` : ''}
+      ${canManage ? `<div class="workflow-actions">
+        ${trigger ? `<button class="button small ghost" type="button" data-workflow-rotate="${esc(workflow.id)}">Rotate secret</button>` : `<button class="button small secondary" type="button" data-workflow-trigger="${esc(workflow.id)}">Create trigger</button>`}
+        ${trigger && trigger.status !== 'active' && (!workflow.sourceProposalId || isPlatformOwner()) ? `<button class="button small primary" type="button" data-workflow-activate="${esc(workflow.id)}">Activate workflow</button>` : ''}
+        ${workflow.status === 'active' ? `<button class="button small ghost" type="button" data-workflow-pause="${esc(workflow.id)}">Pause workflow</button>` : ''}
+        <button class="button small ghost" type="button" data-workflow-versions="${esc(workflow.id)}">Versions</button>
+      </div>` : ''}
+    </div>
+    ${canManage ? `<div class="workflow-actions"><input class="workflow-input" data-workflow-input="${esc(workflow.id)}" maxlength="1000" placeholder="Optional test context for a manual run" aria-label="Context for ${esc(workflow.name)}"><button class="button small primary" type="button" data-workflow-run="${esc(workflow.id)}">Run a test</button><span class="workflow-meta">manual runs still pause at every write approval</span></div>` : '<span class="workflow-meta">Owner approval is required to run.</span>'}
+  </article>`;
+}
+
+function proposalCard(proposal) {
+  const meta = statusMeta(proposal.status);
+  return `<article class="workflow-card">
+    <div class="workflow-card-head"><div><h3>${esc(proposal.title)}</h3><span class="workflow-meta">${esc(relative(proposal.createdAt))}${proposal.businessName ? ` · ${esc(proposal.businessName)}` : ''}</span></div><span class="state ${esc(meta.tone)}">${statusDot(proposal.status)}${esc(meta.label)}</span></div>
+    <p class="section-note" style="margin:0">${esc(proposal.problem)}</p>
+    <details class="workflow-detail"><summary>What Avenoris proposes</summary>
+      <p>${esc(proposal.solution || 'No solution text stored.')}</p>
+      <div class="workflow-card-head"><strong>Trigger</strong><span class="workflow-meta">${esc(proposal.trigger?.type || 'owner-defined')}</span></div>
+      <ol class="workflow-step-list">${(proposal.steps || []).map((step) => `<li><span>${esc(step.title)}</span><b>${esc(step.agentKey || step.agent || 'step')}${step.tool?.name ? ` · ${esc(step.tool.name)}` : ''}</b></li>`).join('')}</ol>
+      <div class="fact-list">
+        <div class="fact-row"><span>Required integrations</span><strong>${esc((proposal.integrations || []).join(', ') || 'none declared')}</strong></div>
+        <div class="fact-row"><span>Approvals</span><strong>${esc((proposal.approvals || []).length)} gate${(proposal.approvals || []).length === 1 ? '' : 's'}</strong></div>
+        <div class="fact-row"><span>Known limitations</span><strong>${esc(proposal.limitations || 'none recorded')}</strong></div>
+      </div>
+      ${proposal.reviewNote ? `<p class="workflow-meta">Owner note: ${esc(proposal.reviewNote)}</p>` : ''}
+    </details>
   </article>`;
 }
 
@@ -2248,21 +2285,42 @@ function renderWorkflowsPage() {
   const workflows = envelope && !unavailable ? envelope.workflows || [] : [];
   const runs = envelope && !unavailable ? envelope.runs || [] : [];
   const templates = envelope && !unavailable ? envelope.templates || [] : [];
+  const triggers = envelope && !unavailable ? envelope.triggers || [] : [];
+  const events = envelope && !unavailable ? envelope.triggerEvents || [] : [];
+  const proposalEnvelope = state.data.proposals;
+  const proposals = proposalEnvelope && !proposalEnvelope.__unavailable ? proposalEnvelope.proposals || [] : [];
   const canManage = state.me?.activeBusiness?.role === 'owner';
+  const triggerFor = (workflowId) => triggers.find((trigger) => trigger.workflowId === workflowId);
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Automation', 'Workflows', 'Durable multi-agent runs. Each step calls the same server-side AI engine as a directive, persists its task and step record, and pauses at a real approval gate.', `<span class="head-meta">${plural(workflows.length, 'workflow')} · ${plural(runs.length, 'run')}</span>`)}
+    ${pageHead('Workspace / Automation', 'Automations', 'Request an automation, follow its proposal, then monitor the real workflow and every incoming trigger event.', `<span class="head-meta">${plural(workflows.length, 'workflow')} · ${plural(proposals.length, 'proposal')}</span>`)}
     ${unavailable ? notice(envelope.message || 'The workflow service is unavailable.', 'warning') : ''}
-    <div class="grid-main">
+    <section class="panel">
+      <div class="panel-head workflow-panel-head"><h2>Automation proposals</h2><span class="panel-meta">request → owner review → implementation → activation</span></div>
+      <div class="panel-body">
+        ${canManage ? `<form id="proposal-form" class="orchestration-form">
+          <div class="form-row">
+            <label class="field grow"><span>What should the automation do?</span><input name="title" maxlength="120" placeholder="Appointment booking for Noordside Barber"></label>
+            <label class="field"><span>Starting point</span><select name="preset"><option value="appointment_booking">Appointment booking</option><option value="general">General request</option></select></label>
+          </div>
+          <div class="field"><label for="proposal-problem">Business problem and exact requirements</label><textarea id="proposal-problem" name="problem" rows="3" maxlength="2000" required placeholder="Describe the trigger, the information you receive, the actions you need and what must never happen without approval."></textarea></div>
+          <label class="check-row"><input type="checkbox" name="analyze" value="true"> Ask an agent to analyze the request before the owner reviews it</label>
+          <div class="form-actions"><button class="button primary" type="submit">Submit proposal request</button><span class="workflow-meta">Nothing is implemented or activated by this request.</span></div>
+        </form>` : notice('The workspace owner can request a new automation. You can still follow the stored proposal below.', 'warning')}
+        ${proposals.length ? `<div class="workflow-list" style="margin-top:14px">${proposals.map(proposalCard).join('')}</div>` : '<p class="section-note" style="margin:10px 0 0">No automation proposal yet. A request is stored, reviewed by the agency owner and only then implemented.</p>'}
+      </div>
+    </section>
+    <div class="grid-main" style="margin-top:16px">
       <section class="panel">
-        <div class="panel-head"><h2>Your workflows</h2><span class="panel-meta">tenant scoped</span></div>
+        <div class="panel-head"><h2>Your workflows</h2><span class="panel-meta">tenant scoped · Orchestrator execution</span></div>
         <div class="panel-body">
-          ${workflows.length ? `<div class="workflow-list">${workflows.map((workflow) => workflowCard(workflow, canManage)).join('')}</div>` : empty('No workflows yet', canManage ? 'Install a template on the right, then run it. A workflow is a saved sequence of real agent steps.' : 'The business owner has not installed a workflow yet.', 'workflows')}
+          ${workflows.length ? `<div class="workflow-list">${workflows.map((workflow) => workflowCard(workflow, canManage, triggerFor(workflow.id))).join('')}</div>` : empty('No workflows yet', canManage ? 'A workflow appears after the agency owner implements an approved proposal. A paused workflow can be tested by its owner but cannot receive trigger events.' : 'The business owner has not installed a workflow yet.', 'workflows')}
         </div>
       </section>
       <div class="stack">
+        ${panel('Incoming events', `${events.length} newest`, events.length ? `<div class="panel-body tight">${events.map((event) => `<div class="workflow-run"><div class="workflow-run-head"><span class="state ${esc(statusMeta(event.status).tone)}">${statusDot(event.status)}${esc(statusMeta(event.status).label)}</span><span class="workflow-meta">${esc(relative(event.receivedAt))}</span></div><span class="workflow-meta">key ${esc(short(event.idempotencyKey, 24))}${event.error ? ` · ${esc(short(event.error, 100))}` : ''}</span></div>`).join('')}</div>` : '<div class="panel-body"><p class="section-note" style="margin:0">No incoming event yet. A valid request is stored before any workflow starts.</p></div>')}
         ${canManage && templates.length ? `<section class="panel"><div class="panel-head"><h2>Templates</h2><span class="panel-meta">owner only</span></div><div class="panel-body"><div class="template-list">${templates.map((template) => `<div class="template-row"><div><strong>${esc(template.name)}</strong><p>${esc(template.description)}</p></div><button class="button small ghost" type="button" data-workflow-template="${esc(template.id)}">Install</button></div>`).join('')}</div></div></section>` : ''}
         ${panel('Recent runs', 'durable history', `<div class="panel-body">${runs.length ? `<div class="workflow-runs">${runs.slice(0, 8).map(workflowRunRow).join('')}</div>` : '<p class="section-note" style="margin:0">No workflow has run yet. Starting one creates a durable run, tasks and step records.</p>'}</div>`)}
-        ${panel('Execution boundary', 'real, not simulated', `<div class="panel-body"><p class="section-note" style="margin:0">A step only completes when the AI engine returns output. A sensitive step pauses the run as <code>needs_approval</code>; approving the task resumes the next step, rejecting closes the run. There is no fake progress.</p></div>`)}
+        ${panel('Execution boundary', 'real, not simulated', `<div class="panel-body"><p class="section-note" style="margin:0">A triggered workflow is executed by the Orchestrator. Every tool call is server-validated. Calendar and email writes pause for an action approval and resume the same run; a rejected action closes it. The trigger secret is stored only as a one-way hash.</p></div>`)}
       </div>
     </div>`;
 }
@@ -2294,6 +2352,66 @@ async function runWorkflow(workflowId) {
     await loadWorkspace();
   } catch (error) {
     toast(error.message);
+  }
+}
+
+async function submitProposalRequest(form) {
+  const data = new FormData(form);
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  try {
+    const payload = await api('/api/business/proposals', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({
+        title: String(data.get('title') || '').trim(),
+        problem: String(data.get('problem') || '').trim(),
+        preset: String(data.get('preset') || 'general'),
+        analyze: data.get('analyze') === 'true'
+      })
+    });
+    toast(payload.proposal?.status === 'in_review' ? 'Proposal submitted for owner review.' : 'Proposal stored.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+    if (button) button.disabled = false;
+  }
+}
+
+async function workflowDeliveryAction(workflowId, action, body = {}) {
+  try {
+    const payload = await api(`/api/business/workflows/${encodeURIComponent(workflowId)}/${action}`, {
+      method: action === 'versions' ? 'GET' : 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: action === 'versions' ? undefined : JSON.stringify(body)
+    });
+    if (payload.secret) {
+      state.triggerSecret = { workflowId, secret: payload.secret, url: payload.trigger?.url || '' };
+      toast('Trigger secret created. Copy it now; it is shown once.');
+      await loadWorkspace();
+      return payload;
+    }
+    if (action === 'activate') toast('Workflow and trigger activated.');
+    else if (action === 'pause') toast('Workflow and trigger paused.');
+    else if (action === 'versions') toast(`${payload.versions?.length || 0} stored versions.`);
+    else toast('Trigger updated.');
+    await loadWorkspace();
+    return payload;
+  } catch (error) {
+    toast(error.message);
+    return null;
+  }
+}
+
+async function copyTriggerSecret(button) {
+  const secret = state.triggerSecret?.secret;
+  if (!secret) return;
+  try {
+    await navigator.clipboard.writeText(secret);
+    toast('Trigger secret copied.');
+    button.textContent = 'Copied';
+  } catch {
+    toast('Copy failed. Select the secret text and copy it manually.');
   }
 }
 
@@ -3910,7 +4028,7 @@ function renderAiEnginePage() {
               <div class="fact-row"><span>Dashboard chat</span><strong>${esc(ai.chatProviderLabel || providerLabel(ai.chatProvider))} · ${esc(ai.chatModel || '—')} · ${ai.chatConfigured ? 'ready' : 'blocked'}</strong></div>
               <div class="fact-row"><span>Agent workers</span><strong>${esc(providerLabel(ai.provider))} · ${esc(ai.model || '—')} · free only</strong></div>
             </div>
-            <div style="margin-top:12px">${notice('The dashboard chat may use Claude. The seven agents execute only on free providers; Claude is rejected for agent work.', '')}</div>
+            <div style="margin-top:12px">${notice('The dashboard chat uses the configured provider. The seven agents execute only on free providers; paid Claude is rejected for agent work.', '')}</div>
           </div>
         </section>
 
@@ -4983,6 +5101,8 @@ function renderPlatformPage() {
   const requestEnvelope = state.data.ownerRequests;
   const requests = requestEnvelope && !requestEnvelope.__unavailable ? requestEnvelope.requests || [] : [];
   const pending = requests.filter((request) => request.status === 'pending');
+  const proposalEnvelope = state.data.ownerProposals;
+  const proposals = proposalEnvelope && !proposalEnvelope.__unavailable ? proposalEnvelope.proposals || [] : [];
   const counts = owner.requests || {};
   $('#view').innerHTML = `
     ${pageHead('Agency / Private', 'Agency center', 'Approve customer requests, activate workspaces and manage tenants. Platform-wide aggregates come from the authenticated owner API.', `<span class="head-meta">platform owner</span>`)}
@@ -5006,6 +5126,27 @@ function renderPlatformPage() {
           <td class="actions">${request.status === 'pending' ? `<div class="row-actions"><button class="button small primary" type="button" data-request-decision="approve" data-request="${esc(request.id)}">Approve</button><button class="button small ghost" type="button" data-request-decision="reject" data-request="${esc(request.id)}">Reject</button></div>` : `<span class="task-sub">${request.status === 'approved' ? 'Invitation issued' : request.status === 'activated' ? 'Customer active' : 'Closed'}</span>`}</td>
         </tr>`).join('')}</tbody>
       </table></div>` : `<div class="panel-body">${empty('No workspace requests', 'Public applications appear here after the website form is submitted. Approving one creates an onboarding tenant and a single-use invitation.', 'inbox')}</div>`}
+    </section>
+
+    <section class="panel" style="margin-top:16px">
+      <div class="panel-head"><h2>Automation proposals</h2><span class="panel-meta">${plural(proposals.length, 'proposal')} · separate from workspace approval</span></div>
+      ${state.ownerTriggerSecret ? `<div class="panel-body"><div class="notice warning"><strong>Customer trigger secret for ${esc(state.ownerTriggerSecret.title)}</strong><p>Give this to the customer through a secure channel. It is shown once.</p><code class="workflow-url">${esc(state.ownerTriggerSecret.secret)}</code></div></div>` : ''}
+      ${proposalEnvelope?.__unavailable ? `<div class="panel-body">${notice(proposalEnvelope.message || 'Automation proposals are unavailable.', 'warning')}</div>` : proposals.length ? `
+      <div class="table-wrap"><table class="data requests">
+        <thead><tr><th>Business</th><th>Proposal</th><th>Status</th><th>Received</th><th class="actions">Decision</th></tr></thead>
+        <tbody>${proposals.map((proposal) => `<tr>
+          <td class="primary">${esc(proposal.businessName || proposal.businessId)}<span class="task-sub">${esc(short(proposal.problem, 120))}</span></td>
+          <td class="request-cell"><span class="request-type">${esc(proposal.trigger?.type || 'automation')}</span><p class="request-goal">${esc(proposal.title)}</p><span class="task-sub">${plural((proposal.steps || []).length, 'step')} · ${plural((proposal.approvals || []).length, 'approval gate')}</span></td>
+          <td><span class="status-line">${statusDot(proposal.status)}${esc(statusMeta(proposal.status).label)}</span>${proposal.reviewNote ? `<span class="task-sub">${esc(proposal.reviewNote)}</span>` : ''}</td>
+          <td class="nowrap">${esc(relative(proposal.createdAt))}</td>
+          <td class="actions"><div class="row-actions">
+            ${proposal.status === 'in_review' ? `<button class="button small primary" type="button" data-proposal-review="approve" data-proposal="${esc(proposal.id)}">Approve</button><button class="button small secondary" type="button" data-proposal-edit="${esc(proposal.id)}">Edit + approve</button><button class="button small ghost" type="button" data-proposal-review="reject" data-proposal="${esc(proposal.id)}">Reject</button>` : ''}
+            ${proposal.status === 'approved' ? `<button class="button small primary" type="button" data-proposal-implement="${esc(proposal.id)}">Implement</button>` : ''}
+            ${['configured', 'tested', 'paused'].includes(proposal.status) ? `<button class="button small primary" type="button" data-proposal-activate="${esc(proposal.id)}">Activate</button>` : ''}
+            ${['active', 'rejected'].includes(proposal.status) ? `<span class="task-sub">${esc(proposal.status === 'active' ? 'Operating' : 'Closed')}</span>` : ''}
+          </div></td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : `<div class="panel-body">${empty('No automation proposals', 'A customer request for an automation appears here for review. Approval, implementation and activation are separate stored decisions.', 'workflows')}</div>`}
     </section>
 
     <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Registered businesses</h2><span class="panel-meta">${businesses.length} rows · cross-tenant admin view</span></div>
@@ -5702,7 +5843,7 @@ function renderAgentDetail(agent) {
     </section>
     ${canManage ? `<section class="detail-section"><h3>Free check</h3>
       <p class="detail-copy">Checks this agent's stored state and workspace data. It makes no provider call and uses no tokens.</p>
-      <div class="form-actions"><button class="button small secondary" type="button" data-agent-free-check="${esc(agent.id)}">Run free check</button><span class="panel-meta">No Claude request</span></div>
+      <div class="form-actions"><button class="button small secondary" type="button" data-agent-free-check="${esc(agent.id)}">Run free check</button><span class="panel-meta">No provider request</span></div>
     </section>` : ''}
     ${canManage ? `<section class="detail-section"><h3>Assign a task</h3>
       <form id="agent-task-form" data-agent-key="${esc(agent.key)}" class="stack" style="gap:10px">
@@ -5921,6 +6062,77 @@ async function submitSettings(form) {
     toast('Settings saved.');
     await loadWorkspace();
   } catch (error) { toast(error.message); button.disabled = false; }
+}
+
+async function reviewAutomationProposal(id, decision) {
+  const note = window.prompt(decision === 'approve' ? 'Approval note for this proposal (optional)' : 'Reason for rejection', '') ?? '';
+  try {
+    await api(`/api/owner/proposals/${encodeURIComponent(id)}/review`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ decision, note })
+    });
+    toast(decision === 'approve' ? 'Proposal approved. Implement it when the configuration is ready.' : 'Proposal rejected.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function editAutomationProposal(id) {
+  const proposals = state.data.ownerProposals && !state.data.ownerProposals.__unavailable
+    ? state.data.ownerProposals.proposals || []
+    : [];
+  const proposal = proposals.find((row) => row.id === id);
+  if (!proposal) { toast('Open the proposal again before editing it.'); return; }
+  const title = window.prompt('Proposal title', proposal.title || '')?.trim();
+  if (!title) return;
+  const solution = window.prompt('What Avenoris will implement', proposal.solution || '')?.trim();
+  if (!solution) return;
+  const limitations = window.prompt('Known limitations', proposal.limitations || '')?.trim() ?? '';
+  const note = window.prompt('Approval note for this edit (optional)', '') ?? '';
+  try {
+    await api(`/api/owner/proposals/${encodeURIComponent(id)}/review`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ decision: 'approve', note, title, solution, limitations })
+    });
+    toast('Proposal updated and approved. Implement it when the configuration is ready.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function implementAutomationProposal(id) {
+  try {
+    const result = await api(`/api/owner/proposals/${encodeURIComponent(id)}/implement`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({})
+    });
+    if (result.secret) {
+      state.ownerTriggerSecret = { id, title: result.workflow?.name || 'Automation', secret: result.secret };
+    }
+    toast('Workflow implementation created and paused. Copy the customer trigger secret now.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function activateAutomationProposal(id) {
+  try {
+    await api(`/api/owner/proposals/${encodeURIComponent(id)}/activate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({})
+    });
+    toast('Workflow and trigger activated. Incoming requests can now run.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
 }
 
 async function setBusinessStatus(id, status) {
@@ -6637,7 +6849,7 @@ async function sendAssistant(form) {
   const userNode = appendChatMessage(userMessage);
   const pendingNode = appendChatMessage({
     role: 'assistant',
-    content: files.length ? 'Reading your photo or file, then answering…' : 'Claude is working on this message…',
+    content: files.length ? 'Reading your photo or file, then answering…' : 'The assistant is working on this message…',
     createdAt: stamp,
     pending: true,
   });
@@ -7435,6 +7647,14 @@ function init() {
     if (businessStatus) { event.preventDefault(); setBusinessStatus(businessStatus.dataset.business, businessStatus.dataset.businessStatus); return; }
     const requestDecision = target.closest('[data-request-decision]');
     if (requestDecision) { event.preventDefault(); reviewRequest(requestDecision.dataset.request, requestDecision.dataset.requestDecision); return; }
+    const proposalReview = target.closest('[data-proposal-review]');
+    if (proposalReview) { event.preventDefault(); reviewAutomationProposal(proposalReview.dataset.proposal, proposalReview.dataset.proposalReview); return; }
+    const proposalEdit = target.closest('[data-proposal-edit]');
+    if (proposalEdit) { event.preventDefault(); editAutomationProposal(proposalEdit.dataset.proposalEdit); return; }
+    const proposalImplement = target.closest('[data-proposal-implement]');
+    if (proposalImplement) { event.preventDefault(); implementAutomationProposal(proposalImplement.dataset.proposalImplement); return; }
+    const proposalActivate = target.closest('[data-proposal-activate]');
+    if (proposalActivate) { event.preventDefault(); activateAutomationProposal(proposalActivate.dataset.proposalActivate); return; }
     const copyInvite = target.closest('[data-copy-invite]');
     if (copyInvite) { event.preventDefault(); copyInvitation(copyInvite.dataset.copyInvite); return; }
     const businessOpen = target.closest('[data-business-open]');
@@ -7495,9 +7715,22 @@ function init() {
     if (workflowTemplate) { event.preventDefault(); installWorkflowTemplate(workflowTemplate.dataset.workflowTemplate); return; }
     const workflowRun = target.closest('[data-workflow-run]');
     if (workflowRun) { event.preventDefault(); runWorkflow(workflowRun.dataset.workflowRun); return; }
+    const workflowTrigger = target.closest('[data-workflow-trigger]');
+    if (workflowTrigger) { event.preventDefault(); workflowDeliveryAction(workflowTrigger.dataset.workflowTrigger, 'trigger'); return; }
+    const workflowRotate = target.closest('[data-workflow-rotate]');
+    if (workflowRotate) { event.preventDefault(); workflowDeliveryAction(workflowRotate.dataset.workflowRotate, 'rotate'); return; }
+    const workflowActivate = target.closest('[data-workflow-activate]');
+    if (workflowActivate) { event.preventDefault(); workflowDeliveryAction(workflowActivate.dataset.workflowActivate, 'activate'); return; }
+    const workflowPause = target.closest('[data-workflow-pause]');
+    if (workflowPause) { event.preventDefault(); workflowDeliveryAction(workflowPause.dataset.workflowPause, 'pause'); return; }
+    const workflowVersions = target.closest('[data-workflow-versions]');
+    if (workflowVersions) { event.preventDefault(); workflowDeliveryAction(workflowVersions.dataset.workflowVersions, 'versions'); return; }
+    const copySecret = target.closest('[data-copy-trigger-secret]');
+    if (copySecret) { event.preventDefault(); copyTriggerSecret(copySecret); return; }
   });
 
   document.addEventListener('submit', (event) => {
+    if (event.target.id === 'proposal-form') { event.preventDefault(); submitProposalRequest(event.target); return; }
     if (event.target.id === 'command-form') { event.preventDefault(); submitCommand(event.target); }
     if (event.target.id === 'team-form') { event.preventDefault(); submitTeam(event.target); }
     if (event.target.id === 'settings-form') { event.preventDefault(); submitSettings(event.target); }

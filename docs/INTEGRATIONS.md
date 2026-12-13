@@ -133,6 +133,7 @@ Tools are the only execution boundary. The AI runtime itself has no tools.
 | `business.profile` | read | never | tenant profile + counts |
 | `webhook.send` | write | always | outbound webhook |
 | `email.send` | write | always | Resend or Gmail |
+| `calendar.check_availability` | read | never | Google Calendar |
 | `calendar.create_event` | write | always | Google Calendar |
 | `crm.upsert_contact` | write | always | HubSpot or Pipedrive |
 | `whatsapp.send_template` | write | always | WhatsApp Cloud API |
@@ -360,6 +361,32 @@ the signed callback it receives. The template's provider action is not
 simulated: if the provider credential is absent the n8n execution fails and no
 success is claimed.
 
+## Customer automation delivery
+
+A customer automation is a stored proposal, a tenant-scoped workflow and a
+secret inbound trigger, executed by the same Orchestrator and tool boundary:
+
+- `POST /api/business/proposals` records the request. The workspace owner may
+  optionally run the configured free AI agent for an analysis, but the proposal
+  is structured and stored before an agency review.
+- `/api/owner/proposals` is platform-owner only. Review, edit, approve, reject,
+  implement and activate are separate decisions with separate audit rows.
+- Implementation creates a **paused** workflow and **paused** trigger. A
+  workflow is never live because its configuration was saved.
+- `POST /api/public/automation-trigger/:id` requires
+  `x-avenoris-trigger-key` and `Idempotency-Key`. The secret is stored as a
+  SHA-256 hash only, the trigger must belong to the workflow server-side and a
+  duplicate idempotency key is acknowledged without a second run.
+- Availability is checked read-only before a booking request is accepted. The
+  calendar write and email send remain separate approval tasks on the same
+  Orchestrator run.
+- Version activation, pause, rollback and secret rotation are audited. A
+  rollback creates a new paused version; the owner must activate it explicitly.
+
+The first supported inbound channel is this native HTTPS webhook. It needs no
+paid provider. Inbound email, SMS and WhatsApp provider webhooks are not built;
+the n8n webhook path remains a separate, owner-configured option.
+
 ## Google Sheets data
 
 Sheets read and write are separate connections with separate scopes:
@@ -431,7 +458,7 @@ fails honestly. Avenoris never shows a credential value in a response.
 - Direct business creation from the owner dashboard. A business is created when
   the owner approves a workspace request and the customer accepts the invite.
 - A scheduled token-refresh job (refresh happens lazily on use).
-- Inbound provider webhooks other than n8n.
+- Inbound email, SMS and WhatsApp provider webhooks. The native HTTPS automation trigger is available; n8n webhooks are separate.
 - Conflict handling for CRM updates (create-or-match only).
 - A visual n8n workflow editor. The remote API panel accepts a workflow name and
   JSON definition; it is not a canvas.

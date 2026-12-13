@@ -6,6 +6,8 @@
 import { memoryContext, stepContext } from "./context.js";
 import { agentIsEnabled } from "./store.js";
 import { PlatformStore } from "./platform-store.js";
+import { startOrchestration } from "./orchestrator.js";
+import { TOOL_CATALOG } from "./tools.js";
 
 export const MAX_WORKFLOW_STEPS = 6;
 
@@ -100,6 +102,205 @@ export function templateById(templateId) {
   return WORKFLOW_TEMPLATES.find((template) => template.id === templateId) || null;
 }
 
+function readInputData(inputText) {
+  const text = String(inputText || "").trim();
+  if (!text) return {};
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function templateValue(value, data) {
+  if (typeof value === "string") {
+    const exact = value.match(/^\{\{\s*(?:event|input)\.([A-Za-z0-9_.-]{1,80})\s*\}\}$/);
+    if (exact) {
+      return data[exact[1]] ?? null;
+    }
+    return value.replace(/\{\{\s*(?:event|input)\.([A-Za-z0-9_.-]{1,80})\s*\}\}/g, (_, key) => {
+      const found = data[key];
+      return found === undefined || found === null ? "" : String(found);
+    });
+  }
+  if (Array.isArray(value)) return value.map((entry) => templateValue(entry, data));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [key, templateValue(entry, data)]),
+    );
+  }
+  return value;
+}
+
+function missingTemplateFields(value) {
+  if (typeof value === "string") return /\{\{/.test(value) ? [value] : [];
+  if (Array.isArray(value)) return value.flatMap((entry) => missingTemplateFields(entry));
+  if (value && typeof value === "object") {
+    return Object.values(value).flatMap((entry) => missingTemplateFields(entry));
+  }
+  return [];
+}
+
+export function workflowPlan(workflow, inputText = "") {
+  const data = readInputData(inputText);
+  const steps = (workflow.steps || []).map((step, index) => {
+    let tool = null;
+    if (step.tool?.name) {
+      const input = templateValue(step.tool.input || {}, data);
+      const missing = missingTemplateFields(input);
+      if (missing.length) {
+        throw new WorkflowValidationError(
+          `Step ${index + 1} is missing mapped input: ${missing[0].slice(0, 80)}`,
+          400,
+          "WORKFLOW_INPUT_MISSING",
+        );
+      }
+      const definition = TOOL_CATALOG[step.tool.name];
+      tool = {
+        name: step.tool.name,
+        input,
+        risk: step.tool.risk || definition?.risk || "write",
+        approval: step.tool.approval || definition?.approval || "always",
+      };
+    }
+    const explicit = Array.isArray(step.dependsOn) ? step.dependsOn : [];
+    return {
+      agentKey: step.agentKey,
+      title: step.title,
+      instruction: templateValue(step.instruction, data),
+      dependsOn: explicit.length
+        ? explicit
+        : Array.from({ length: index }, (_, previous) => previous).slice(-3),
+      tool,
+    };
+  });
+  return {
+    summary: workflow.description || workflow.name || "Configured workflow",
+    mode: "workflow",
+    input: data,
+    steps,
+  };
+}
+
+function workflowStatusForOrchestration(status) {
+  if (status === "completed") return "completed";
+  if (status === "failed" || status === "cancelled") return "failed";
+  if (status === "needs_approval" || status === "needs_review") return "needs_approval";
+  return "running";
+}
+
+/* Mirror the one authoritative Orchestrator run onto the workflow wrapper.
+   This keeps the workflow view durable without creating a second executor or a
+   second approval task. */
+export async function syncWorkflowRunFromOrchestration(store, businessId, orchestrationId) {
+  const run = await store.getWorkflowRunByOrchestration(businessId, orchestrationId);
+  if (!run) return null;
+  const orchestration = await store.getOrchestratorRun(businessId, orchestrationId);
+  const orchestrationSteps = await store.listOrchestratorSteps(businessId, orchestrationId);
+  const workflowSteps = await store.listWorkflowRunSteps(businessId, run.id);
+  const now = new Date().toISOString();
+  for (const step of workflowSteps) {
+    const source = orchestrationSteps.find((row) => row.step_index === step.step_index);
+    if (!source) continue;
+    const status =
+      source.status === "skipped" ? "failed" : source.status === "needs_review" ? "needs_approval" : source.status;
+    const taskId =
+      source.status === "needs_approval"
+        ? source.tool_approval_task_id || source.task_id || null
+        : source.task_id || null;
+    await store.updateWorkflowStepExecution({
+      id: step.id,
+      businessId,
+      status,
+      taskId,
+      output: source.output || null,
+      error: source.status === "skipped" ? source.error || "Skipped after a failure." : source.error || null,
+      now,
+    });
+  }
+  const finished = workflowSteps
+    .map((step, index) => {
+      const source = orchestrationSteps[index];
+      if (!source || source.status !== "completed" || !source.output) return null;
+      return `### ${step.title}\n${source.output}`;
+    })
+    .filter(Boolean)
+    .join("\n\n")
+    .slice(0, 12000);
+  const status = workflowStatusForOrchestration(orchestration?.status);
+  await store.finishWorkflowRun({
+    id: run.id,
+    businessId,
+    status,
+    output: finished || null,
+    error: orchestration?.error || null,
+    now,
+  });
+  if (status === "failed" && run.status !== "failed") {
+    await store.audit({
+      actorUserId: run.started_by || null,
+      businessId,
+      action: "workflow.run_failed",
+      targetType: "workflow_run",
+      targetId: run.id,
+      metadata: { orchestrationId, error: orchestration?.error || null },
+      now,
+    });
+    await store.addActivity({
+      businessId,
+      actorUserId: run.started_by || null,
+      kind: "error",
+      detail: `Workflow run failed: ${String(orchestration?.error || "execution failed").slice(0, 180)}`,
+      now,
+    });
+  }
+  if (status === "completed" && run.status !== "completed") {
+    await store.audit({
+      actorUserId: run.started_by || null,
+      businessId,
+      action: "workflow.run_completed",
+      targetType: "workflow_run",
+      targetId: run.id,
+      metadata: { orchestrationId, steps: workflowSteps.length },
+      now,
+    });
+  }
+  if (run.trigger_event_id) {
+    const triggerEvent = await store.getTriggerEvent(businessId, run.trigger_event_id);
+    const eventStatus =
+      status === "completed"
+        ? "completed"
+        : status === "failed"
+          ? "failed"
+          : status === "needs_approval"
+            ? "running"
+            : "running";
+    await store.updateTriggerEvent({
+      id: run.trigger_event_id,
+      businessId,
+      status: eventStatus,
+      workflowRunId: run.id,
+      error: orchestration?.error || null,
+      now,
+    });
+    const trigger = await store.getAutomationTrigger(businessId, triggerEvent?.trigger_id || "");
+    if (trigger) {
+      if (eventStatus === "completed") {
+        await store.markAutomationTriggerSuccess({ id: trigger.id, businessId, now });
+      }
+      await store.setAutomationTriggerStatus({
+        id: trigger.id,
+        businessId,
+        status: trigger.status,
+        error: eventStatus === "failed" ? orchestration?.error || "Triggered workflow failed." : null,
+        now,
+      });
+    }
+  }
+  return store.getWorkflowRun(businessId, run.id);
+}
+
 export function validateWorkflowSteps(steps, agentKeys) {
   if (!Array.isArray(steps) || steps.length < 1 || steps.length > MAX_WORKFLOW_STEPS) {
     throw new WorkflowValidationError(
@@ -126,7 +327,46 @@ export function validateWorkflowSteps(steps, agentKeys) {
         `Step ${index + 1} needs an instruction between 10 and 1500 characters.`,
       );
     }
-    return { agentKey, title, instruction };
+    const rawDependencies = Array.isArray(step?.dependsOn) ? step.dependsOn : [];
+    const dependsOn = [];
+    for (const dependency of rawDependencies) {
+      if (
+        !Number.isInteger(dependency) ||
+        dependency < 0 ||
+        dependency >= index ||
+        dependsOn.includes(dependency)
+      ) {
+        throw new WorkflowValidationError(
+          `Step ${index + 1} has a dependency that is not an earlier step.`,
+        );
+      }
+      dependsOn.push(dependency);
+    }
+    let tool = null;
+    if (step?.tool !== undefined && step.tool !== null) {
+      const name = typeof step.tool?.name === "string" ? step.tool.name.trim() : "";
+      if (!name) {
+        throw new WorkflowValidationError(`Step ${index + 1} needs a tool name.`);
+      }
+      const definition = TOOL_CATALOG[name];
+      if (!definition) {
+        throw new WorkflowValidationError(`Step ${index + 1} uses an unknown tool.`);
+      }
+      const input = step.tool.input;
+      if (input !== undefined && (typeof input !== "object" || Array.isArray(input))) {
+        throw new WorkflowValidationError(`Step ${index + 1} tool input must be an object.`);
+      }
+      if (JSON.stringify(input || {}).length > 8000) {
+        throw new WorkflowValidationError(`Step ${index + 1} tool input is too large.`);
+      }
+      tool = {
+        name,
+        input: input || {},
+        risk: definition.risk,
+        approval: definition.approval,
+      };
+    }
+    return { agentKey, title, instruction, dependsOn, tool };
   });
 }
 
@@ -138,17 +378,20 @@ function parsePermissions(membership) {
   }
 }
 
-export function workflowRunView(run, steps = [], workflowName = "Workflow") {
-  return {
-    id: run.id,
-    workflowId: run.workflow_id,
-    workflowName,
-    status: run.status,
-    input: run.input_text,
-    output: run.output_text,
-    error: run.error,
-    startedBy: run.started_by,
-    createdAt: run.created_at,
+export function workflowRunView(run, steps = [], workflowName = "Workflow", workflowSteps = []) {
+      return {
+      id: run.id,
+      workflowId: run.workflow_id,
+      workflowName,
+      workflowVersion: Number(run.workflow_version || 1),
+      orchestrationId: run.orchestration_id || null,
+      triggerEventId: run.trigger_event_id || null,
+      status: run.status,
+      input: run.input_text,
+      output: run.output_text,
+      error: run.error,
+      startedBy: run.started_by,
+      createdAt: run.created_at,
     updatedAt: run.updated_at,
     completedAt: run.completed_at,
     steps: steps.map((step) => ({
@@ -159,6 +402,24 @@ export function workflowRunView(run, steps = [], workflowName = "Workflow") {
       instruction: step.instruction,
       status: step.status,
       taskId: step.task_id,
+      tool: (() => {
+        const planned = workflowSteps[step.step_index]?.tool;
+        if (!planned?.name) return null;
+        const status =
+          step.status === "needs_approval"
+            ? "pending_approval"
+            : step.status === "completed"
+              ? "completed"
+              : step.status === "failed"
+                ? "failed"
+                : "planned";
+        return {
+          name: planned.name,
+          risk: planned.risk || (planned.name.startsWith("calendar.check") ? "read" : "write"),
+          status,
+          approvalTaskId: status === "pending_approval" ? step.task_id : null,
+        };
+      })(),
       output: step.output,
       error: step.error,
       createdAt: step.created_at,
@@ -174,7 +435,7 @@ async function detail(store, businessId, runId) {
     store.listWorkflowRunSteps(businessId, runId),
     store.getBusinessWorkflow(businessId, run.workflow_id),
   ]);
-  return workflowRunView(run, steps, workflow?.name || "Workflow");
+  return workflowRunView(run, steps, workflow?.name || "Workflow", workflow?.steps || []);
 }
 
 async function failRun({ store, run, businessId, error, completedSteps, options }) {
@@ -490,6 +751,7 @@ export async function createQueuedWorkflow({
   workflow,
   options,
   inputText = "",
+  triggerEventId = null,
   now = new Date().toISOString(),
 }) {
   if (typeof options?.executeBusinessAi !== "function") {
@@ -510,8 +772,10 @@ export async function createQueuedWorkflow({
     id: crypto.randomUUID(),
     businessId: membership.business_id,
     workflowId: workflow.id,
-    inputText: String(inputText || "").slice(0, 1000),
+    inputText: String(inputText || "").slice(0, 8000),
     userId: context.user.id,
+    workflowVersion: workflow.version || 1,
+    triggerEventId,
     now,
   });
   await store.audit({
@@ -542,6 +806,29 @@ export async function createQueuedWorkflow({
   return detail(store, membership.business_id, run.id);
 }
 
+async function markTriggeredEventFailed(store, businessId, run, error, now) {
+  if (!run?.trigger_event_id) return;
+  await store.updateTriggerEvent({
+    id: run.trigger_event_id,
+    businessId,
+    status: "failed",
+    workflowRunId: run.id,
+    error: String(error || "The triggered workflow failed.").slice(0, 300),
+    now,
+  });
+  const event = await store.getTriggerEvent(businessId, run.trigger_event_id);
+  const trigger = event ? await store.getAutomationTrigger(businessId, event.trigger_id) : null;
+  if (trigger) {
+    await store.setAutomationTriggerStatus({
+      id: trigger.id,
+      businessId,
+      status: trigger.status,
+      error: String(error || "The triggered workflow failed.").slice(0, 300),
+      now,
+    });
+  }
+}
+
 /* Called by the durable job runner for a workflow.start job. */
 export async function startQueuedWorkflow({
   store,
@@ -567,6 +854,13 @@ export async function startQueuedWorkflow({
       error: "The operator who started this workflow is no longer an active member.",
       now,
     });
+    await markTriggeredEventFailed(
+      store,
+      businessId,
+      run,
+      "The operator who started this workflow is no longer an active member.",
+      now,
+    );
     return { status: "failed", started: false, reason: "membership_missing" };
   }
   const workflow = await store.getBusinessWorkflow(businessId, run.workflow_id);
@@ -579,6 +873,13 @@ export async function startQueuedWorkflow({
       error: "The workflow definition no longer exists.",
       now,
     });
+    await markTriggeredEventFailed(
+      store,
+      businessId,
+      run,
+      "The workflow definition no longer exists.",
+      now,
+    );
     return { status: "failed", started: false, reason: "workflow_missing" };
   }
   try {
@@ -593,11 +894,14 @@ export async function startQueuedWorkflow({
     });
     return { status: result?.status || "unknown", started: true };
   } catch (error) {
+    const failure = String(error?.message || "Queued workflow failed.").slice(0, 300);
+    const failedRun = await store.getWorkflowRun(businessId, run.id);
+    await markTriggeredEventFailed(store, businessId, failedRun || run, failure, now);
     return failRun({
       store,
-      run: await store.getWorkflowRun(businessId, run.id),
+      run: failedRun || run,
       businessId,
-      error: String(error?.message || "Queued workflow failed.").slice(0, 300),
+      error: failure,
       completedSteps: [],
       options: { env, executeBusinessAi },
     });
@@ -612,6 +916,7 @@ export async function startWorkflow({
   options,
   inputText = "",
   existingRun = null,
+  triggerEventId = null,
 }) {
   if (typeof options.executeBusinessAi !== "function") {
     throw new WorkflowValidationError(
@@ -620,6 +925,7 @@ export async function startWorkflow({
       "AI_NOT_CONFIGURED",
     );
   }
+  const now = new Date().toISOString();
   let run;
   if (existingRun) {
     run = existingRun;
@@ -631,45 +937,81 @@ export async function startWorkflow({
       id: crypto.randomUUID(),
       businessId: membership.business_id,
       workflowId: workflow.id,
-      inputText: String(inputText || "").slice(0, 1000),
+      inputText: String(inputText || "").slice(0, 8000),
       userId: context.user.id,
-      now: new Date().toISOString(),
-    });
-    await store.audit({
-      actorUserId: context.user.id,
-      businessId: membership.business_id,
-      action: "workflow.run_started",
-      targetType: "workflow_run",
-      targetId: run.id,
-      metadata: { workflowId: workflow.id, steps: workflow.steps.length },
-      now: new Date().toISOString(),
+      workflowVersion: workflow.version || 1,
+      triggerEventId,
+      now,
     });
   }
-  if (options.env?.DB) {
-    const platformStore = new PlatformStore(options.env.DB);
-    await platformStore
-      .enqueueJob({
+  const existingSteps = await store.listWorkflowRunSteps(membership.business_id, run.id);
+  if (!existingSteps.length) {
+    for (let index = 0; index < workflow.steps.length; index += 1) {
+      const step = workflow.steps[index];
+      await store.createPlannedWorkflowStep({
         id: crypto.randomUUID(),
+        runId: run.id,
         businessId: membership.business_id,
-        kind: "workflow.watch",
-        payload: { runId: run.id },
-        runAt: new Date(Date.now() + 90 * 1000).toISOString(),
-        maxAttempts: 8,
-        now: new Date().toISOString(),
-      })
-      .catch(() => null);
+        stepIndex: index,
+        agentKey: step.agentKey,
+        title: step.title,
+        instruction: step.instruction,
+        now,
+      });
+    }
   }
-  return executeSteps({
-    store,
-    context,
-    membership,
-    workflow,
-    run,
-    startIndex: 0,
-    options,
-    inputText: run.input_text,
-    priorOutputs: [],
+  let plan;
+  try {
+    plan = workflowPlan(workflow, run.input_text);
+  } catch (error) {
+    await store.finishWorkflowRun({
+      id: run.id,
+      businessId: membership.business_id,
+      status: "failed",
+      output: null,
+      error: String(error?.message || "The workflow input is incomplete.").slice(0, 300),
+      now,
+    });
+    throw error;
+  }
+  await store.audit({
+    actorUserId: context.user.id,
+    businessId: membership.business_id,
+    action: "workflow.run_started",
+    targetType: "workflow_run",
+    targetId: run.id,
+    metadata: {
+      workflowId: workflow.id,
+      version: workflow.version || 1,
+      steps: workflow.steps.length,
+      tools: workflow.steps.filter((step) => step.tool?.name).length,
+      triggerEventId,
+    },
+    now,
   });
+  try {
+    const orchestration = await startOrchestration({
+      store,
+      context,
+      membership,
+      goal: `${workflow.name}: ${run.input_text || "manual run"}`.slice(0, 1800),
+      options,
+      presetPlan: plan,
+      workflowRunId: run.id,
+    });
+    await syncWorkflowRunFromOrchestration(store, membership.business_id, orchestration.id);
+  } catch (error) {
+    await store.finishWorkflowRun({
+      id: run.id,
+      businessId: membership.business_id,
+      status: "failed",
+      output: null,
+      error: String(error?.message || "The workflow could not start.").slice(0, 300),
+      now: new Date().toISOString(),
+    });
+    throw error;
+  }
+  return detail(store, membership.business_id, run.id);
 }
 
 /* Resume a workflow whose request died between steps. A step that was already

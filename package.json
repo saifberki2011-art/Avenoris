@@ -34,6 +34,7 @@
     "check:pwa": "bun deploy/check-pwa-city.mjs",
     "check:leads": "bun deploy/check-leads.mjs",
     "simulate:first-customer": "bun deploy/simulate-first-customer.mjs",
+    "simulate:noordside": "bun deploy/simulate-noordside-acceptance.mjs",
     "check": "bun run typecheck && bun run check:schema && bun run check:ai && bun run check:free-ai && bun run check:separation && bun run check:budget && bun run check:claude && bun run check:agents && bun run check:automations && bun run check:leads && bun run check:vps && bun run check:pwa && bun run check:n8n-api && bun run check:tenant && bun run check:onboarding && bun run check:workflows && bun run check:orchestrator && bun run check:platform && bun run check:n8n && bun run check:acceptance && bun run build && bun run check:dashboard"
   },
   "dependencies": {

@@ -1343,8 +1343,13 @@ select.budget-input { text-align: left; }
 .detail-field span { color: var(--muted); font-size: 10px; }
 .detail-field strong { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10.5px; font-weight: 400; overflow-wrap: anywhere; }
 .workflow-list, .template-list, .workflow-runs { display: grid; gap: 10px; }
-.workflow-card { display: grid; gap: 10px; padding: 13px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.workflow-card { display: grid; min-width: 0; gap: 10px; padding: 13px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
 .workflow-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.workflow-card-head > div { min-width: 0; }
+.workflow-card-head h3, .workflow-meta { overflow-wrap: anywhere; }
+.workflow-panel-head { flex-wrap: wrap; padding-block: 11px; }
+.workflow-panel-head .panel-meta { white-space: normal; }
+.workflow-url { display: block; max-width: 100%; overflow-wrap: anywhere; word-break: break-all; }
 .workflow-card h3 { margin: 0; font-family: var(--display); font-size: 15px; font-weight: 500; }
 .workflow-meta { color: var(--muted); font-family: var(--mono); font-size: 9.5px; }
 .workflow-step-list { display: grid; gap: 5px; margin: 0; padding-left: 18px; color: var(--ink-2); font-size: 11.5px; }

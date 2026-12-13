@@ -20,6 +20,7 @@ import {
   sendWhatsAppMessage,
   upsertCrmContact,
 } from "./integrations.js";
+import { calendarAvailability } from "./google-read.js";
 import {
   N8nError,
   executeN8nTrigger,
@@ -42,7 +43,7 @@ export class ToolError extends Error {
   }
 }
 
-const READ_TOOLS = ["business.search", "business.profile"];
+const READ_TOOLS = ["business.search", "business.profile", "calendar.check_availability"];
 const WRITE_TOOLS = [
   "webhook.send",
   "email.send",
@@ -87,6 +88,15 @@ export const TOOL_CATALOG = Object.freeze({
     approval: "always",
     description: "Send a transactional email through the connected email provider.",
     input: { to: "string", subject: "string", text: "string" },
+  },
+  "calendar.check_availability": {
+    name: "calendar.check_availability",
+    label: "Check calendar availability",
+    risk: "read",
+    approval: "never",
+    description:
+      "Read the connected Google Calendar and list events that overlap one bounded time slot. It never holds or creates an appointment.",
+    input: { start: "string", end: "string" },
   },
   "calendar.create_event": {
     name: "calendar.create_event",
@@ -159,7 +169,12 @@ export const AGENT_TOOL_DEFAULTS = Object.freeze({
   operations: ["business.search", "business.profile", "webhook.send", "n8n.trigger"],
   developer: ["business.search", "business.profile", "http.request", "computer.observe", "computer.act"],
   support: ["business.search", "business.profile", "email.send"],
-  scheduling: ["business.search", "business.profile", "calendar.create_event"],
+  scheduling: [
+    "business.search",
+    "business.profile",
+    "calendar.check_availability",
+    "calendar.create_event",
+  ],
 });
 
 export function toolCatalogView() {
@@ -188,6 +203,7 @@ export const PERMISSION_LEVEL_TOOLS = Object.freeze({
   external_actions: [
     "business.search",
     "business.profile",
+    "calendar.check_availability",
     "webhook.send",
     "email.send",
     "calendar.create_event",
@@ -251,6 +267,27 @@ function cleanInput(tool, input) {
       throw new ToolError("TOOL_INPUT_REQUIRED", "Recipient, subject and body are required.", 400);
     }
     return { to, subject, text: message };
+  }
+  if (tool.name === "calendar.check_availability") {
+    const start = text(body.start, 64);
+    const end = text(body.end, 64);
+    const startMs = Date.parse(start);
+    const endMs = Date.parse(end);
+    if (!start || !end || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
+      throw new ToolError(
+        "TOOL_INPUT_REQUIRED",
+        "A valid start and end are required for the availability check.",
+        400,
+      );
+    }
+    if (endMs - startMs > 14 * 24 * 60 * 60 * 1000) {
+      throw new ToolError(
+        "TOOL_WINDOW_TOO_LARGE",
+        "Check availability for one window of at most 14 days.",
+        400,
+      );
+    }
+    return { start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString() };
   }
   if (tool.name === "calendar.create_event") {
     const summary = text(body.summary, 200);
@@ -482,6 +519,9 @@ async function dispatchTool({ platformStore, env, businessId, userId, agentKey, 
   }
   if (tool.name === "email.send") {
     return sendEmail({ platformStore, env, businessId, ...input });
+  }
+  if (tool.name === "calendar.check_availability") {
+    return calendarAvailability({ platformStore, env, businessId, ...input });
   }
   if (tool.name === "calendar.create_event") {
     return createCalendarEvent({ platformStore, env, businessId, ...input });

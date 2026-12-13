@@ -16,6 +16,7 @@ import { PlatformStore } from "./tenant/platform-store.js";
 import { hashPassword, randomToken, SESSION_TTL_SECONDS, sha256 } from "./tenant/auth.js";
 import { connectWithCredentials } from "./tenant/integrations.js";
 import { sealJson } from "./tenant/crypto.js";
+import { executeTool } from "./tenant/tools.js";
 
 const migrations = [
   "0001_multitenant.sql",
@@ -174,6 +175,7 @@ await platformStore.upsertIntegration({
 let sentEmails = 0;
 let createdEvents = 0;
 let emailFailure = false;
+let calendarBusy = false;
 const providerCalls = [];
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
@@ -194,6 +196,21 @@ globalThis.fetch = async (url, init = {}) => {
     return Response.json({ id: `mail-${sentEmails}` });
   }
   if (textUrl.includes("www.googleapis.com/calendar/v3/calendars/primary/events")) {
+    if ((init.method || "GET") === "GET") {
+      return Response.json({
+        items: calendarBusy
+          ? [
+              {
+                id: "busy-event-1",
+                summary: "Existing booking",
+                start: { dateTime: "2026-12-18T10:00:00+01:00" },
+                end: { dateTime: "2026-12-18T10:30:00+01:00" },
+                status: "confirmed",
+              },
+            ]
+          : [],
+      });
+    }
     createdEvents += 1;
     return Response.json({ id: `event-${createdEvents}` });
   }
@@ -282,6 +299,78 @@ globalThis.fetch = async (url, init = {}) => {
     usage: { prompt_tokens: 40, completion_tokens: 12, total_tokens: 52 },
   });
 };
+
+const availabilityInput = {
+  start: "2026-12-18T10:00:00+01:00",
+  end: "2026-12-18T10:30:00+01:00",
+};
+const freeSlot = await executeTool({
+  platformStore,
+  env,
+  businessId: tenant.businessId,
+  userId: tenant.userId,
+  agentKey: "scheduling",
+  toolName: "calendar.check_availability",
+  input: availabilityInput,
+});
+assert(freeSlot.status === "completed", "scheduling can run a read-only availability check");
+assert(
+  freeSlot.output.available === true && freeSlot.output.conflicts === 0,
+  "an empty slot is reported as available from the mocked calendar",
+);
+calendarBusy = true;
+const busySlot = await executeTool({
+  platformStore,
+  env,
+  businessId: tenant.businessId,
+  userId: tenant.userId,
+  agentKey: "scheduling",
+  toolName: "calendar.check_availability",
+  input: availabilityInput,
+});
+assert(
+  busySlot.output.available === false && busySlot.output.conflicts === 1,
+  "an overlapping event is reported as unavailable",
+);
+calendarBusy = false;
+let invalidWindow = null;
+try {
+  await executeTool({
+    platformStore,
+    env,
+    businessId: tenant.businessId,
+    userId: tenant.userId,
+    agentKey: "scheduling",
+    toolName: "calendar.check_availability",
+    input: { start: "not-a-date", end: "also-not-a-date" },
+  });
+} catch (error) {
+  invalidWindow = error;
+}
+assert(invalidWindow?.code === "TOOL_INPUT_REQUIRED", "invalid availability windows are rejected");
+let foreignAvailability = null;
+try {
+  await executeTool({
+    platformStore,
+    env,
+    businessId: otherTenant.businessId,
+    userId: otherTenant.userId,
+    agentKey: "scheduling",
+    toolName: "calendar.check_availability",
+    input: availabilityInput,
+  });
+} catch (error) {
+  foreignAvailability = error;
+}
+assert(
+  foreignAvailability?.code === "INTEGRATION_NOT_CONNECTED",
+  "another tenant cannot use the calendar connection",
+);
+const readApprovals = await d1
+  .prepare("SELECT COUNT(*) AS count FROM tasks WHERE business_id = ? AND status = 'needs_approval'")
+  .bind(tenant.businessId)
+  .first();
+assert(Number(readApprovals.count) === 0, "a read-only availability check creates no approval task");
 
 const started = await request("/api/business/orchestrations", {
   method: "POST",

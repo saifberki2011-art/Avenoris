@@ -11,7 +11,11 @@ import { TenantStore } from "./store.js";
 import { resumeQueuedTask } from "./agent-center.js";
 import { recoverOrchestration, startQueuedOrchestration } from "./orchestrator.js";
 import { notify } from "./push.js";
-import { recoverWorkflow, startQueuedWorkflow } from "./workflow-runner.js";
+import {
+  recoverWorkflow,
+  startQueuedWorkflow,
+  syncWorkflowRunFromOrchestration,
+} from "./workflow-runner.js";
 
 const LEASE_MS = 2 * 60 * 1000;
 
@@ -158,14 +162,32 @@ export async function runDueJobs({
           progress: { runId: run.id, stage: "recovering", priorStatus: run.status },
           now: nowIso(),
         });
-        const recovered = await recoverWorkflow({
-          store: new TenantStore(env.DB),
-          env,
-          businessId: job.business_id,
-          runId: run.id,
-          executeBusinessAi,
-          now: nowIso(),
-        });
+        const runStore = new TenantStore(env.DB);
+        const recovered = run.orchestration_id
+          ? await recoverOrchestration({
+              store: runStore,
+              platformStore,
+              env,
+              businessId: job.business_id,
+              runId: run.orchestration_id,
+              executeBusinessAi,
+              now: nowIso(),
+            }).then(async (result) => {
+              await syncWorkflowRunFromOrchestration(
+                runStore,
+                job.business_id,
+                run.orchestration_id,
+              ).catch(() => null);
+              return result;
+            })
+          : await recoverWorkflow({
+              store: runStore,
+              env,
+              businessId: job.business_id,
+              runId: run.id,
+              executeBusinessAi,
+              now: nowIso(),
+            });
         await platformStore.updateJobProgress({
           id: job.id,
           leaseToken: job.lease_token,

@@ -208,6 +208,59 @@ export async function calendarRead({ platformStore, env, businessId, date = new 
 
 /* Deterministic summary: no model, no tokens. The owner reads the same facts
    that the API returned, in a stable order. */
+/* Read-only availability for one bounded slot. It lists events that overlap
+   the requested window and never creates, moves or holds an event. A later
+   write still needs its own approval. */
+export async function calendarAvailability({
+  platformStore,
+  env,
+  businessId,
+  start,
+  end,
+}) {
+  const timeZone = env.CALENDAR_TIMEZONE || "Europe/Amsterdam";
+  const { token, provider } = await tokenFor({
+    platformStore,
+    env,
+    businessId,
+    providers: ["google_calendar_read", "google_calendar"],
+  });
+  const startMs = Date.parse(start);
+  const endMs = Date.parse(end);
+  const events = await googleJson(
+    `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(
+      new Date(startMs).toISOString(),
+    )}&timeMax=${encodeURIComponent(
+      new Date(endMs).toISOString(),
+    )}&timeZone=${encodeURIComponent(timeZone)}&singleEvents=true&orderBy=startTime&maxResults=50`,
+    token,
+  );
+  const busy = (Array.isArray(events.items) ? events.items : [])
+    .map((event) => ({
+      id: event.id,
+      title: event.summary || "(no title)",
+      start: event.start?.dateTime || event.start?.date || null,
+      end: event.end?.dateTime || event.end?.date || null,
+      allDay: Boolean(event.start?.date),
+      status: event.status || "confirmed",
+    }))
+    .filter((event) => {
+      if (event.allDay || !event.start || !event.end) return true;
+      const itemStart = Date.parse(event.start);
+      const itemEnd = Date.parse(event.end);
+      return itemStart < endMs && itemEnd > startMs;
+    });
+  return {
+    provider,
+    requested: { start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString() },
+    timeZone,
+    available: busy.length === 0,
+    conflicts: busy.length,
+    busy,
+    note: "Read-only availability check. It does not hold or create an appointment.",
+  };
+}
+
 export function briefText({ gmail, calendar, date }) {
   const lines = [`Morning brief for ${date || new Date().toISOString().slice(0, 10)}`];
   lines.push("");
