@@ -1353,6 +1353,59 @@ async function main() {
   );
   check(mock.createdEvents === beforeTriggerEvents + 1, "a duplicate webhook cannot create a second booking");
 
+  step("Email provider failure");
+  const beforeEmailFailureEvents = mock.createdEvents;
+  const beforeEmailFailureEmails = mock.sentEmails;
+  mock.emailFailure = true;
+  const emailFailureTrigger = await request(triggerPath, {
+    method: "POST",
+    headers: { ...triggerHeaders, "idempotency-key": "noordside-trigger-email-failure" },
+    body: {
+      customerName: "Noord de Vries",
+      email: "client@example.test",
+      start: "2026-12-18T11:00:00+01:00",
+      end: "2026-12-18T11:30:00+01:00",
+      service: "Beard trim",
+    },
+  });
+  const emailFailureRun = emailFailureTrigger.payload?.run;
+  check(
+    [200, 202].includes(emailFailureTrigger.status) && emailFailureRun?.status === "needs_approval",
+    "a second booking enters the same workflow and pauses at the calendar approval",
+  );
+  const emailFailureCalendarTask = emailFailureRun?.steps?.find(
+    (row) => row.tool?.name === "calendar.create_event" && row.status === "needs_approval",
+  )?.tool?.approvalTaskId;
+  const emailFailureCalendarDecision = await decide(customer, emailFailureCalendarTask, "approve");
+  check(emailFailureCalendarDecision.status === 200, "the owner approves the second calendar write");
+  check(
+    mock.createdEvents === beforeEmailFailureEvents + 1,
+    "the second calendar write exists before the email provider fails",
+  );
+  const afterEmailCalendar = await request("/api/business/workflows", { session: customer.session });
+  const emailFailureAfterCalendar = afterEmailCalendar.payload?.runs?.find(
+    (row) => row.id === emailFailureRun?.id,
+  );
+  const emailFailureEmailTask = emailFailureAfterCalendar?.steps?.find(
+    (row) => row.tool?.name === "email.send" && row.status === "needs_approval",
+  )?.tool?.approvalTaskId;
+  const emailFailureEmailDecision = await decide(customer, emailFailureEmailTask, "approve");
+  check(emailFailureEmailDecision.status === 200, "the owner approves the failing confirmation");
+  check(
+    mock.sentEmails === beforeEmailFailureEmails,
+    "a failed email provider call does not claim a confirmation was sent",
+  );
+  const afterEmailFailure = await request("/api/business/workflows", { session: customer.session });
+  const failedEmailRun = afterEmailFailure.payload?.runs?.find((row) => row.id === emailFailureRun?.id);
+  check(failedEmailRun?.status === "failed", "the email failure closes the triggered run as failed");
+  check(
+    afterEmailFailure.payload?.triggerEvents?.some(
+      (event) => event.idempotencyKey === "noordside-trigger-email-failure" && event.status === "failed",
+    ),
+    "the trigger event records the email failure instead of success",
+  );
+  mock.emailFailure = false;
+
   step("Workflow versioning, pause and secret rotation");
   const workflowId = implemented.payload?.workflow?.id;
   const versions = await request(`/api/business/workflows/${workflowId}/versions`, {
