@@ -373,15 +373,25 @@ secret inbound trigger, executed by the same Orchestrator and tool boundary:
   implement and activate are separate decisions with separate audit rows.
 - Implementation creates a **paused** workflow and **paused** trigger. A
   workflow is never live because its configuration was saved.
+- The Agency Center can test the implementation. Test validation checks every
+  step, the trigger and the connected integrations, stores a separate `tested`
+  decision and keeps the workflow paused. Activation requires that decision and
+  reruns the same checks; a disconnected integration blocks activation.
 - `POST /api/public/automation-trigger/:id` requires
   `x-avenoris-trigger-key` and `Idempotency-Key`. The secret is stored as a
   SHA-256 hash only, the trigger must belong to the workflow server-side and a
   duplicate idempotency key is acknowledged without a second run.
+- A trigger is accepted only when its tenant and workflow are active. A paused
+  workflow also pauses its trigger, and a parked triggered approval cannot
+  resume after pause or tenant deactivation.
 - Availability is checked read-only before a booking request is accepted. The
   calendar write and email send remain separate approval tasks on the same
   Orchestrator run.
 - Version activation, pause, rollback and secret rotation are audited. A
   rollback creates a new paused version; the owner must activate it explicitly.
+  Activating a version retires the previous active version.
+- Agent Center inspection returns safe workflow, trigger, version and run
+  metadata. It never returns a trigger secret or integration credentials.
 
 The first supported inbound channel is this native HTTPS webhook. It needs no
 paid provider. Inbound email, SMS and WhatsApp provider webhooks are not built;

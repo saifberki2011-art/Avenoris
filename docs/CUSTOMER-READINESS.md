@@ -24,12 +24,10 @@ integration.
 - `da04f32` — `Unify customer automation delivery through the Orchestrator`.
   Contains the delivery implementation, migration, UI, tests and integration
   documentation.
-- A second commit adds the email-failure simulation and this report. Its exact
-  hash is reported in the final delivery message and is visible with:
-
-  ```bash
-  git log -1 --format=%H -- docs/CUSTOMER-READINESS.md
-  ```
+- `3b72d58` — `Record customer-readiness evidence and the email failure path`.
+- `9107135` — `Harden the customer delivery lifecycle after audit`.
+- The final documentation commit records this report. Its exact hash is visible
+  with `git log -1 --format=%H -- docs/CUSTOMER-READINESS.md`.
 
 ## 3. Files changed
 
@@ -97,13 +95,30 @@ migrations. The generated bundle contains 28 migrations, including
 11. **Mobile workflow cards clipped long trigger URLs.** The cards were given a
     zero minimum width, long values wrap, and the proposal header wraps at narrow
     widths. Desktop and 390 px layouts were inspected in the browser.
+12. **An untested implementation could be activated.** Activation now requires
+    a stored test decision and revalidates every step, trigger and connected
+    integration. A saved or merely implemented workflow cannot go live.
+13. **Paused external workflows could still execute a parked write.** A linked
+    run refuses to resume after its business, workflow or trigger is paused.
+    Inactive tenants are also refused at the trigger, queued-run and approval
+    boundaries. Manual runs created from the workflow test control remain
+    deliberately available while a workflow is paused; they are explicit owner
+    tests and still pause at every write approval.
+14. **The owner had no direct delivery controls or safe inspection.** The Agency
+    Center now offers Test and validate, Pause, Activate and Inspect. Inspection
+    shows versions, runs and safe trigger metadata, never the secret or provider
+    credentials.
+15. **Rollback left the previous version active.** Activating a version retires
+    older active versions; version history now has one active state at a time.
 
 ## 5. New features implemented
 
 - Proposal lifecycle with separate workspace, proposal, action-approval and
   activation decisions.
-- Platform-owner proposal review, edit-and-approve, reject, implement and
-  activate actions.
+- Platform-owner proposal review, edit-and-approve, reject, implement, test,
+  pause, inspect and activate actions.
+- Stored test result with step, trigger and connected-integration validation
+  before the first activation and on every later activation.
 - Tenant-scoped inbound webhook trigger with:
   - SHA-256 secret hashing and one-time secret display;
   - secret rotation that immediately invalidates the old secret;
@@ -137,6 +152,8 @@ D1 schema and sessions, and real server-side orchestration:
   limits;
 - fixed-plan Orchestrator execution, durable steps, approval tasks, linked
   continuation, tool execution and failure recording;
+- test-before-activation, owner test/pause/inspect, blocked paused approvals and
+  inactive-tenant refusal;
 - workflow-to-orchestration mirroring, durable history, version rollback, pause
   and secret rotation;
 - audit rows and AI usage rows;
@@ -205,12 +222,12 @@ Final run of `bun run check`: **exit 0**.
 | Dashboard | 33 |
 
 That is **1,869 assertions** in the repository check suite, all passing, plus
-**161 assertions** in the final Noordside customer simulation. Backend bundle:
-1,229.4 KiB. Frontend bundle build: passed (0.50 MB). `git diff --check`: passed.
+**173 assertions** in the final Noordside customer simulation. Backend bundle:
+1,240.6 KiB. Frontend bundle build: passed (0.50 MB). `git diff --check`: passed.
 No test was skipped or weakened to obtain this result.
 
-The earlier full check includes the implementation commit. The final simulation
-run after adding the email-failure case reports 161 passed, 0 failed.
+The full check and the 173-check simulation were rerun after the lifecycle fixes.
+The final UI build was rerun after the trigger example correction.
 
 ## 11. Security and tenant-isolation results
 
@@ -222,11 +239,16 @@ run after adding the email-failure case reports 161 passed, 0 failed.
   workflow; a caller cannot supply `business_id`.
 - Cross-tenant checks cover tasks, workflows, trigger events, decisions,
   Business Brain and orchestration reads.
-- Only the platform owner can review, implement or activate owner proposals.
+- Only the platform owner can review, implement, test or activate owner
+  proposals.
 - Customers cannot bind tools to their own workflows; tool-bound workflows are
   platform-owner only.
 - A workflow does not become active from a save. Implementation creates paused
-  records and activation is audited separately.
+  records and activation requires a stored test and explicit owner decision.
+- A paused proposal-sourced workflow also pauses its trigger. A parked triggered
+  write cannot execute after pause or tenant deactivation.
+- Manual "Run a test" runs are an explicit owner action. They remain available
+  while a workflow is paused and still stop at every write approval.
 - A rejected action closes the run as failed and does not execute the tool.
 - Duplicate webhook events and duplicate approvals cannot create a second
   booking or email.
@@ -238,6 +260,8 @@ run after adding the email-failure case reports 161 passed, 0 failed.
 The final Noordside simulation covers:
 
 - A. normal booking with two approval gates and one calendar event and one email;
+- a paused workflow, an untested implementation and an inactive tenant are each
+  refused before a write can run;
 - B. missing booking information, stored as `needs_information`;
 - C. unavailable time, rejected before workflow start;
 - D. owner rejection, with a failed customer-visible run;
@@ -270,7 +294,10 @@ email, calendar event or message was never created.
 - Scheduled work needs an external cron or a host scheduled handler; the
   simulation does not prove a production scheduler heartbeat.
 - A dead-letter/replay UI is not included; failed trigger events and runs remain
-  visible for manual operator handling.
+  visible for manual operator handling. Reuse of an Idempotency-Key returns the
+  stored event; a deliberate retry needs a new key after operator review.
+- No automated retry queue exists for workflow tool failures. A failed provider
+  call is recorded and requires an explicit owner-led retry.
 - The UI was inspected at 1440×1000 and 390×844 for this delivery surface, but no
   full browser E2E suite or exhaustive responsive audit was run.
 
