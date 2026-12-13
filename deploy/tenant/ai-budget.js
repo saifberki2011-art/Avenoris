@@ -723,7 +723,49 @@ export async function admitAgentRequest({
   const agentRequestCap = settings.enabled
     ? effectiveDailyLimit(agentBudget.dailyRequestLimit, settings.urgentReservePercent, urgent)
     : Number.MAX_SAFE_INTEGER;
+  /* Groq applies one allowance to the whole organization, not to each
+     workspace. A global gate stops two businesses from spending the same
+     daily bucket twice. Other providers keep their own allowance. */
+  const sharedProvider = provider === "groq" ? "groq" : "__no_shared_allowance__";
+  const sharedRequestCap =
+    provider === "groq"
+      ? Math.floor(GROQ_FREE_PLAN.requestsPerDay * SAFETY_FACTOR)
+      : Number.MAX_SAFE_INTEGER;
+  const sharedTokenCap =
+    provider === "groq"
+      ? Math.floor(GROQ_FREE_PLAN.tokensPerDay * SAFETY_FACTOR)
+      : Number.MAX_SAFE_INTEGER;
   if (!settings.enabled) {
+    if (provider === "groq") {
+      const shared = await platformStore.first(
+        `SELECT COUNT(*) AS requests,
+                COALESCE(SUM(COALESCE(actual_tokens, estimated_tokens)), 0) AS tokens,
+                MIN(created_at) AS oldest
+           FROM ai_budget_ledger
+          WHERE provider = ? AND created_at >= ?`,
+        provider,
+        windowStart,
+      );
+      if (
+        Number(shared?.requests || 0) >= sharedRequestCap ||
+        Number(shared?.tokens || 0) + estimatedTokens > sharedTokenCap
+      ) {
+        const oldest = Date.parse(shared?.oldest || "");
+        return {
+          allowed: false,
+          ledgerId: null,
+          estimatedTokens,
+          settings,
+          agentBudget,
+          code: "AI_BUDGET_EXHAUSTED",
+          message:
+            "The shared Groq free allowance is used by all Avenoris workspaces. Wait for the rolling 24-hour window to release capacity.",
+          retryAt: Number.isFinite(oldest)
+            ? new Date(oldest + 24 * 60 * 60 * 1000).toISOString()
+            : plusMinutes(now, 60),
+        };
+      }
+    }
     const id = await insertLedger(platformStore, {
       businessId,
       agentKey,
@@ -759,7 +801,12 @@ export async function admitAgentRequest({
              WHERE business_id = ? AND provider = ? AND created_at >= ?) < ?
        AND (SELECT COALESCE(SUM(COALESCE(actual_tokens, estimated_tokens)), 0)
               FROM ai_budget_ledger
-             WHERE business_id = ? AND provider = ? AND created_at >= ?) + ? <= ?`,
+             WHERE business_id = ? AND provider = ? AND created_at >= ?) + ? <= ?
+       AND (SELECT COUNT(*) FROM ai_budget_ledger
+             WHERE provider = ? AND created_at >= ?) < ?
+       AND (SELECT COALESCE(SUM(COALESCE(actual_tokens, estimated_tokens)), 0)
+              FROM ai_budget_ledger
+             WHERE provider = ? AND created_at >= ?) + ? <= ?`,
     id,
     businessId,
     agentKey,
@@ -805,12 +852,44 @@ export async function admitAgentRequest({
     monthFrom,
     estimatedTokens,
     settings.monthlyTokenLimit,
+    sharedProvider,
+    windowStart,
+    sharedRequestCap,
+    sharedProvider,
+    windowStart,
+    estimatedTokens,
+    sharedTokenCap,
   );
   const admitted = Number(result?.meta?.changes || 0) === 1;
   if (admitted) {
     return { allowed: true, ledgerId: id, estimatedTokens, settings, agentBudget };
   }
   const snapshot = await budgetSnapshot(platformStore, businessId, now);
+  /* The atomic insert can fail because another workspace spent the shared
+     Groq bucket while this tenant is still below its own cap. Report that
+     release time, not a one-minute retry. */
+  let sharedBlocked = false;
+  let sharedRetryAt = null;
+  if (provider === "groq") {
+    const shared = await platformStore.first(
+      `SELECT COUNT(*) AS requests,
+              COALESCE(SUM(COALESCE(actual_tokens, estimated_tokens)), 0) AS tokens,
+              MIN(created_at) AS oldest
+         FROM ai_budget_ledger
+        WHERE provider = ? AND created_at >= ?`,
+      provider,
+      windowStart,
+    );
+    sharedBlocked =
+      Number(shared?.requests || 0) >= sharedRequestCap ||
+      Number(shared?.tokens || 0) + estimatedTokens > sharedTokenCap;
+    if (sharedBlocked) {
+      const oldest = Date.parse(shared?.oldest || "");
+      sharedRetryAt = Number.isFinite(oldest)
+        ? new Date(oldest + 24 * 60 * 60 * 1000).toISOString()
+        : plusMinutes(now, 60);
+    }
+  }
   const agentUsed = snapshot.agents.find((agent) => agent.key === agentKey) || {
     tokenPercent: 0,
     requestPercent: 0,
@@ -911,10 +990,11 @@ export async function admitAgentRequest({
     (latest, value) => Math.max(latest, value),
     0,
   );
-  const retryAt =
+  const computedRetryAt =
     latestRelease > new Date(now).getTime()
       ? new Date(latestRelease).toISOString()
       : plusMinutes(now, 1);
+  const retryAt = sharedBlocked && sharedRetryAt ? sharedRetryAt : computedRetryAt;
   await recordBudgetEvent(platformStore, {
     businessId,
     agentKey,
@@ -926,6 +1006,7 @@ export async function admitAgentRequest({
       dailyHardBlocked,
       agentHardBlocked,
       monthlyBlocked,
+      sharedBlocked,
       tokenPercent: snapshot.used.tokenPercent,
       requestPercent: snapshot.used.requestPercent,
       minuteTokenPercent: snapshot.minute.tokenPercent,
@@ -942,9 +1023,11 @@ export async function admitAgentRequest({
     message:
       code === "AI_BUDGET_RESERVED"
         ? `${agentBudget.label} has reached its routine daily allowance. The remaining ${settings.urgentReservePercent}% is held for urgent work until the rolling window frees capacity.`
-        : minuteBlocked
-          ? `The free provider minute budget is full. The task is kept and can resume after ${retryAt}.`
-          : `The ${agentBudget.label} or workspace AI budget is exhausted. The task is kept and can resume after ${retryAt}.`,
+        : sharedBlocked
+          ? `The shared Groq free allowance is used by all Avenoris workspaces. The task is kept and can resume after ${retryAt}.`
+          : minuteBlocked
+            ? `The free provider minute budget is full. The task is kept and can resume after ${retryAt}.`
+            : `The ${agentBudget.label} or workspace AI budget is exhausted. The task is kept and can resume after ${retryAt}.`,
     retryAt,
     estimatedTokens,
     settings,

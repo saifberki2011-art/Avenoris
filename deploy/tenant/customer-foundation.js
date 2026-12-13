@@ -1564,7 +1564,10 @@ export async function handlePublicCustomerExecutionRequest(request, env) {
   }
   const now = nowIso();
   const id = crypto.randomUUID();
-  await platformStore.run(
+  const error = status === "failed"
+    ? text(body.error || body.message || "n8n reported a failure.", 500)
+    : null;
+  const inserted = await platformStore.run(
     `INSERT OR IGNORE INTO customer_execution_events
        (id, business_id, remote_execution_id, remote_workflow_id, status, error, received_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -1573,15 +1576,39 @@ export async function handlePublicCustomerExecutionRequest(request, env) {
     remoteExecutionId,
     workflowId,
     status,
-    status === "failed" ? text(body.error || body.message || "n8n reported a failure.", 500) : null,
+    error,
     now,
   );
+  const isNew = Number(inserted?.meta?.changes || 0) === 1;
+  const prior = isNew
+    ? null
+    : await platformStore.first(
+        "SELECT id, status FROM customer_execution_events WHERE business_id = ? AND remote_execution_id = ? LIMIT 1",
+        businessId,
+        remoteExecutionId,
+      );
+  /* A final status must replace the first `running` row. No later report may
+     rewrite a terminal row, including a delayed failure after completion. */
+  const priorTerminal = Boolean(
+    prior && ["completed", "failed", "cancelled"].includes(prior.status),
+  );
+  if (!isNew && prior && !priorTerminal) {
+    await platformStore.run(
+      `UPDATE customer_execution_events SET status = ?, error = ?, received_at = ?
+        WHERE business_id = ? AND remote_execution_id = ?`,
+      status,
+      error,
+      now,
+      businessId,
+      remoteExecutionId,
+    );
+  }
   const stored = await platformStore.first(
     "SELECT id, status, error FROM customer_execution_events WHERE business_id = ? AND remote_execution_id = ? LIMIT 1",
     businessId,
     remoteExecutionId,
   );
-  if (status === "failed") {
+  if (status === "failed" && !priorTerminal && (isNew || prior?.status !== "failed")) {
     await addCustomerEvent(
       platformStore,
       businessId,

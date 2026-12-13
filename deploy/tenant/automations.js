@@ -20,6 +20,24 @@ import { notify, notifyPlatform } from "./push.js";
 
 const SCHEDULER_STALE_MS = 15 * 60 * 1000;
 const RETRY_DELAY_MS = 2 * 60 * 1000;
+
+/* Retry a temporary provider problem, not a bad recipient, missing scope or
+   disconnected integration. A scheduled retry must not repeat a client error. */
+function retryableAutomationFailure(error) {
+  const code = String(error?.code || "");
+  if (
+    /EMAIL_INTEGRATION_REJECTED|INTEGRATION_NOT_CONNECTED|INTEGRATION_REAUTH|GOOGLE_REAUTH|GOOGLE_SCOPE|OAUTH/.test(
+      code,
+    )
+  ) {
+    return false;
+  }
+  const status = Number(error?.detail?.status || error?.status || 0);
+  /* 408/425/429 are temporary even though they are 4xx. A bad recipient or a
+     missing scope must not be repeated. */
+  if (status >= 400 && status < 500 && ![408, 425, 429].includes(status)) return false;
+  return true;
+}
 const ACTION_KINDS = new Set([
   "inbox_calendar_brief",
   "gmail_digest",
@@ -788,7 +806,9 @@ async function notifyFailure({ platformStore, env, row, error, attempt, now }) {
   }
   const code = String(error?.code || "");
   if (
-    /GOOGLE_REAUTH|GOOGLE_SCOPE|INTEGRATION_NOT_CONNECTED|OAUTH|INTEGRATION_REAUTH/.test(code)
+    /GOOGLE_REAUTH|GOOGLE_SCOPE|INTEGRATION_NOT_CONNECTED|OAUTH|INTEGRATION_REAUTH|EMAIL_INTEGRATION_REJECTED/.test(
+      code,
+    )
   ) {
     await notify({
       platformStore,
@@ -948,7 +968,10 @@ export async function runAutomation({
     const code = String(failure?.code || "AUTOMATION_FAILED").slice(0, 80);
     const maxAttempts = Number(row.max_attempts || 1);
     const retryScheduled =
-      row.trigger_kind === "schedule" && attempt < maxAttempts && row.action_kind !== "n8n_workflow";
+      row.trigger_kind === "schedule" &&
+      attempt < maxAttempts &&
+      row.action_kind !== "n8n_workflow" &&
+      retryableAutomationFailure(failure);
     const nextRunAt = retryScheduled
       ? new Date(Date.now() + RETRY_DELAY_MS).toISOString()
       : row.trigger_kind === "schedule"

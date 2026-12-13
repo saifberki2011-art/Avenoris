@@ -10,6 +10,7 @@ import { TenantStore } from "./tenant/store.js";
 import {
   aiCredentialStatus,
   createProviderRuntime,
+  isFreeAgentProvider,
   resolveProviderChain,
 } from "./tenant/providers.js";
 import { n8nRuntimeStatus } from "./tenant/n8n.js";
@@ -983,12 +984,14 @@ function runtimeStatus(config, env = {}) {
      does not claim the provider variable is missing. The tenant-less legacy
      execution path stays disabled for it. */
   const chain = resolveProviderChain(env);
-  const registryOnlyProvider = !Object.prototype.hasOwnProperty.call(
-    PROVIDERS,
-    config.provider,
-  );
+  const activeEntry = chain.usable[0] || null;
+  /* The legacy endpoint must not call a working agent provider "not
+     configured" only because AI_PROVIDER is absent. Report the active chain
+     entry when the legacy variable names no usable provider. */
   const chainEntry =
-    registryOnlyProvider && chain.primary?.id === config.provider ? chain.primary : null;
+    activeEntry && (activeEntry.id === config.provider || !config.providerConfigured)
+      ? activeEntry
+      : null;
   const policy = chain.disabledAgents;
   const allAgentsDisabled = policy.includes("*");
   const providerConfigured = chainEntry
@@ -1006,8 +1009,11 @@ function runtimeStatus(config, env = {}) {
   return {
     ok: true,
     runtime: {
-      provider: config.provider,
-      providerLabel: chainEntry?.label || config.providerLabel,
+      provider: chainEntry?.id || config.provider,
+      providerLabel:
+        chainEntry?.id === config.provider
+          ? config.providerLabel
+          : chainEntry?.label || config.providerLabel,
       model: chainEntry?.model || config.model,
       providerConfigured,
       credentialSource: chainEntry?.credentials?.source || config.credentialSource,
@@ -1673,8 +1679,13 @@ async function executeBusinessAi(input, env) {
      token estimate counts against the rolling window until the real usage is
      known. A cached answer returns before admission because it makes no
      provider call and spends no tokens. */
+  /* Free chat work spends the same Groq allowance as agent work, so it passes
+     the same ledger gate. A paid chat stays on its one-shot approval path. */
+  const freeChatProvider =
+    purpose === "chat" && activeProvider?.id && isFreeAgentProvider(activeProvider.id);
+  const budgetedPurpose = purpose === "agent" || Boolean(freeChatProvider);
   const budgetStore =
-    purpose === "agent" && input?.business?.id && env?.DB ? new PlatformStore(env.DB) : null;
+    budgetedPurpose && input?.business?.id && env?.DB ? new PlatformStore(env.DB) : null;
   const agentOutputTokens = Math.min(
     Number(agent.config?.maxOutputTokens || AI_AGENT_LIMITS.maxOutputTokens),
     AI_AGENT_LIMITS.maxOutputTokens,
@@ -1694,8 +1705,8 @@ async function executeBusinessAi(input, env) {
     Number.isFinite(configuredCacheTtl) && configuredCacheTtl >= 0
       ? Math.min(configuredCacheTtl, AI_AGENT_LIMITS.maxCacheTtlSeconds)
       : AI_AGENT_LIMITS.cacheTtlSeconds;
-  if (purpose === "agent" && budgetStore) {
-    if (images.length === 0 && input?.useCache !== false && cacheTtlSeconds > 0) {
+  if (budgetedPurpose && budgetStore) {
+    if (purpose === "agent" && images.length === 0 && input?.useCache !== false && cacheTtlSeconds > 0) {
       cacheKey = await aiCacheKey({
         agentKey,
         provider: activeProvider?.id || "",

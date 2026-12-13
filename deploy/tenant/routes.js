@@ -447,8 +447,9 @@ async function handlePublicInvitation(request, store) {
     ok: true,
     invitation: {
       businessName: invitation.business_name,
-      contactName: invitation.contact_name,
+      contactName: invitation.contact_name || invitation.email.split("@")[0],
       email: invitation.email,
+      role: invitation.request_id ? "owner" : "member",
       expiresAt: invitation.expires_at,
     },
   });
@@ -474,7 +475,11 @@ async function handlePublicInvitationAccept(request, env, store) {
   if (!invitation) {
     throw new TenantError("INVITATION_INVALID", "This invitation is invalid, used or expired.", 404);
   }
-  if (!["onboarding", "active"].includes(invitation.business_status)) {
+  const isTeamInvitation = !invitation.request_id;
+  if (
+    !["onboarding", "active"].includes(invitation.business_status) ||
+    (isTeamInvitation && invitation.business_status !== "active")
+  ) {
     throw new TenantError("WORKSPACE_NOT_ACTIVE", "This workspace is not available for setup.", 409);
   }
 
@@ -506,7 +511,10 @@ async function handlePublicInvitationAccept(request, env, store) {
   const csrfToken = randomToken(32);
   const tokenHash = await sha256(sessionToken);
   try {
-    await store.acceptOnboardingInvitation({
+    const accept = isTeamInvitation
+      ? store.acceptTeamInvitation.bind(store)
+      : store.acceptOnboardingInvitation.bind(store);
+    await accept({
       invitation,
       userId,
       isNewUser,
@@ -514,7 +522,7 @@ async function handlePublicInvitationAccept(request, env, store) {
       displayName,
       passwordHash,
       membershipId: crypto.randomUUID(),
-      permissions: permissionsForRole("owner"),
+      permissions: permissionsForRole(isTeamInvitation ? "member" : "owner"),
       tokenHash,
       csrfToken,
       now: nowIso(),
@@ -1571,7 +1579,6 @@ async function handlePublicAutomationTrigger(request, env, store, options, trigg
     payloadHash: await sha256(JSON.stringify(body)),
     now,
   });
-  await store.markAutomationTriggerReceived({ id: trigger.id, businessId: trigger.business_id, now });
   if (!event) throw new TenantError("EVENT_NOT_RECORDED", "The incoming event could not be stored.", 500);
   await store.audit({
     actorUserId: null,
@@ -1585,13 +1592,22 @@ async function handlePublicAutomationTrigger(request, env, store, options, trigg
   if (event.payload_hash !== (await sha256(JSON.stringify(body)))) {
     throw new TenantError("IDEMPOTENCY_CONFLICT", "This idempotency key was used with another payload.", 409);
   }
-  if (event.workflow_run_id || event.status !== "received") {
+  /* A worker can die after claiming an event. A running event older than the
+     lease may be reclaimed; a fresh one stays a duplicate. */
+  const staleBefore = new Date(Date.parse(now) - 15 * 60 * 1000).toISOString();
+  const staleRunning =
+    !event.workflow_run_id &&
+    event.status === "running" &&
+    (!event.processed_at || event.processed_at < staleBefore);
+  if (event.workflow_run_id || (event.status !== "received" && !staleRunning)) {
     return json({ ok: true, duplicate: true, eventId: event.id, status: event.status }, 200);
   }
+  await store.markAutomationTriggerReceived({ id: trigger.id, businessId: trigger.business_id, now });
   const claimed = await store.claimTriggerEvent({
     id: event.id,
     businessId: trigger.business_id,
     now,
+    staleBefore,
   });
   if (!claimed) {
     return json({ ok: true, duplicate: true, eventId: event.id, status: "running" }, 200);
@@ -1829,38 +1845,49 @@ async function handleBusinessTeam(request, store, context) {
     if (existing) {
       throw new TenantError("ALREADY_MEMBER", "That person is already a member.", 409);
     }
+    /* A member is never attached by email alone. The recipient must present a
+       single-use link, so a pre-registered address cannot be claimed by the
+       owner's action. */
     const now = nowIso();
-    const memberId = crypto.randomUUID();
-    try {
-      await store.addMember({
-        membershipId: memberId,
-        businessId: membership.business_id,
-        userId: user.id,
-        role: "member",
-        permissions: permissionsForRole("member"),
-        now,
-      });
-    } catch {
-      throw new TenantError("ALREADY_MEMBER", "That person is already a member.", 409);
-    }
+    const invitationToken = randomToken(32);
+    const expiresAt = invitationExpiry();
+    await store.createTeamInvitation({
+      invitationId: crypto.randomUUID(),
+      tokenHash: await sha256(invitationToken),
+      email,
+      businessId: membership.business_id,
+      createdBy: context.user.id,
+      now,
+      expiresAt,
+    });
     await store.audit({
       actorUserId: context.user.id,
       businessId: membership.business_id,
-      action: "team.member_added",
+      action: "team.invitation_created",
       targetType: "user",
-      targetId: user.id,
-      metadata: { role: "member" },
+      targetId: user?.id || email,
+      metadata: { email, role: "member" },
       now,
     });
     await store.addActivity({
       businessId: membership.business_id,
       actorUserId: context.user.id,
       kind: "system",
-      detail: `${user.display_name} was added as a business member.`,
+      detail: `A team invitation was created for ${email}.`,
       now,
     });
-    const members = await store.listBusinessMembers(membership.business_id);
-    return json({ ok: true, members, added: user.id }, 201);
+    return json(
+      {
+        ok: true,
+        pending: true,
+        invitation: {
+          email,
+          url: `${new URL(request.url).origin}/os/#invite=${invitationToken}`,
+          expiresAt,
+        },
+      },
+      201,
+    );
   }
   return null;
 }

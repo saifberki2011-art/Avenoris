@@ -50,6 +50,10 @@ export async function ensureSchema(db) {
   /* A finished database does no work again. Keep the last real result for
      health, but report zero applied for this boot. */
   if (previous?.ready) return { ...previous.result, applied: 0 };
+  /* A failed migration is retried, but not on every request. */
+  if (previous?.nextRetryAt && previous.nextRetryAt > Date.now()) {
+    return { ...previous.result, applied: 0 };
+  }
 
   const existing = await db
     .prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'users'")
@@ -72,7 +76,9 @@ export async function ensureSchema(db) {
        transaction, or a failure between the drop and the rename could lose the
        only copy. D1 batch and the local adapter both roll back on error. */
     if (
-      migration.name === "0013_assistant_control_mode.sql" &&
+      ["0013_assistant_control_mode.sql", "0028_integration_revocation_status.sql"].includes(
+        migration.name,
+      ) &&
       typeof db.batch === "function" &&
       statements.length > 1
     ) {
@@ -117,8 +123,9 @@ export async function ensureSchema(db) {
   const result = { applied, adopted, pending };
   const attempts = (previous?.attempts || 0) + 1;
   schemaState.set(db, {
-    ready: pending.length === 0 || attempts >= 2,
+    ready: pending.length === 0,
     attempts,
+    nextRetryAt: pending.length ? Date.now() + 60_000 : 0,
     result,
   });
   return result;

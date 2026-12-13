@@ -550,8 +550,31 @@ const addMember = await request("/api/business/team", {
   csrf: csrfA,
   body: { email: "owner@tandartspraktijk.test" },
 });
-assert(addMember.response.status === 201, "owner can add an existing account as member");
-assert(addMember.payload.members.length === 2, "new member appears in the tenant team");
+assert(addMember.response.status === 201, "owner creates a team invitation for an existing account");
+assert(addMember.payload.pending === true, "the team invitation is pending until accepted");
+assert(addMember.payload.members === undefined, "email alone does not add a member");
+const pendingTeam = await request("/api/business/team", { cookie: cookieA });
+assert(pendingTeam.payload.members.length === 1, "an unaccepted invitation grants no membership");
+const prematureSwitch = await request("/api/auth/switch-business", {
+  method: "POST",
+  cookie: cookieC,
+  csrf: csrfC,
+  body: { businessId: businessA.id },
+});
+assert(prematureSwitch.response.status === 403, "a pre-registered account cannot enter without the invite token");
+const teamInviteToken = String(addMember.payload.invitation.url).split("/os/#invite=")[1] || "";
+assert(Boolean(teamInviteToken), "the owner receives a single-use team link");
+const acceptTeamInvite = await request("/api/public/invitation/accept", {
+  method: "POST",
+  body: { token: teamInviteToken, name: "Tandarts Owner", password },
+});
+assert(acceptTeamInvite.response.status === 201, "the invited account accepts the team link");
+assert(
+  acceptTeamInvite.payload.activeBusiness?.role === "member",
+  "the accepted team invitation creates a member role",
+);
+const memberCookie = cookieFor(acceptTeamInvite.setCookie);
+const memberCsrf = acceptTeamInvite.payload.csrfToken;
 const duplicateMember = await request("/api/business/team", {
   method: "POST",
   cookie: cookieA,
@@ -560,37 +583,37 @@ const duplicateMember = await request("/api/business/team", {
 });
 assert(duplicateMember.response.status === 409, "duplicate membership is rejected");
 
-const cMe = await request("/api/auth/me", { cookie: cookieC });
+const cMe = await request("/api/auth/me", { cookie: memberCookie });
 assert(cMe.payload.memberships.length === 1, "member belongs to the invited business");
 const cSwitchA = await request("/api/auth/switch-business", {
   method: "POST",
-  cookie: cookieC,
-  csrf: csrfC,
+  cookie: memberCookie,
+  csrf: memberCsrf,
   body: { businessId: businessA.id },
 });
 assert(cSwitchA.response.status === 200, "member can switch to an authorised business");
-const cTasks = await request("/api/business/tasks", { cookie: cookieC });
+const cTasks = await request("/api/business/tasks", { cookie: memberCookie });
 assert(cTasks.response.status === 200, "member can read permitted tasks");
-const cBotCity = await request("/api/business/bot-city", { cookie: cookieC });
+const cBotCity = await request("/api/business/bot-city", { cookie: memberCookie });
 assert(
   cBotCity.response.status === 200 &&
     cBotCity.payload.business.id === businessA.id &&
     cBotCity.payload.agents.length === 7,
   "member can read the tenant Bot City projection",
 );
-const cTeam = await request("/api/business/team", { cookie: cookieC });
+const cTeam = await request("/api/business/team", { cookie: memberCookie });
 assert(cTeam.response.status === 403, "member cannot read team administration");
 const cSettings = await request("/api/business/settings", {
   method: "PATCH",
-  cookie: cookieC,
-  csrf: csrfC,
+  cookie: memberCookie,
+  csrf: memberCsrf,
   body: { name: "Wrong", industry: "Other" },
 });
 assert(cSettings.response.status === 403, "member cannot change business settings");
 const cAi = await request("/api/business/ai/execute", {
   method: "POST",
-  cookie: cookieC,
-  csrf: csrfC,
+  cookie: memberCookie,
+  csrf: memberCsrf,
   body: { agentId: "research", prompt: "Draft a brief." },
 });
 assert(cAi.response.status === 403, "member cannot execute AI without the permission");
@@ -626,7 +649,7 @@ const crossMemory = await request(`/api/business/memory/${memoryId}`, {
   body: { title: "Stolen", content: "Cross-tenant write.", kind: "fact" },
 });
 assert(crossMemory.response.status === 404, "another tenant cannot update A's knowledge");
-const memberMemory = await request("/api/business/memory", { cookie: cookieC });
+const memberMemory = await request("/api/business/memory", { cookie: memberCookie });
 assert(
   memberMemory.response.status === 200 &&
     memberMemory.payload.entries.some((entry) => entry.id === memoryId),
@@ -634,8 +657,8 @@ assert(
 );
 const memberMemoryWrite = await request("/api/business/memory", {
   method: "POST",
-  cookie: cookieC,
-  csrf: csrfC,
+  cookie: memberCookie,
+  csrf: memberCsrf,
   body: { title: "Member entry", content: "Members cannot write.", kind: "fact" },
 });
 assert(memberMemoryWrite.response.status === 403, "a member cannot write tenant knowledge");

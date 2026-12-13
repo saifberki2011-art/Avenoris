@@ -150,6 +150,9 @@ ok(app.includes("Notification.requestPermission") && app.includes("pushManager.s
 ok(app.includes("/api/business/notifications/subscribe") && app.includes("/api/business/notifications/test"), "the subscription and test push use the backend");
 ok(app.includes("Add to Home Screen"), "iPhone installation is explained before enabling push");
 ok(app.includes("data-paid-approval"), "a blocked paid provider has an explicit approval control");
+ok(app.includes("pushSubscriptionUsesKey("), "an old VAPID subscription is replaced instead of reused");
+ok(app.includes("navigator.serviceWorker.ready"), "the enable flow waits for an active service worker");
+ok(app.includes("!iosNeedsInstall"), "an iPhone Safari tab cannot start a push subscription before installation");
 
 const pkg = JSON.parse(read("package.json"));
 ok(pkg.scripts["check:pwa"] === "bun deploy/check-pwa-city.mjs", "package exposes the installable-app check");

@@ -463,10 +463,12 @@ The owner wants to view the project locally. When asked to open it locally:
 
 ## Current production environment
 
-The existing production environment is `avenoris-j8aoy3.freebuff.site`. It is
-the owner's existing system and must not be replaced by another old preview.
-An older preview such as `avenoris-nxmlh0` is not automatically the correct
-production environment. Never change production without explicit permission.
+The existing production environment is `avenoris-nxmlh0.freebuff.site`
+(site `646e50d9-3d79-4794-82dc-11d51b3434e8`, production environment
+`73efc86d-4fc1-4dc5-863b-5dd8a2260402`). The Sites list and the same-origin
+health response identify it. `avenoris-j8aoy3.freebuff.site` is an older
+backend-only deployment and is not the production target. Never change
+production without explicit permission.
 
 ## Owner priorities, in order
 
@@ -1177,3 +1179,27 @@ is calendar-based.
 - Limitation: the real OAuth redirect and Sheets calls were not live-tested. The
   Google connection page says so and does not treat the mock app test as a real
   Google connection.
+
+## 2026-12-13 — Final notification audit and team-invitation consent
+
+- Branch `mission/mobile-notifications`. The audit fixed job attempt
+  double-counting, stuck customer execution status, schema readiness, stale
+  trigger leases, duplicate trigger receipt, private IPv6 push endpoints,
+  platform-owner notification ownership, VAPID renewal, service-worker
+  readiness, Gmail/Resend header injection, Pipedrive token leaks, calendar
+  time zones, Resend restricted keys, provider-key redaction and the shared
+  Groq organization allowance.
+- Team membership no longer attaches an account by email. The owner creates a
+  single-use invitation and the recipient accepts it, so a pre-registered email
+  cannot be claimed without the link. `POST /api/business/team` now returns a
+  pending invitation, never a membership.
+- `/api/ai/status` now reports the active provider chain when the legacy
+  `AI_PROVIDER` variable is absent, matching `/api/health` instead of claiming
+  that a working Groq deployment is unconfigured.
+- `bun run check` exited 0 with 2,173 counted assertions. The Noordside
+  acceptance simulation passed 227/227. The deploy bundle built at
+  `build/deploy/worker.js` and `bun run check:deploy` passed. A real browser at
+  390x844 showed no page overflow on overview, team, settings or notifications.
+- Not proven: a real phone receiving a push, live Google OAuth/Calendar, live
+  Resend delivery and live Pipedrive. Push transport tests remain mocked. No
+  production deploy was performed in this audit entry.

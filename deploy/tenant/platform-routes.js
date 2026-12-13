@@ -58,12 +58,15 @@ async function notifySecurityEvent({
   severity = "critical",
   now = nowIso(),
 }) {
-  const businessId =
-    context.session.active_business_id ||
-    (await platformOwnerBusinessId(platformStore).catch(() => null));
-  if (!businessId) return;
   const isPlatformOwner =
     (context.user.platformRole || context.user.platform_role) === "platform_owner";
+  /* A platform-owner event belongs to the owner desk even when the owner is
+     currently active in a customer workspace. A client tenant must never store
+     or show the platform owner's security event. */
+  const businessId = isPlatformOwner
+    ? await platformOwnerBusinessId(platformStore).catch(() => null)
+    : context.session.active_business_id;
+  if (!businessId) return;
   await notify({
     platformStore,
     env,

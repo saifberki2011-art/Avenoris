@@ -591,9 +591,10 @@ function showInvite(preview, token) {
   state.invitePreview = preview;
   $('#invite-form').hidden = false;
   $('#invite-error').hidden = true;
-  $('#invite-copy').textContent = `${preview.businessName} · ${preview.email}. Choose the account password to activate your isolated workspace.`;
+  $('#invite-copy').textContent = `${preview.businessName} · ${preview.email}. Enter your name and password. If this email already has an Avenoris account, use that account's existing password.`;
   $('#invite-name').value = preview.contactName || '';
-  document.title = 'Activate workspace · Avenoris';
+  $('#invite-submit').textContent = preview.role === 'member' ? 'Join workspace' : 'Activate workspace';
+  document.title = `${preview.role === 'member' ? 'Join workspace' : 'Activate workspace'} · Avenoris`;
   setTimeout(() => $('#invite-password')?.focus(), 80);
 }
 
@@ -3773,7 +3774,7 @@ function renderPushSettingsPanel() {
   const configured = Boolean(push?.configured && push?.vapidPublic);
   const permission = 'Notification' in window ? Notification.permission : 'unsupported';
   const blocked = permission === 'denied';
-  const canEnable = configured && supportedApi && !blocked;
+  const canEnable = configured && supportedApi && !blocked && !iosNeedsInstall;
   return `<section class="panel" id="notification-settings">
     <div class="panel-head"><h2>Phone notifications</h2><span class="panel-meta">Web Push · this device</span></div>
     <div class="panel-body">
@@ -3790,7 +3791,7 @@ function renderPushSettingsPanel() {
       ${!supportedApi ? notice('This browser cannot receive Web Push. Use a current Chrome, Edge or Safari on a compatible device. The in-app inbox still works.', 'warning') : ''}
       ${blocked ? notice('Notifications are blocked for this site. Open the browser site settings, allow notifications, then reload Avenoris.', 'warning') : ''}
       <div class="form-actions" style="margin-top:12px">
-        <button class="button primary" type="button" data-push-enable ${canEnable ? '' : 'disabled'}>${permission === 'granted' && active.length ? 'Refresh this device' : 'Enable phone notifications'}</button>
+        <button class="button primary" type="button" data-push-enable ${canEnable ? '' : 'disabled'}>${iosNeedsInstall ? 'Install the app first' : permission === 'granted' && active.length ? 'Refresh this device' : 'Enable phone notifications'}</button>
         <button class="button secondary" type="button" data-push-test ${active.length ? '' : 'disabled'}>Send test notification</button>
         ${active.length ? `<button class="button ghost" type="button" data-push-disable>Remove this device</button>` : ''}
       </div>
@@ -3837,6 +3838,28 @@ function refreshNotificationSurface() {
   if (['notifications', 'settings', 'workspace-settings'].includes(state.route)) renderPage();
 }
 
+/* A fresh install can have a registration that is not active yet. Wait for the
+   worker, but never leave the button hanging. */
+async function notificationRegistration() {
+  if (!('serviceWorker' in navigator)) return null;
+  const ready = navigator.serviceWorker.ready.catch(() => null);
+  const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 8000));
+  return Promise.race([ready, timeout]);
+}
+
+function pushSubscriptionUsesKey(subscription, publicKey) {
+  try {
+    const current = subscription?.options?.applicationServerKey;
+    if (!current) return false;
+    const actual = new Uint8Array(current);
+    const expected = urlBase64ToUint8Array(publicKey);
+    if (actual.length !== expected.length) return false;
+    return actual.every((value, index) => value === expected[index]);
+  } catch {
+    return false;
+  }
+}
+
 async function enablePushNotifications() {
   if (state.pushBusy) return;
   state.pushBusy = true;
@@ -3852,9 +3875,15 @@ async function enablePushNotifications() {
     /* Permission is requested only from this explicit click. */
     const permission = await Notification.requestPermission();
     if (permission !== 'granted') throw new Error('Notification permission was not granted. The in-app inbox keeps working.');
-    const registration = await navigator.serviceWorker.getRegistration();
+    const registration = await notificationRegistration();
     if (!registration) throw new Error('The Avenoris worker is not ready. Reload the app and try again.');
-    const existing = await registration.pushManager.getSubscription();
+    let existing = await registration.pushManager.getSubscription();
+    /* A VAPID rotation invalidates an old subscription. Replace it instead of
+       posting it again and waiting for the push service to reject it. */
+    if (existing && !pushSubscriptionUsesKey(existing, push.vapidPublic)) {
+      await existing.unsubscribe().catch(() => null);
+      existing = null;
+    }
     const subscription = existing || await registration.pushManager.subscribe({
       userVisibleOnly: true,
       applicationServerKey: urlBase64ToUint8Array(push.vapidPublic)
@@ -3945,9 +3974,10 @@ async function syncPushDevice({ force = false } = {}) {
   if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return;
   if (Notification.permission !== 'granted') return;
   try {
-    const registration = await navigator.serviceWorker.getRegistration();
+    const registration = await notificationRegistration();
     const subscription = await registration?.pushManager?.getSubscription?.();
     if (!subscription) return;
+    if (!pushSubscriptionUsesKey(subscription, push.vapidPublic)) return;
     await api('/api/business/notifications/subscribe', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
@@ -4436,13 +4466,14 @@ function renderTeamPage() {
   const members = unavailable ? [] : team.members || [];
   $('#view').innerHTML = `
     ${pageHead('Workspace / People', 'Team', 'People with access to this tenant. Roles and permissions are resolved by the backend session, never by the interface.', `<span class="head-meta">${unavailable ? 'restricted' : `${members.length} member${members.length === 1 ? '' : 's'}`}</span>`)}
-    ${owner ? `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Add an existing account</h2><span class="panel-meta">owner only</span></div><div class="panel-body">
+    ${owner ? `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Invite a team member</h2><span class="panel-meta">owner only</span></div><div class="panel-body">
       <form id="team-form" class="settings-form">
         <div class="form-row">
-          <div class="field"><label for="team-email">Account email</label><input id="team-email" type="email" autocomplete="email" placeholder="member@company.com" required></div>
-          <div class="field" style="align-self:end"><button class="button primary" type="submit">Add member</button></div>
+          <div class="field"><label for="team-email">Email</label><input id="team-email" type="email" autocomplete="email" placeholder="member@company.com" required></div>
+          <div class="field" style="align-self:end"><button class="button primary" type="submit">Create invitation</button></div>
         </div>
-        <p class="section-note">The account must already exist. The backend has no invitation or consent flow.</p>
+        <p class="section-note">A single-use link is created for this address. No access is granted until the recipient accepts it.</p>
+        <div id="team-invite-result"></div>
       </form>
     </div></section>` : ''}
     <section class="panel"><div class="panel-head"><h2>Members</h2><span class="panel-meta">tenant scoped</span></div>
@@ -6211,10 +6242,15 @@ async function submitTeam(form) {
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
-    await api('/api/business/team', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken }, body: JSON.stringify({ email }) });
-    toast('Member added.');
-    await loadWorkspace();
-  } catch (error) { toast(error.message); button.disabled = false; }
+    const result = await api('/api/business/team', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken }, body: JSON.stringify({ email }) });
+    const url = result.invitation?.url || '';
+    $('#team-invite-result').innerHTML = url
+      ? `<div class="notice" style="margin-top:12px"><p>Send this single-use link to ${esc(email)}:</p><code style="display:block;overflow-wrap:anywhere;margin:8px 0">${esc(url)}</code><button class="button small secondary" type="button" data-copy-invite="${esc(url)}">Copy link</button></div>`
+      : '';
+    toast('Invitation created. Send the link to the member.');
+    button.textContent = 'Create another';
+  } catch (error) { toast(error.message); }
+  button.disabled = false;
 }
 
 async function submitSettings(form) {

@@ -445,6 +445,41 @@ const monthlyBlocked = await admitAgentRequest({
 assert(monthlyBlocked.allowed === false, "a monthly token cap is enforced");
 assert(monthlyBlocked.code === "AI_BUDGET_EXHAUSTED", "the monthly block is reported as exhausted");
 
+/* Groq applies one allowance to the whole organization. A second workspace
+   must not get its own copy of the same free bucket. */
+const shared = seedBusiness(directDb, "shared");
+const globalRow = await directStore.first(
+  `SELECT COALESCE(SUM(COALESCE(actual_tokens, estimated_tokens)), 0) AS tokens
+     FROM ai_budget_ledger
+    WHERE provider = 'groq' AND created_at >= ?`,
+  new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+);
+const globalCap = Math.floor(GROQ_FREE_PLAN.tokensPerDay * 0.7);
+const fill = Math.max(0, globalCap - Number(globalRow?.tokens || 0) - 100);
+await directDb
+  .prepare(
+    `INSERT INTO ai_budget_ledger
+       (id, business_id, agent_key, provider, model, estimated_tokens, actual_tokens,
+        token_source, status, created_at, settled_at)
+     VALUES ('shared-fill-row', ?, 'sales', 'groq', 'openai/gpt-oss-20b', 0, ?, 'provider',
+             'completed', ?, ?)`,
+  )
+  .bind(a.businessId, fill, new Date().toISOString(), new Date().toISOString())
+  .run();
+const sharedBlocked = await admitAgentRequest({
+  platformStore: directStore,
+  businessId: shared.businessId,
+  agentKey: "research",
+  provider: "groq",
+  model: "openai/gpt-oss-20b",
+  estimatedTokens: 500,
+  now: new Date(),
+});
+assert(
+  sharedBlocked.allowed === false && sharedBlocked.code === "AI_BUDGET_EXHAUSTED",
+  "a second workspace cannot spend the shared Groq allowance twice",
+);
+
 /* Validation. */
 let rejected = false;
 try {

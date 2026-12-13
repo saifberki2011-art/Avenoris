@@ -263,7 +263,8 @@ export async function runDueJobs({
       summary.completed += 1;
     } catch (error) {
       const message = String(error?.message || "Job failed.").slice(0, 300);
-      const attempts = Number(job.attempts || 0) + 1;
+      /* claimDueJob already incremented attempts before this handler ran. */
+      const attempts = Number(job.attempts || 1);
       const maxAttempts = Number(job.max_attempts || 3);
       const retry = attempts < maxAttempts;
       await platformStore.failJob({

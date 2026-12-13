@@ -5,7 +5,7 @@
    scope includes the read scope. A missing scope returns a clear error and the
    automation fails; nothing is silently skipped. */
 
-import { getAccessToken, IntegrationError } from "./integrations.js";
+import { businessTimeZone, getAccessToken, IntegrationError } from "./integrations.js";
 
 const TIMEOUT_MS = 15000;
 
@@ -184,7 +184,7 @@ export async function calendarRead({ platformStore, env, businessId, date = new 
     businessId,
     providers: ["google_calendar_read", "google_calendar"],
   });
-  const timeZone = env.CALENDAR_TIMEZONE || "Europe/Amsterdam";
+  const timeZone = await businessTimeZone({ platformStore, businessId, env });
   const day = localDay(date, timeZone);
   const events = await googleJson(
     `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(

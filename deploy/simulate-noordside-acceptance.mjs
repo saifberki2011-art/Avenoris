@@ -1964,7 +1964,26 @@ async function main() {
     session: customer.session,
     body: { email: other.email },
   });
-  check(addMember.status === 201, "the workspace owner adds a second member to the same business");
+  check(
+    addMember.status === 201 && addMember.payload.pending === true,
+    "the workspace owner creates a consent-based invitation for the second member",
+  );
+  const sharedInvite = String(addMember.payload.invitation?.url || "").split("/os/#invite=")[1] || "";
+  const prematureSwitch = await request("/api/auth/switch-business", {
+    method: "POST",
+    session: other.session,
+    body: { businessId: customer.businessId },
+  });
+  check(prematureSwitch.status === 403, "an unaccepted team invitation grants no access");
+  const acceptedTeam = await request("/api/public/invitation/accept", {
+    method: "POST",
+    body: { token: sharedInvite, name: "Mila Jansen", password: customerPassword },
+  });
+  check(
+    acceptedTeam.status === 201 && acceptedTeam.payload.activeBusiness?.role === "member",
+    "the second member accepts the link and joins as a member",
+  );
+  other.session = sessionFrom(acceptedTeam);
   const memberSwitch = await request("/api/auth/switch-business", {
     method: "POST",
     session: other.session,

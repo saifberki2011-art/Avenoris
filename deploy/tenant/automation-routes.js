@@ -23,6 +23,7 @@ import {
   markAllNotificationsRead,
   markNotificationRead,
   notify,
+  platformOwnerBusinessId,
   pushOverview,
   removePushSubscription,
   saveNotificationPreferences,
@@ -195,15 +196,21 @@ export async function handleAutomationRequest(request, env, { store, context, op
 
     /* Notifications are per person, not per owner. A customer has the same
        inbox, preferences and device controls as the platform owner. Tenant and
-       audience scoping is inside each function. */
+       audience scoping is inside each function. The platform owner's inbox and
+       devices always live in the owner desk, so a client workspace is never the
+       recipient of a platform event. */
     if (path === "/api/business/notifications" || path.startsWith("/api/business/notifications/")) {
+      const notificationBusinessId =
+        platformRole === "platform_owner"
+          ? (await platformOwnerBusinessId(platformStore).catch(() => null)) || businessId
+          : businessId;
       if (path === "/api/business/notifications" && method === "GET") {
         return json({
           ok: true,
           ...(await pushOverview({
             platformStore,
             env,
-            businessId,
+            businessId: notificationBusinessId,
             userId,
             platformRole,
             publicOrigin: env.APP_ORIGIN,
@@ -215,7 +222,7 @@ export async function handleAutomationRequest(request, env, { store, context, op
         return json(
           await markAllNotificationsRead({
             platformStore,
-            businessId,
+            businessId: notificationBusinessId,
             userId,
             platformRole,
             now: nowIso(),
@@ -229,7 +236,7 @@ export async function handleAutomationRequest(request, env, { store, context, op
         return json(
           await markNotificationRead({
             platformStore,
-            businessId,
+            businessId: notificationBusinessId,
             userId,
             platformRole,
             notificationId: notificationReadMatch[1],
@@ -243,7 +250,7 @@ export async function handleAutomationRequest(request, env, { store, context, op
         const body = await readJson(request, 16 * 1024);
         const saved = await savePushSubscription({
           platformStore,
-          businessId,
+          businessId: notificationBusinessId,
           userId,
           subscription: body.subscription || body,
           userAgent: request.headers.get("user-agent") || "",
@@ -259,7 +266,7 @@ export async function handleAutomationRequest(request, env, { store, context, op
           ok: true,
           ...(await removePushSubscription({
             platformStore,
-            businessId,
+            businessId: notificationBusinessId,
             userId,
             endpoint: body.endpoint,
           })),
@@ -273,7 +280,7 @@ export async function handleAutomationRequest(request, env, { store, context, op
           ok: true,
           ...(await saveNotificationPreferences({
             platformStore,
-            businessId,
+            businessId: notificationBusinessId,
             userId,
             categories: body.categories,
             now: nowIso(),
@@ -286,7 +293,7 @@ export async function handleAutomationRequest(request, env, { store, context, op
         const result = await notify({
           platformStore,
           env,
-          businessId,
+          businessId: notificationBusinessId,
           category: "test_notification",
           dedupeKey: `test:${userId}:${Date.now()}`,
           title: "Avenoris — Test notification",

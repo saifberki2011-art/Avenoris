@@ -476,7 +476,17 @@ export async function saveNotificationPreferences({
 
 function isPrivateHost(hostname) {
   const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host === "::1") return true;
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::" ||
+    host === "::1" ||
+    /* IPv4-mapped IPv6 literal can hide a loopback or private IPv4 address. */
+    host.startsWith("::ffff:")
+  ) {
+    return true;
+  }
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (ipv4) {
     const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];

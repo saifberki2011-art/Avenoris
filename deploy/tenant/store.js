@@ -1228,15 +1228,19 @@ export class TenantStore {
     );
   }
 
-  async claimTriggerEvent({ id, businessId, now }) {
+  async claimTriggerEvent({ id, businessId, now, staleBefore = "" }) {
     const result = await this.run(
       `UPDATE automation_trigger_events
           SET status = 'running', processed_at = ?
-        WHERE id = ? AND business_id = ? AND status = 'received'
-          AND workflow_run_id IS NULL`,
+        WHERE id = ? AND business_id = ? AND workflow_run_id IS NULL
+          AND (
+            status = 'received'
+            OR (status = 'running' AND processed_at IS NOT NULL AND processed_at < ?)
+          )`,
       now,
       id,
       businessId,
+      staleBefore,
     );
     return Number(result?.meta?.changes ?? result?.changes ?? 0) > 0;
   }
@@ -2330,6 +2334,103 @@ export class TenantStore {
       metadata: { reason: reviewNote || null },
       now,
     });
+  }
+
+  async createTeamInvitation({
+    invitationId,
+    tokenHash,
+    email,
+    businessId,
+    createdBy,
+    now,
+    expiresAt,
+  }) {
+    await this.run(
+      `INSERT INTO invitations
+        (id, token_hash, email, business_id, request_id, created_by, created_at, expires_at)
+       VALUES (?, ?, ?, ?, NULL, ?, ?, ?)`,
+      invitationId,
+      tokenHash,
+      email,
+      businessId,
+      createdBy,
+      now,
+      expiresAt,
+    );
+  }
+
+  async acceptTeamInvitation({
+    invitation,
+    userId,
+    isNewUser,
+    email,
+    displayName,
+    passwordHash,
+    membershipId,
+    permissions,
+    tokenHash,
+    csrfToken,
+    now,
+    expiresAt,
+  }) {
+    const statements = [];
+    if (isNewUser) {
+      statements.push(
+        this.stmt(
+          `INSERT INTO users
+            (id, email, display_name, password_hash, platform_role, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'user', 'active', ?, ?)`,
+          userId,
+          email,
+          displayName,
+          passwordHash,
+          now,
+          now,
+        ),
+      );
+    }
+    statements.push(
+      this.stmt(
+        `INSERT INTO business_memberships
+          (id, business_id, user_id, role, permissions_json, status, created_at)
+         VALUES (?, ?, ?, 'member', ?, 'active', ?)`,
+        membershipId,
+        invitation.business_id,
+        userId,
+        JSON.stringify(permissions),
+        now,
+      ),
+      this.stmt(
+        "UPDATE invitations SET accepted_at = ?, accepted_user_id = ? WHERE id = ? AND accepted_at IS NULL",
+        now,
+        userId,
+        invitation.id,
+      ),
+      this.stmt(
+        `INSERT INTO sessions
+          (token_hash, user_id, active_business_id, csrf_token, created_at, expires_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        tokenHash,
+        userId,
+        invitation.business_id,
+        csrfToken,
+        now,
+        expiresAt,
+        now,
+      ),
+      this.stmt(
+        `INSERT INTO audit_log
+          (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+         VALUES (?, ?, ?, 'team.invitation_accepted', 'business', ?, ?, ?)`,
+        crypto.randomUUID(),
+        userId,
+        invitation.business_id,
+        invitation.business_id,
+        JSON.stringify({ invitationId: invitation.id, role: "member" }),
+        now,
+      ),
+    );
+    return this.batch(statements);
   }
 
   async getInvitationByTokenHash(tokenHash, now) {

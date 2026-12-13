@@ -900,11 +900,21 @@ async function checkCredentialsHealth({ env, provider, credentials }) {
     const result = await fetchJson("https://api.resend.com/domains", {
       headers: { authorization: `Bearer ${credentials.apiKey}` },
     });
+    /* A sending-only key cannot list domains. Resend answers 401 with
+       `restricted_api_key`; that still proves the key is valid for sending. */
+    const restrictedSendingKey =
+      result.status === 401 &&
+      (result.data?.name === "restricted_api_key" ||
+        /restricted[_ ]api[_ ]key/i.test(String(result.data?.message || "")));
     return {
-      verified: result.ok,
+      verified: result.ok || restrictedSendingKey,
       checkedAt: now,
       status: result.status,
-      note: result.ok ? "Resend key accepted." : `Resend returned HTTP ${result.status}.`,
+      note: result.ok
+        ? "Resend key accepted."
+        : restrictedSendingKey
+          ? "Resend accepted the sending key. Domain listing needs a key with Full access."
+          : `Resend returned HTTP ${result.status}.`,
     };
   }
   if (provider === "whatsapp_cloud") {
@@ -933,9 +943,9 @@ async function checkCredentialsHealth({ env, provider, credentials }) {
     };
   }
   if (provider === "pipedrive") {
-    const result = await fetchJson(
-      `https://api.pipedrive.com/v1/users/me?api_token=${encodeURIComponent(credentials.apiToken)}`,
-    );
+    const result = await fetchJson("https://api.pipedrive.com/v1/users/me", {
+      headers: { "x-api-token": credentials.apiToken },
+    });
     return {
       verified: result.ok,
       checkedAt: now,
@@ -1422,6 +1432,20 @@ async function credentialsFor({ platformStore, env, businessId, provider }) {
   return openJson(env, row.credentials_enc);
 }
 
+/* A newline in a MIME header lets a model output add a hidden recipient. Reject
+   it; never try to repair it. */
+function emailHeader(value, label, max = 200) {
+  const raw = String(value || "");
+  if (/[\r\n\u0000]/.test(raw)) {
+    throw new IntegrationError(
+      "EMAIL_HEADER_INVALID",
+      `${label} cannot contain a line break.`,
+      400,
+    );
+  }
+  return raw.trim().slice(0, max);
+}
+
 export async function sendEmail({
   platformStore,
   env,
@@ -1438,6 +1462,8 @@ export async function sendEmail({
   if (!subject || !text) {
     throw new IntegrationError("EMAIL_CONTENT_REQUIRED", "A subject and body are required.", 400);
   }
+  const recipient = emailHeader(to, "Recipient", 320);
+  const subjectHeader = emailHeader(subject, "Subject", 200);
   const resend = await platformStore.getIntegration(businessId, "email_resend");
   if (resend?.credentials_enc) {
     const credentials = await openJson(env, resend.credentials_enc);
@@ -1448,26 +1474,31 @@ export async function sendEmail({
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        from: from || credentials.fromAddress,
-        to: [to],
-        subject: String(subject).slice(0, 200),
+        from: emailHeader(from || credentials.fromAddress, "Sender", 320),
+        to: [recipient],
+        subject: subjectHeader,
         text: String(text).slice(0, 20000),
         ...(html ? { html: String(html).slice(0, 40000) } : {}),
       }),
     });
     if (!result.ok) {
+      const code =
+        result.status === 401 || result.status === 403
+          ? "EMAIL_INTEGRATION_REJECTED"
+          : "EMAIL_PROVIDER_REJECTED";
       throw new IntegrationError(
-        "EMAIL_PROVIDER_REJECTED",
+        code,
         `The email provider returned HTTP ${result.status}.`,
         502,
+        { status: result.status },
       );
     }
     return { provider: "email_resend", id: result.data?.id || null, status: "sent" };
   }
   const token = await getAccessToken({ platformStore, env, businessId, provider: "google_gmail" });
   const raw = [
-    `To: ${to}`,
-    `Subject: ${subject}`,
+    `To: ${recipient}`,
+    `Subject: ${subjectHeader}`,
     "MIME-Version: 1.0",
     "Content-Type: text/plain; charset=UTF-8",
     "",
@@ -1480,13 +1511,42 @@ export async function sendEmail({
     body: JSON.stringify({ raw: encoded }),
   });
   if (!result.ok) {
+    const code =
+      result.status === 401 || result.status === 403
+        ? "EMAIL_INTEGRATION_REJECTED"
+        : "EMAIL_PROVIDER_REJECTED";
     throw new IntegrationError(
-      "EMAIL_PROVIDER_REJECTED",
+      code,
       `Gmail returned HTTP ${result.status}.`,
       502,
+      { status: result.status },
     );
   }
   return { provider: "google_gmail", id: result.data?.id || null, status: "sent" };
+}
+
+/* The business profile is the tenant's own time zone. A deployment default is
+   only a fallback, so a customer in another country gets the correct day. */
+export async function businessTimeZone({ platformStore, businessId, env }) {
+  const row = await platformStore
+    .first("SELECT profile_json FROM businesses WHERE id = ?", businessId)
+    .catch(() => null);
+  let profile = {};
+  try {
+    profile = JSON.parse(row?.profile_json || "{}") || {};
+  } catch {
+    profile = {};
+  }
+  const candidate = String(profile.timezone || "").trim();
+  if (candidate) {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+      return candidate;
+    } catch {
+      /* An invalid stored zone falls through to the deployment default. */
+    }
+  }
+  return env.CALENDAR_TIMEZONE || "Europe/Amsterdam";
 }
 
 export async function createCalendarEvent({
@@ -1497,8 +1557,9 @@ export async function createCalendarEvent({
   start,
   end,
   description,
-  timezone = "UTC",
+  timezone = null,
 }) {
+  const zone = timezone || (await businessTimeZone({ platformStore, businessId, env }));
   if (!summary || !start || !end) {
     throw new IntegrationError(
       "EVENT_FIELDS_REQUIRED",
@@ -1515,8 +1576,8 @@ export async function createCalendarEvent({
       body: JSON.stringify({
         summary: String(summary).slice(0, 200),
         description: description ? String(description).slice(0, 2000) : undefined,
-        start: { dateTime: start, timeZone: timezone },
-        end: { dateTime: end, timeZone: timezone },
+        start: { dateTime: start, timeZone: zone },
+        end: { dateTime: end, timeZone: zone },
       }),
     },
   );
@@ -1581,14 +1642,14 @@ export async function upsertCrmContact({
     );
   }
   const credentials = await openJson(env, pipedrive.credentials_enc);
-  const result = await fetchJson(
-    `https://api.pipedrive.com/v1/persons?api_token=${encodeURIComponent(credentials.apiToken)}`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: `${firstName || ""} ${lastName || ""}`.trim() || email, email: [{ value: email, primary: true }] }),
+  const result = await fetchJson("https://api.pipedrive.com/v1/persons", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-token": credentials.apiToken,
     },
-  );
+      body: JSON.stringify({ name: `${firstName || ""} ${lastName || ""}`.trim() || email, email: [{ value: email, primary: true }] }),
+  });
   if (!result.ok) {
     throw new IntegrationError(
       "CRM_PROVIDER_REJECTED",

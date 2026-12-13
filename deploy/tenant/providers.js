@@ -1278,6 +1278,9 @@ async function providerErrorDetail(response) {
   return String(message)
     .replace(/\s+/g, " ")
     .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, "[redacted]")
+    .replace(/\b(gsk_[A-Za-z0-9_-]{8,})\b/g, "[redacted]")
+    .replace(/\b(re_[A-Za-z0-9_-]{8,})\b/g, "[redacted]")
+    .replace(/\b(AIza[0-9A-Za-z_-]{8,})\b/g, "[redacted]")
     .replace(/\b(Bearer)\s+[A-Za-z0-9._-]{8,}/gi, "$1 [redacted]")
     .trim()
     .slice(0, 300);
@@ -1289,6 +1292,9 @@ function unreachableDetail(error) {
   return String(error?.message || error || "")
     .replace(/\s+/g, " ")
     .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, "[redacted]")
+    .replace(/\b(gsk_[A-Za-z0-9_-]{8,})\b/g, "[redacted]")
+    .replace(/\b(re_[A-Za-z0-9_-]{8,})\b/g, "[redacted]")
+    .replace(/\b(AIza[0-9A-Za-z_-]{8,})\b/g, "[redacted]")
     .replace(/\b(Bearer)\s+[A-Za-z0-9._-]{8,}/gi, "$1 [redacted]")
     .trim()
     .slice(0, 200);
