@@ -25,7 +25,7 @@ for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_busines
     readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"),
   );
 }
-const env = { DB: db, APP_ORIGIN: origin };
+const env = { DB: db, APP_ORIGIN: origin, ALLOW_ACCOUNT_ONLY_REGISTRATION: "true" };
 let cookie = "";
 
 async function request(path, init = {}) {

@@ -20,7 +20,7 @@ for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_busines
 d1.exec("PRAGMA foreign_keys = ON");
 
 const appOrigin = "https://avenoris.test";
-const env = { DB: d1, APP_ORIGIN: appOrigin };
+const env = { DB: d1, APP_ORIGIN: appOrigin, ALLOW_ACCOUNT_ONLY_REGISTRATION: "true" };
 const password = "Avenoris-Onboarding-Passphrase-2026!";
 let sequence = 0;
 let passed = 0;

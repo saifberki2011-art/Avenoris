@@ -73,6 +73,7 @@ const env = {
   INTEGRATION_ENCRYPTION_KEY: "customer-foundation-test-key-32-bytes",
   N8N_BASE_URL: "https://n8n.test",
   N8N_API_KEY: "test-n8n-key",
+  ALLOW_ACCOUNT_ONLY_REGISTRATION: "true",
 };
 
 let cookie = "";

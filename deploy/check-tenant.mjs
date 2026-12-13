@@ -23,6 +23,8 @@ const env = {
   APP_ORIGIN: appOrigin,
   CLOUDFLARE_ACCOUNT_ID: "fake-account",
   CLOUDFLARE_AI_TOKEN: "fake-provider-token",
+  // The local harness opts in to direct account creation; production does not.
+  ALLOW_ACCOUNT_ONLY_REGISTRATION: "true",
   // Tests explicitly opt in, like an owner who clears the policy.
   AI_DISABLED_AGENTS: "",
 };
@@ -422,6 +424,16 @@ assert(reactivate.response.status === 200, "platform owner can reactivate a busi
 const activeBAgain = await request("/api/business/overview", { cookie: cookieB });
 assert(activeBAgain.response.status === 200, "reactivated business access returns");
 
+const closedRegistration = await request("/api/auth/register", {
+  method: "POST",
+  requestEnv: { ...env, ALLOW_ACCOUNT_ONLY_REGISTRATION: undefined },
+  body: { email: "closed@tandartspraktijk.test", password, name: "Closed Account" },
+});
+assert(closedRegistration.response.status === 403, "public registration is closed without the local flag");
+assert(
+  closedRegistration.payload.error.code === "REGISTRATION_CLOSED",
+  "closed registration names its reason",
+);
 const accountOnly = await request("/api/auth/register", {
   method: "POST",
   body: {

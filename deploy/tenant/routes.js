@@ -237,6 +237,16 @@ async function issueSession({ store, userId, activeBusinessId }) {
 async function handleRegister(request, env, store) {
   if (request.method !== "POST") return null;
   rateLimit(request, "register", 10);
+  /* Production accounts are created by the private owner setup or by accepting
+     a single-use invitation. Open registration would let an attacker claim an
+     invited email before the real recipient. The local harness opts in. */
+  if (env.ALLOW_ACCOUNT_ONLY_REGISTRATION !== "true") {
+    throw new TenantError(
+      "REGISTRATION_CLOSED",
+      "Accounts are created by invitation. Use the invitation link or the private owner setup.",
+      403,
+    );
+  }
   const body = await readJson(request);
   const email = normalizeEmail(body.email);
   const password = typeof body.password === "string" ? body.password : "";

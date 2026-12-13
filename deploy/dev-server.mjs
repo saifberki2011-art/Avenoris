@@ -59,6 +59,9 @@ const env = {
   INTEGRATION_ENCRYPTION_KEY: "avenoris-local-development-integration-key",
   // Local-only one-time owner setup token. A deployment sets its own secret.
   SETUP_TOKEN: process.env.SETUP_TOKEN || null,
+  // Local convenience only. The deployed Worker leaves this unset and accepts
+  // accounts only through a single-use invitation or the owner setup.
+  ALLOW_ACCOUNT_ONLY_REGISTRATION: "true",
   // Optional exact origins for a browser panel that runs on another host.
   CORS_ALLOWED_ORIGINS: process.env.CORS_ALLOWED_ORIGINS || null,
   // Provider credentials are deliberately absent. The AI runtime reports
