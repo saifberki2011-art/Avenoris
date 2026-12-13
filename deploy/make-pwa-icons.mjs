@@ -80,11 +80,12 @@ function inside(polygon, x, y) {
 }
 
 /* 3x3 supersampling gives a clean edge at every size, including the 32 px
-   favicon, without an image library. */
-function render(size, glyphScale) {
+   favicon, without an image library. Full-bleed means the background reaches
+   every edge: Android and iOS apply their own mask, so a transparent corner
+   would show as a black notch. */
+function render(size, glyphScale, { fullBleed = false, radius = 0.2 } = {}) {
   const pixels = Buffer.alloc(size * size * 4);
   const samples = 3;
-  const radius = 0.2;
   const dot = { x: 0.5, y: 0.812, r: 0.036 };
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
@@ -97,19 +98,22 @@ function render(size, glyphScale) {
           const u = (x + (sx + 0.5) / samples) / size;
           const v = (y + (sy + 0.5) / samples) / size;
           const inset = 0.004;
-          const cx = Math.min(Math.max(u, radius + inset), 1 - radius - inset);
-          const cy = Math.min(Math.max(v, radius + inset), 1 - radius - inset);
-          const inRounded =
-            Math.hypot(u - cx, v - cy) <= radius - inset &&
-            u >= inset &&
-            u <= 1 - inset &&
-            v >= inset &&
-            v <= 1 - inset;
-          if (!inRounded) continue;
+          let inShape = true;
+          if (!fullBleed) {
+            const cx = Math.min(Math.max(u, radius + inset), 1 - radius - inset);
+            const cy = Math.min(Math.max(v, radius + inset), 1 - radius - inset);
+            inShape =
+              Math.hypot(u - cx, v - cy) <= radius - inset &&
+              u >= inset &&
+              u <= 1 - inset &&
+              v >= inset &&
+              v <= 1 - inset;
+          }
+          if (!inShape) continue;
           bgHits += 1;
-          const edge =
-            u < 0.012 || u > 0.988 || v < 0.012 || v > 0.988 ||
-            Math.hypot(u - cx, v - cy) > radius - 0.016;
+          const edge = fullBleed
+            ? u < 0.004 || u > 0.996 || v < 0.004 || v > 0.996
+            : u < 0.012 || u > 0.988 || v < 0.012 || v > 0.988;
           if (edge) edgeHits += 1;
           const gu = (u - 0.5) / glyphScale + 0.5;
           const gv = (v - 0.5) / glyphScale + 0.5;
@@ -148,15 +152,16 @@ function render(size, glyphScale) {
 }
 
 const outputs = [
-  ["icon-192.png", 192, 0.78],
-  ["icon-512.png", 512, 0.78],
-  ["icon-maskable-512.png", 512, 0.6],
-  ["apple-touch-icon.png", 180, 0.76],
-  ["favicon-32.png", 32, 0.84],
+  ["icon-192.png", 192, 0.78, { fullBleed: true }],
+  ["icon-512.png", 512, 0.78, { fullBleed: true }],
+  ["icon-maskable-192.png", 192, 0.9, { fullBleed: true, radius: 0 }],
+  ["icon-maskable-512.png", 512, 0.9, { fullBleed: true, radius: 0 }],
+  ["apple-touch-icon.png", 180, 0.76, { fullBleed: true, radius: 0 }],
+  ["favicon-32.png", 32, 0.84, { fullBleed: true, radius: 0 }],
 ];
 
-for (const [name, size, scale] of outputs) {
-  const png = render(size, scale);
+for (const [name, size, scale, options] of outputs) {
+  const png = render(size, scale, options);
   writeFileSync(join(outDir, name), png);
   console.log(`${name} ${size}x${size} ${(png.length / 1024).toFixed(1)} KiB`);
 }

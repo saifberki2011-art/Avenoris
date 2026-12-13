@@ -813,8 +813,9 @@ function sourcesFor(candidate, website, supplied = false) {
   return sources;
 }
 
-function notificationBody(lead) {
-  return `${lead.name} · ${lead.industryLabel} in ${lead.location || "location unknown"}. Why: ${short(lead.whySelected, 150)} Fit: ${(lead.suggestedServices || []).slice(0, 2).join(", ")}.`;
+function notificationBody() {
+  /* No business name, contact detail or selection reason on a lock screen. */
+  return "A qualified potential customer is stored. Open Avenoris to review the evidence before any contact.";
 }
 
 async function recordLeadEvent(platformStore, { businessId, leadId, kind, detail, userId = null, metadata = {}, now }) {
@@ -1569,8 +1570,8 @@ export async function researchLeads({
         businessId,
         category: "lead_found",
         dedupeKey: `lead:${stored.lead.id}`,
-        title: `New potential customer: ${stored.lead.name}`.slice(0, 120),
-        body: notificationBody(stored.lead),
+        title: "Avenoris — New potential customer",
+        body: notificationBody(),
         url: `/os/#leads/${stored.lead.id}`,
         severity: "info",
       }).catch((error) => ({
@@ -1717,7 +1718,7 @@ export async function researchLeads({
       category: "agent_blocked",
       dedupeKey: `lead-research:${runId}`,
       title: "Avenoris — Research needs attention",
-      body: `The Research agent could not complete ${parsed.industryLabel} in ${parsed.location}: ${short(failure.message, 180)}`,
+      body: "The Research agent could not finish this request. Open Avenoris to inspect it.",
       url: "/os/#leads",
       severity: "warning",
     }).catch(() => null);
@@ -1889,8 +1890,8 @@ export async function researchSuppliedWebsite({
       businessId,
       category: "lead_found",
       dedupeKey: `lead:${stored.lead.id}`,
-      title: `New potential customer: ${stored.lead.name}`.slice(0, 120),
-      body: notificationBody(stored.lead),
+      title: "Avenoris — New potential customer",
+      body: notificationBody(),
       url: `/os/#leads/${stored.lead.id}`,
       severity: "info",
     }).catch((error) => ({

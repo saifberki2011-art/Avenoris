@@ -70,6 +70,7 @@ import {
 } from "./automation-routes.js";
 import { handleLeadRequest } from "./lead-routes.js";
 import { handleProposalRequest } from "./proposal-routes.js";
+import { notify, notifyPlatform } from "./push.js";
 
 const authRateBuckets = new Map();
 const RATE_WINDOW_MS = 15 * 60 * 1000;
@@ -416,6 +417,16 @@ async function handlePublicWorkspaceRequest(request, env, store) {
     metadata: { businessName, email, businessType },
     now: nowIso(),
   });
+  await notifyPlatform({
+    platformStore: new PlatformStore(env.DB),
+    env,
+    category: "customer_request",
+    dedupeKey: `workspace-request:${id}`,
+    title: "Avenoris — New customer request",
+    body: "A business asked for a workspace. Open the Agency Center to review it.",
+    url: "/os/#platform",
+    severity: "warning",
+  }).catch(() => null);
   return json({ ok: true, request: { id, status: "pending" } }, 201);
 }
 
@@ -1189,6 +1200,41 @@ function automationTriggerView(trigger, env) {
   };
 }
 
+/* Direct workflow activation and pause are explicit owner decisions. They must
+   create the same customer + platform audit trail as a proposal action. A
+   notification failure is caught here and never changes the workflow result. */
+async function notifyWorkflowLifecycle({ env, businessId, workflow, category, title, body, now }) {
+  if (!env?.DB) return;
+  const platformStore = new PlatformStore(env.DB);
+  const dedupeKey = `workflow:${workflow.id}:${category}:${workflow.version}:${now}`;
+  await notify({
+    platformStore,
+    env,
+    businessId,
+    category,
+    dedupeKey,
+    title,
+    body,
+    url: "/os/#workflows",
+    severity: category === "workflow_paused" ? "warning" : "info",
+    audience: "business",
+  }).catch(() => null);
+  await notifyPlatform({
+    platformStore,
+    env,
+    category,
+    dedupeKey,
+    title,
+    body:
+      category === "workflow_paused"
+        ? "A customer workflow was paused. Open the Agency Center to inspect it."
+        : "A customer workflow was activated. Open the Agency Center to inspect it.",
+    url: "/os/#platform",
+    severity: category === "workflow_paused" ? "warning" : "info",
+    sourceBusinessId: businessId,
+  }).catch(() => null);
+}
+
 async function handleBusinessWorkflowDelivery(request, store, context, options, workflowId, action) {
   const membership = await activeMembership(context, store);
   assertOwner(membership);
@@ -1313,6 +1359,15 @@ async function handleBusinessWorkflowDelivery(request, store, context, options, 
       detail: `Workflow activated: ${workflow.name}`,
       now,
     });
+    await notifyWorkflowLifecycle({
+      env: options.env,
+      businessId: membership.business_id,
+      workflow: activatedWorkflow,
+      category: "workflow_activated",
+      title: "Avenoris — Automation activated",
+      body: "An automation in your workspace is active. Open Avenoris for the current state.",
+      now,
+    });
     return json({
       ok: true,
       workflow: activatedWorkflow,
@@ -1344,6 +1399,15 @@ async function handleBusinessWorkflowDelivery(request, store, context, options, 
         now,
       });
     }
+    await notifyWorkflowLifecycle({
+      env: options.env,
+      businessId: membership.business_id,
+      workflow: pausedWorkflow,
+      category: "workflow_paused",
+      title: "Avenoris — Automation paused",
+      body: "An automation in your workspace is paused. Open Avenoris for the current state.",
+      now,
+    });
     return json({
       ok: true,
       workflow: pausedWorkflow,
@@ -1395,6 +1459,15 @@ async function handleBusinessWorkflowDelivery(request, store, context, options, 
       targetType: "workflow",
       targetId: workflow.id,
       metadata: { fromVersion: workflow.version, toVersion: version, newVersion: restored.version },
+      now,
+    });
+    await notifyWorkflowLifecycle({
+      env: options.env,
+      businessId: membership.business_id,
+      workflow: paused,
+      category: "workflow_paused",
+      title: "Avenoris — Automation paused",
+      body: "A rolled-back workflow is paused until an explicit activation.",
       now,
     });
     return json({ ok: true, workflow: paused });
@@ -2148,6 +2221,7 @@ async function decideTask({ request, store, env, context, membership, task, opti
       store,
       membership.business_id,
       orchestration.id,
+      { env: options.env },
     );
   }
   const finalStatus =

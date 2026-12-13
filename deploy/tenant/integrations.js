@@ -8,6 +8,7 @@
 import { TenantError, randomToken } from "./auth.js";
 import { openJson, sealJson, encryptionConfigured } from "./crypto.js";
 import { isPrivateHostname } from "./net.js";
+import { notify, notifyPlatform } from "./push.js";
 
 const TIMEOUT_MS = 12000;
 
@@ -1341,6 +1342,18 @@ export async function disconnectIntegration({
         now,
       );
     }
+    await notify({
+      platformStore,
+      env,
+      businessId,
+      category: "integration_disconnected",
+      dedupeKey: `integration:${provider}:revocation:${now.slice(0, 10)}`,
+      title: "Avenoris — Connection needs attention",
+      body: "The provider did not confirm the disconnect. Open Integrations to retry.",
+      url: "/os/#integrations",
+      severity: "critical",
+      audience: "business",
+    }).catch(() => null);
     return { provider, status: "revocation_pending", revocation };
   }
   await platformStore.deleteIntegration(businessId, provider);
@@ -1365,6 +1378,29 @@ export async function disconnectIntegration({
       now,
     );
   }
+  await notify({
+    platformStore,
+    env,
+    businessId,
+    category: "integration_disconnected",
+    dedupeKey: `integration:${provider}:${now.slice(0, 10)}`,
+    title: "Avenoris — Integration disconnected",
+    body: "A connected service was disconnected. Open Integrations if it must be reconnected.",
+    url: "/os/#integrations",
+    severity: "warning",
+    audience: "business",
+  }).catch(() => null);
+  await notifyPlatform({
+    platformStore,
+    env,
+    category: "integration_disconnected",
+    dedupeKey: `integration:${provider}:${now.slice(0, 10)}`,
+    title: "Avenoris — Integration disconnected",
+    body: "A customer integration was disconnected. Open the Agency Center to inspect it.",
+    url: "/os/#platform",
+    severity: "warning",
+    sourceBusinessId: businessId,
+  }).catch(() => null);
   return { provider, status: "not_connected", revocation };
 }
 

@@ -855,7 +855,7 @@ assert(String(pushRequest.headers.authorization).includes(`, k=${notificationSet
 assert(pushRequest.headers["content-encoding"] === "aes128gcm", "the payload uses aes128gcm");
 const decrypted = await decryptPush(pushRequest.body, clientKeys.privateKey, clientPublic, authSecret);
 assert(decrypted.title.includes("Test notification"), "the encrypted push decrypts to the real title");
-assert(decrypted.url === "/os/#settings", "the push carries a deep link");
+assert(decrypted.url === "/os/#notifications", "the push carries a deep link");
 
 const testEvent = await d1
   .prepare("SELECT * FROM notification_events WHERE business_id = ? AND status = 'sent'")

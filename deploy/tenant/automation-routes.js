@@ -188,9 +188,124 @@ export async function handleAutomationRequest(request, env, { store, context, op
 
   try {
     const membership = await membershipFor(store, context);
-    requireOwner(membership);
     const platformStore = new PlatformStore(env.DB);
     const businessId = membership.business_id;
+    const platformRole = context.user.platformRole || context.user.platform_role || "user";
+    const userId = context.user.id;
+
+    /* Notifications are per person, not per owner. A customer has the same
+       inbox, preferences and device controls as the platform owner. Tenant and
+       audience scoping is inside each function. */
+    if (path === "/api/business/notifications" || path.startsWith("/api/business/notifications/")) {
+      if (path === "/api/business/notifications" && method === "GET") {
+        return json({
+          ok: true,
+          ...(await pushOverview({
+            platformStore,
+            env,
+            businessId,
+            userId,
+            platformRole,
+            publicOrigin: env.APP_ORIGIN,
+          })),
+        });
+      }
+      if (path === "/api/business/notifications/read-all" && method === "POST") {
+        requireCsrf(request, context.session);
+        return json(
+          await markAllNotificationsRead({
+            platformStore,
+            businessId,
+            userId,
+            platformRole,
+            now: nowIso(),
+          }),
+        );
+      }
+      const notificationReadMatch =
+        /^\/api\/business\/notifications\/([A-Za-z0-9-]{1,64})\/read$/.exec(path);
+      if (notificationReadMatch && method === "POST") {
+        requireCsrf(request, context.session);
+        return json(
+          await markNotificationRead({
+            platformStore,
+            businessId,
+            userId,
+            platformRole,
+            notificationId: notificationReadMatch[1],
+            now: nowIso(),
+          }),
+        );
+      }
+      if (path === "/api/business/notifications/subscribe" && method === "POST") {
+        requireCsrf(request, context.session);
+        await limit(platformStore, `push-subscribe:${businessId}:${userId}`, 10, 60_000);
+        const body = await readJson(request, 16 * 1024);
+        const saved = await savePushSubscription({
+          platformStore,
+          businessId,
+          userId,
+          subscription: body.subscription || body,
+          userAgent: request.headers.get("user-agent") || "",
+          now: nowIso(),
+        });
+        return json({ ok: true, ...saved });
+      }
+      if (path === "/api/business/notifications/unsubscribe" && method === "POST") {
+        requireCsrf(request, context.session);
+        await limit(platformStore, `push-unsubscribe:${businessId}:${userId}`, 20, 60_000);
+        const body = await readJson(request, 8 * 1024);
+        return json({
+          ok: true,
+          ...(await removePushSubscription({
+            platformStore,
+            businessId,
+            userId,
+            endpoint: body.endpoint,
+          })),
+        });
+      }
+      if (path === "/api/business/notifications/preferences" && method === "PUT") {
+        requireCsrf(request, context.session);
+        await limit(platformStore, `push-preferences:${businessId}:${userId}`, 20, 60_000);
+        const body = await readJson(request, 8 * 1024);
+        return json({
+          ok: true,
+          ...(await saveNotificationPreferences({
+            platformStore,
+            businessId,
+            userId,
+            categories: body.categories,
+            now: nowIso(),
+          })),
+        });
+      }
+      if (path === "/api/business/notifications/test" && method === "POST") {
+        requireCsrf(request, context.session);
+        await limit(platformStore, `push-test:${businessId}:${userId}`, 5, 60_000);
+        const result = await notify({
+          platformStore,
+          env,
+          businessId,
+          category: "test_notification",
+          dedupeKey: `test:${userId}:${Date.now()}`,
+          title: "Avenoris — Test notification",
+          body: "This is a real push from your Avenoris backend. If you see it on your phone, delivery works.",
+          url: "/os/#notifications",
+          severity: "info",
+          force: true,
+          audience: platformRole === "platform_owner" ? "platform" : "business",
+          userId,
+        });
+        return json({ ok: true, ...result });
+      }
+      return json(
+        { ok: false, error: { code: "NOT_FOUND", message: "Unknown notification route." } },
+        404,
+      );
+    }
+
+    requireOwner(membership);
 
     if (path === "/api/business/automations" && method === "GET") {
       const result = await listAutomations({ platformStore, businessId });
@@ -198,7 +313,8 @@ export async function handleAutomationRequest(request, env, { store, context, op
         platformStore,
         env,
         businessId,
-        userId: context.user.id,
+        userId,
+        platformRole,
         publicOrigin: env.APP_ORIGIN,
       }).catch((error) => ({ ok: false, error: error?.message || "Push status unavailable." }));
       return json({ ok: true, ...result, notifications });
@@ -315,100 +431,6 @@ export async function handleAutomationRequest(request, env, { store, context, op
         businessId,
         action: "automation.deleted",
         targetId: itemMatch[1],
-      });
-      return json({ ok: true, ...result });
-    }
-
-    if (path === "/api/business/notifications" && method === "GET") {
-      return json({
-        ok: true,
-        ...(await pushOverview({
-          platformStore,
-          env,
-          businessId,
-          userId: context.user.id,
-          publicOrigin: env.APP_ORIGIN,
-        })),
-      });
-    }
-
-    if (path === "/api/business/notifications/read-all" && method === "POST") {
-      requireCsrf(request, context.session);
-      return json(
-        await markAllNotificationsRead({ platformStore, businessId, now: nowIso() }),
-      );
-    }
-
-    const notificationReadMatch =
-      /^\/api\/business\/notifications\/([A-Za-z0-9-]{1,64})\/read$/.exec(path);
-    if (notificationReadMatch && method === "POST") {
-      requireCsrf(request, context.session);
-      return json(
-        await markNotificationRead({
-          platformStore,
-          businessId,
-          notificationId: notificationReadMatch[1],
-          now: nowIso(),
-        }),
-      );
-    }
-
-    if (path === "/api/business/notifications/subscribe" && method === "POST") {
-      requireCsrf(request, context.session);
-      await limit(platformStore, `push-subscribe:${businessId}`, 10, 60_000);
-      const body = await readJson(request, 16 * 1024);
-      const saved = await savePushSubscription({
-        platformStore,
-        businessId,
-        userId: context.user.id,
-        subscription: body.subscription || body,
-        userAgent: request.headers.get("user-agent") || "",
-        now: nowIso(),
-      });
-      return json({ ok: true, ...saved });
-    }
-
-    if (path === "/api/business/notifications/unsubscribe" && method === "POST") {
-      requireCsrf(request, context.session);
-      const body = await readJson(request, 8 * 1024);
-      return json({
-        ok: true,
-        ...(await removePushSubscription({
-          platformStore,
-          businessId,
-          userId: context.user.id,
-          endpoint: body.endpoint,
-        })),
-      });
-    }
-
-    if (path === "/api/business/notifications/preferences" && method === "PUT") {
-      requireCsrf(request, context.session);
-      const body = await readJson(request, 8 * 1024);
-      const prefs = await saveNotificationPreferences({
-        platformStore,
-        businessId,
-        userId: context.user.id,
-        categories: body.categories,
-        now: nowIso(),
-      });
-      return json({ ok: true, ...prefs });
-    }
-
-    if (path === "/api/business/notifications/test" && method === "POST") {
-      requireCsrf(request, context.session);
-      await limit(platformStore, `push-test:${businessId}`, 5, 60_000);
-      const result = await notify({
-        platformStore,
-        env,
-        businessId,
-        category: "critical_error",
-        dedupeKey: `test:${context.user.id}:${Date.now()}`,
-        title: "Avenoris — Test notification",
-        body: "This is a real push from your Avenoris backend. If you see it on your phone, delivery works.",
-        url: "/os/#settings",
-        severity: "info",
-        force: true,
       });
       return json({ ok: true, ...result });
     }

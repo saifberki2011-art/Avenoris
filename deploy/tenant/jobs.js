@@ -10,7 +10,7 @@ import { executeN8nTrigger } from "./n8n.js";
 import { TenantStore } from "./store.js";
 import { resumeQueuedTask } from "./agent-center.js";
 import { recoverOrchestration, startQueuedOrchestration } from "./orchestrator.js";
-import { notify } from "./push.js";
+import { notify, notifyPlatform } from "./push.js";
 import {
   recoverWorkflow,
   startQueuedWorkflow,
@@ -177,6 +177,7 @@ export async function runDueJobs({
                 runStore,
                 job.business_id,
                 run.orchestration_id,
+                { env },
               ).catch(() => null);
               return result;
             })
@@ -293,9 +294,21 @@ export async function runDueJobs({
             category: "critical_error",
             dedupeKey: `job:${job.id}:failed`,
             title: "Avenoris — Background job failed",
-            body: `${job.kind} failed after ${attempts} attempt(s): ${message}`,
+            body: "A background job failed after its retries. Open Avenoris to inspect the error.",
             url: "/os/#monitoring",
             severity: "critical",
+            audience: "business",
+          }).catch(() => null);
+          await notifyPlatform({
+            platformStore,
+            env,
+            category: "critical_error",
+            dedupeKey: `job:${job.id}:failed`,
+            title: "Avenoris — Background job failed",
+            body: "A background job failed. Open the Agency Center to inspect it.",
+            url: "/os/#platform",
+            severity: "critical",
+            sourceBusinessId: job.business_id,
           }).catch(() => null);
         }
         summary.errors.push({ jobId: job.id, code: error?.code || "JOB_FAILED", message });

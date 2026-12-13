@@ -7,6 +7,7 @@ import { memoryContext, stepContext } from "./context.js";
 import { agentIsEnabled } from "./store.js";
 import { PlatformStore } from "./platform-store.js";
 import { startOrchestration } from "./orchestrator.js";
+import { notify, notifyPlatform } from "./push.js";
 import { TOOL_CATALOG } from "./tools.js";
 
 export const MAX_WORKFLOW_STEPS = 6;
@@ -231,10 +232,77 @@ function workflowStatusForOrchestration(status) {
   return "running";
 }
 
+/* One notification per state transition, never one per internal step. A failed
+   push must not change the automation result, so every call is isolated. */
+async function notifyWorkflowState({ env, businessId, runId, status, previousStatus, attentionId = "" }) {
+  if (!env?.DB || !runId) return;
+  if (!["completed", "failed", "needs_approval"].includes(status)) return;
+  if (status === previousStatus && !(status === "needs_approval" && attentionId)) return;
+  const platformStore = new PlatformStore(env.DB);
+  const generic = {
+    completed: {
+      category: "automation_completed",
+      title: "Avenoris — Automation completed",
+      body: "An automation run finished successfully. Open Avenoris to see the result.",
+      url: "/os/#workflows",
+      severity: "info",
+    },
+    failed: {
+      category: "automation_failed",
+      title: "Avenoris — Automation failed",
+      body: "An automation run failed. Open Avenoris to inspect the error.",
+      url: "/os/#workflows",
+      severity: "critical",
+    },
+    needs_approval: {
+      category: "approval_needed",
+      title: "Avenoris — Approval needed",
+      body: "An automation is waiting for your decision. Open Avenoris to review it.",
+      url: "/os/#approvals",
+      severity: "warning",
+    },
+  }[status];
+  /* A run can pause for more than one write. Each distinct pending task gets
+     one notification; syncing the same task again stays a duplicate. */
+  const dedupeKey =
+    status === "needs_approval" && attentionId
+      ? `workflow-run:${runId}:${status}:${attentionId}`
+      : `workflow-run:${runId}:${status}`;
+  try {
+    await notify({
+      platformStore,
+      env,
+      businessId,
+      category: generic.category,
+      dedupeKey,
+      title: generic.title,
+      body: generic.body,
+      url: generic.url,
+      severity: generic.severity,
+      audience: "business",
+    });
+    if (status !== "completed") {
+      await notifyPlatform({
+        platformStore,
+        env,
+        category: generic.category,
+        dedupeKey,
+        title: generic.title,
+        body: "A customer automation needs owner attention. Open the Agency Center to inspect it.",
+        url: "/os/#platform",
+        severity: generic.severity,
+        sourceBusinessId: businessId,
+      });
+    }
+  } catch {
+    /* Delivery never changes the workflow result. */
+  }
+}
+
 /* Mirror the one authoritative Orchestrator run onto the workflow wrapper.
    This keeps the workflow view durable without creating a second executor or a
    second approval task. */
-export async function syncWorkflowRunFromOrchestration(store, businessId, orchestrationId) {
+export async function syncWorkflowRunFromOrchestration(store, businessId, orchestrationId, { env = null } = {}) {
   const run = await store.getWorkflowRunByOrchestration(businessId, orchestrationId);
   if (!run) return null;
   const orchestration = await store.getOrchestratorRun(businessId, orchestrationId);
@@ -270,6 +338,7 @@ export async function syncWorkflowRunFromOrchestration(store, businessId, orches
     .join("\n\n")
     .slice(0, 12000);
   const status = workflowStatusForOrchestration(orchestration?.status);
+  const previousStatus = run.status;
   await store.finishWorkflowRun({
     id: run.id,
     businessId,
@@ -277,6 +346,15 @@ export async function syncWorkflowRunFromOrchestration(store, businessId, orches
     output: finished || null,
     error: orchestration?.error || null,
     now,
+  });
+  const pendingApproval = orchestrationSteps.find((row) => row.status === "needs_approval");
+  await notifyWorkflowState({
+    env,
+    businessId,
+    runId: run.id,
+    status,
+    previousStatus,
+    attentionId: pendingApproval?.tool_approval_task_id || pendingApproval?.task_id || pendingApproval?.id || "",
   });
   if (status === "failed" && run.status !== "failed") {
     await store.audit({
@@ -481,6 +559,7 @@ async function detail(store, businessId, runId) {
 
 async function failRun({ store, run, businessId, error, completedSteps, options }) {
   const now = new Date().toISOString();
+  const previousStatus = run.status;
   await store.finishWorkflowRun({
     id: run.id,
     businessId,
@@ -505,6 +584,13 @@ async function failRun({ store, run, businessId, error, completedSteps, options 
     kind: "error",
     detail: `Workflow run failed: ${error}`,
     now,
+  });
+  await notifyWorkflowState({
+    env: options.env,
+    businessId,
+    runId: run.id,
+    status: "failed",
+    previousStatus,
   });
   return detail(store, businessId, run.id);
 }
@@ -770,6 +856,13 @@ async function executeSteps({
     kind: "completed",
     detail: `${workflow.name} completed`,
     now,
+  });
+  await notifyWorkflowState({
+    env: options.env,
+    businessId,
+    runId: run.id,
+    status: "completed",
+    previousStatus: run.status,
   });
   return detail(store, businessId, run.id);
   } finally {
@@ -1043,7 +1136,9 @@ export async function startWorkflow({
       presetPlan: plan,
       workflowRunId: run.id,
     });
-    await syncWorkflowRunFromOrchestration(store, membership.business_id, orchestration.id);
+    await syncWorkflowRunFromOrchestration(store, membership.business_id, orchestration.id, {
+      env: options.env,
+    });
   } catch (error) {
     await store.finishWorkflowRun({
       id: run.id,

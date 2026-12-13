@@ -11,7 +11,10 @@ performed.
 | `DB` | yes | D1 binding for all tenant data |
 | `APP_ORIGIN` | recommended | Exact public origin; origin checks, OAuth callback, n8n webhook and VPS ingest URLs. The hosting platform reserves this name and does not always set it, so the Worker derives the origin from the request when it is absent. Set it to pin one exact origin |
 | `CORS_ALLOWED_ORIGINS` | optional | Exact comma-separated origins of a separate owner panel. No wildcard: the session cookie is sent with credentials. The cookie is `SameSite=Lax`, so a panel on another registrable domain gets no session |
-| `INTEGRATION_ENCRYPTION_KEY` | for integrations | 32-byte base64/hex master key, or passphrase |
+| `INTEGRATION_ENCRYPTION_KEY` | for integrations and generated push keys | 32-byte base64/hex master key, or passphrase |
+| `PUSH_VAPID_PUBLIC_KEY` | optional Web Push pair | 65-byte P-256 point, base64url |
+| `PUSH_VAPID_PRIVATE_KEY` | optional Web Push pair | 32-byte P-256 scalar, base64url secret |
+| `PUSH_VAPID_SUBJECT` | recommended | `mailto:` or `https:` push-service contact |
 | `FILES` | optional | R2 binding for documents above 1.2 MB |
 | `AI_PROVIDER` | optional | `pollinations` (default), `groq`, `gemini`, `cloudflare-workers-ai`, `omniroute`, `anthropic` |
 | `AI_AGENT_PROVIDER` | optional | Free primary for agents; a paid name is refused |
@@ -66,6 +69,13 @@ Never put any of these in `deploy/os` or `deploy/public`.
 | `0020_push_confirmed_count.sql` | push delivery confirmation count |
 | `0021_ai_budget.sql` | AI budget settings, per-agent budgets, ledger, threshold events and result cache |
 | `0022_ai_minute_budget.sql` | Internal per-minute token and request caps |
+| `0023_customer_foundation.sql` | customer requests, proposals and workflow delivery |
+| `0025_tenant_oauth_apps.sql` | per-tenant OAuth applications |
+| `0026_oauth_state_binding.sql` | browser-bound OAuth state |
+| `0027_sheet_write_requests.sql` | approved Google Sheets writes |
+| `0028_integration_revocation_status.sql` | pending provider revocation state |
+| `0029_automation_delivery.sql` | customer delivery lifecycle |
+| `0030_notification_delivery.sql` | per-user notification audience, read state and indexes |
 
 Apply them in order. `0007` is additive: it adds columns to `ai_usage` and
 `integrations` and creates new tables. `0008`, `0009` and `0010` create tables

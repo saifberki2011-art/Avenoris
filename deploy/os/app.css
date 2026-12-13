@@ -2263,7 +2263,9 @@ main { max-width: 1500px; padding: 28px 32px 88px; }
 .switch[aria-checked="true"] span { transform: translateX(18px); }
 .push-preferences { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; margin: 8px 0 12px; }
 .push-preferences .memory-check { align-items: flex-start; }
+.push-preferences .memory-check > span { min-width: 0; }
 .push-preferences .memory-check span span { display: block; }
+.push-preferences .panel-meta { white-space: normal; overflow-wrap: anywhere; }
 .push-event-log { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
 .push-event-log .eyebrow { margin-bottom: 4px; }
 .push-event { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 10px 0; border-top: 1px solid var(--line-soft); }
@@ -2496,9 +2498,70 @@ main { max-width: 1500px; padding: 28px 32px 88px; }
   .filter-chip { min-height: 44px; }
   .notification-actions .button { min-height: 44px; }
   .lead-draft-form .button { min-height: 44px; }
+  main .button, main .text-link { min-height: 44px; }
+  main .text-link { display: inline-flex; align-items: center; }
   .page-head .head-actions .button { min-height: 44px; }
 }
 .lead-workbench > *, .lead-report-grid > *, .notification-layout > * { min-width: 0; }
+
+/* — Notification bell, phone controls and 390 px sizing — */
+.bell-button { position: relative; width: 34px; height: 34px; }
+.bell-button .icon { width: 17px; height: 17px; }
+.bell-button.has-unread { color: var(--accent-strong); }
+.bell-badge {
+  position: absolute;
+  top: -3px;
+  right: -5px;
+  display: grid;
+  min-width: 15px;
+  height: 15px;
+  place-items: center;
+  padding: 0 3px;
+  border: 1px solid var(--paper);
+  border-radius: 99px;
+  color: #fff;
+  background: var(--accent);
+  font-family: var(--mono);
+  font-size: 8px;
+  line-height: 1;
+}
+button.notification-mini {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+button.notification-mini:hover { background: var(--surface-2); }
+.push-device-table { min-width: 0; }
+.push-preferences { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 760px) {
+  .topbar-actions { gap: 6px; }
+  .bell-button { width: 44px; height: 44px; }
+  .bell-badge { top: 0; right: 0; }
+  .nav-open { width: 44px; height: 44px; }
+  #keys-button { display: none; }
+  #refresh { min-width: 44px; min-height: 44px; }
+  .push-preferences { grid-template-columns: minmax(0, 1fr); }
+  #notification-settings .form-actions { display: grid; grid-template-columns: minmax(0, 1fr); }
+  #notification-settings .form-actions .button { width: 100%; min-height: 44px; }
+  #notification-settings .table-wrap { overflow-x: auto; }
+  .push-device-table th:nth-child(3), .push-device-table td:nth-child(3) { display: none; }
+  main input:not([type="checkbox"]):not([type="radio"]), main select, main textarea { font-size: 16px; }
+  .notification-actions .button { flex: 1 1 auto; }
+}
+@media (max-width: 390px) {
+  .topbar { padding: 0 12px; }
+  .topbar-actions { gap: 4px; }
+  .page-title { font-size: 25px; }
+  .metrics { gap: 8px; }
+  .metric { padding: 12px; }
+  .panel-body { padding: 14px; }
+  .notification-row { padding: 12px; }
+  #notification-settings .panel-body { padding: 14px; }
+  .notification-actions .button { min-width: 0; }
+}
 @media (max-width: 760px) {
   .mobile-tabs { padding: 4px 6px; padding-bottom: calc(4px + env(safe-area-inset-bottom)); }
   main { padding-bottom: 84px; padding-bottom: calc(84px + env(safe-area-inset-bottom)); }

@@ -16,6 +16,7 @@ import {
   TenantError,
 } from "./auth.js";
 import { PlatformStore } from "./platform-store.js";
+import { notify, notifyPlatform } from "./push.js";
 import {
   validateWorkflowSteps,
   workflowRunView,
@@ -337,7 +338,7 @@ async function analyzeRequest({ options, store, membership, context, body }) {
   }
 }
 
-async function handleCustomerProposals(request, store, context, options) {
+async function handleCustomerProposals(request, store, context, options, env) {
   const membership = await activeMembership(context, store);
   if (request.method === "GET") {
     const proposals = await store.listAutomationProposals(membership.business_id);
@@ -401,6 +402,17 @@ async function handleCustomerProposals(request, store, context, options) {
     detail: `Automation proposal submitted: ${proposal.title}`,
     now,
   });
+  await notifyPlatform({
+    platformStore: new PlatformStore(env.DB),
+    env,
+    category: "proposal_review",
+    dedupeKey: `proposal:${proposal.id}:review`,
+    title: "Avenoris — Proposal needs review",
+    body: "A customer submitted an automation proposal. Open the Agency Center to review it.",
+    url: "/os/#platform",
+    severity: "warning",
+    sourceBusinessId: membership.business_id,
+  }).catch(() => null);
   return json(
     { ok: true, proposal: proposalView(submitted) },
     201,
@@ -499,7 +511,7 @@ async function handleOwnerProposals(request, store, context) {
   return json({ ok: true, proposals: proposals.map(proposalView) });
 }
 
-async function handleOwnerProposalAction(request, store, context, proposalId, action) {
+async function handleOwnerProposalAction(request, store, context, proposalId, action, env) {
   assertPlatformOwner(context.user);
   if (request.method !== "POST") return null;
   requireCsrf(request, context.session);
@@ -679,6 +691,17 @@ async function handleOwnerProposalAction(request, store, context, proposalId, ac
       metadata: { workflowId: testedWorkflow.id, checks: validation.checks.length },
       now,
     });
+    await notifyPlatform({
+      platformStore: new PlatformStore(env.DB),
+      env,
+      category: "workflow_validated",
+      dedupeKey: `proposal:${proposal.id}:validated:${testedWorkflow.version}:${testedWorkflow.id}`,
+      title: "Avenoris — Workflow validated",
+      body: "An automation passed its delivery checks and is ready for activation.",
+      url: "/os/#platform",
+      severity: "info",
+      sourceBusinessId: proposal.business_id,
+    }).catch(() => null);
     return json({
       ok: true,
       proposal: proposalView(tested),
@@ -727,6 +750,30 @@ async function handleOwnerProposalAction(request, store, context, proposalId, ac
       metadata: { workflowId: workflow.id },
       now,
     });
+    const notificationStore = new PlatformStore(env.DB);
+    await notify({
+      platformStore: notificationStore,
+      env,
+      businessId: proposal.business_id,
+      category: "workflow_paused",
+      dedupeKey: `proposal:${proposal.id}:paused:${workflow.version}:${now}`,
+      title: "Avenoris — Automation paused",
+      body: "An automation in your workspace is paused. Open Avenoris for the current state.",
+      url: "/os/#workflows",
+      severity: "warning",
+      audience: "customer",
+    }).catch(() => null);
+    await notifyPlatform({
+      platformStore: notificationStore,
+      env,
+      category: "workflow_paused",
+      dedupeKey: `proposal:${proposal.id}:paused:${workflow.version}:${now}`,
+      title: "Avenoris — Automation paused",
+      body: "A customer automation was paused. Open the Agency Center to inspect it.",
+      url: "/os/#platform",
+      severity: "warning",
+      sourceBusinessId: proposal.business_id,
+    }).catch(() => null);
     return json({
       ok: true,
       proposal: proposalView(paused),
@@ -790,6 +837,30 @@ async function handleOwnerProposalAction(request, store, context, proposalId, ac
       metadata: { workflowId: workflow.id, triggerId: trigger.id },
       now,
     });
+    const notificationStore = new PlatformStore(env.DB);
+    await notify({
+      platformStore: notificationStore,
+      env,
+      businessId: proposal.business_id,
+      category: "workflow_activated",
+      dedupeKey: `proposal:${proposal.id}:activated:${workflow.version}:${now}`,
+      title: "Avenoris — Automation activated",
+      body: "An automation in your workspace is active. Open Avenoris for the current state.",
+      url: "/os/#workflows",
+      severity: "info",
+      audience: "customer",
+    }).catch(() => null);
+    await notifyPlatform({
+      platformStore: notificationStore,
+      env,
+      category: "workflow_activated",
+      dedupeKey: `proposal:${proposal.id}:activated:${workflow.version}:${now}`,
+      title: "Avenoris — Automation activated",
+      body: "A customer automation was activated. Open the Agency Center to inspect it.",
+      url: "/os/#platform",
+      severity: "info",
+      sourceBusinessId: proposal.business_id,
+    }).catch(() => null);
     return json({
       ok: true,
       proposal: proposalView(activated),
@@ -805,7 +876,7 @@ export async function handleProposalRequest(request, env, { store, context, opti
   const url = new URL(request.url);
   const path = url.pathname;
   if (path === "/api/business/proposals") {
-    return handleCustomerProposals(request, store, context, options);
+    return handleCustomerProposals(request, store, context, options, env);
   }
   const customerMatch = /^\/api\/business\/proposals\/([A-Za-z0-9-]{1,64})$/.exec(path);
   if (customerMatch) {
@@ -822,7 +893,7 @@ export async function handleProposalRequest(request, env, { store, context, opti
   const ownerMatch =
     /^\/api\/owner\/proposals\/([A-Za-z0-9-]{1,64})\/(review|implement|activate|test|pause)$/.exec(path);
   if (ownerMatch) {
-    return handleOwnerProposalAction(request, store, context, ownerMatch[1], ownerMatch[2]);
+    return handleOwnerProposalAction(request, store, context, ownerMatch[1], ownerMatch[2], env);
   }
   return null;
 }

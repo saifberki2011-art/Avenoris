@@ -34,6 +34,7 @@ const osAssets = new Map([
   ["/os/manifest.webmanifest", "manifest.webmanifest"],
   ["/os/icons/icon-192.png", "icons/icon-192.png"],
   ["/os/icons/icon-512.png", "icons/icon-512.png"],
+  ["/os/icons/icon-maskable-192.png", "icons/icon-maskable-192.png"],
   ["/os/icons/icon-maskable-512.png", "icons/icon-maskable-512.png"],
   ["/os/icons/apple-touch-icon.png", "icons/apple-touch-icon.png"],
   ["/os/icons/favicon-32.png", "icons/favicon-32.png"],

@@ -20,7 +20,7 @@ import {
   serverN8nKeyFor,
   signN8nPayload,
 } from "./n8n.js";
-import { notify } from "./push.js";
+import { notify, notifyPlatform } from "./push.js";
 
 const TIMEOUT_MS = 15000;
 const SYNC_TTL_MS = 60_000;
@@ -1178,11 +1178,21 @@ export async function receiveN8nExecutionEvent({
       category: "automation_failed",
       dedupeKey: `n8n:${workflowId || "unknown"}:${executionId}`,
       title: "Avenoris — n8n workflow failed",
-      body: `${workflowName || `Workflow ${workflowId || ""}`} failed in n8n: ${String(
-        errorMessage || "n8n reported an error without a message.",
-      ).slice(0, 180)}`,
+      body: "An n8n workflow failed. Open Avenoris to inspect the execution.",
       url: "/os/#automations",
       severity: "warning",
+      audience: "business",
+    }).catch(() => null);
+    await notifyPlatform({
+      platformStore,
+      env,
+      category: "automation_failed",
+      dedupeKey: `n8n:${workflowId || "unknown"}:${executionId}`,
+      title: "Avenoris — n8n workflow failed",
+      body: "A customer n8n workflow failed. Open the Agency Center to inspect it.",
+      url: "/os/#platform",
+      severity: "warning",
+      sourceBusinessId: businessId,
     }).catch(() => null);
   }
 

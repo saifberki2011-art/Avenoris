@@ -308,7 +308,6 @@ export async function handleAgentCenterRequest(request, env, { store, context, o
          default. Push failure never changes the task result. */
       const task = result?.task || null;
       const taskId = task?.id || result?.taskId || agentTaskMatch[1];
-      const taskTitle = String(task?.title || body?.title || "Agent task").slice(0, 120);
       const category = !result?.ok
         ? "agent_blocked"
         : task?.status === "failed"
@@ -331,11 +330,15 @@ export async function handleAgentCenterRequest(request, env, { store, context, o
               : category === "task_completed"
                 ? "Avenoris — Task completed"
                 : "Avenoris — Agent blocked",
-          body: `${taskTitle}: ${String(
-            result?.message || task?.error || (category === "task_completed" ? "The task completed." : "Open Avenoris to inspect it."),
-          ).slice(0, 200)}`,
-          url: "/os/#agents",
+          body:
+            category === "approval_needed"
+              ? "An agent is waiting for your decision. Open Avenoris to review it."
+              : category === "task_completed"
+                ? "A task finished successfully. Open Avenoris to see the result."
+                : "A task needs attention. Open Avenoris to inspect it.",
+          url: category === "approval_needed" ? "/os/#approvals" : "/os/#agents",
           severity: category === "agent_blocked" ? "warning" : "info",
+          audience: "business",
         }).catch(() => null);
       }
       return json(result, result.queued ? 202 : result.ok ? 201 : 502);

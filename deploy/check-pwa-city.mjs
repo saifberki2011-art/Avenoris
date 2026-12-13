@@ -43,9 +43,14 @@ ok(
   "a 512 px PNG icon is declared",
 );
 ok(
-  manifest.icons.some((icon) => icon.purpose === "maskable"),
-  "a maskable icon is declared",
+  manifest.icons.some((icon) => icon.purpose === "maskable" && icon.sizes === "512x512"),
+  "a 512 px maskable icon is declared",
 );
+ok(
+  manifest.icons.some((icon) => icon.purpose === "maskable" && icon.sizes === "192x192"),
+  "a 192 px maskable icon is declared",
+);
+ok(Array.isArray(manifest.shortcuts) && manifest.shortcuts.some((row) => row.url === "/os/#notifications"), "the phone offers a Notifications shortcut");
 for (const icon of manifest.icons) {
   const path = join(root, "deploy/os", icon.src);
   ok(existsSync(path), `icon file exists: ${icon.src}`);
@@ -59,16 +64,33 @@ for (const icon of manifest.icons) {
   }
 }
 
+const appleIcon = readFileSync(join(root, "deploy/os/icons/apple-touch-icon.png"));
+ok(
+  appleIcon.readUInt32BE(16) === 180 && appleIcon.readUInt32BE(20) === 180,
+  "the Apple touch icon is 180x180",
+);
+const iconScript = read("deploy/make-pwa-icons.mjs");
+ok(
+  iconScript.includes("fullBleed: true, radius: 0"),
+  "the maskable and iOS icons use an opaque full-bleed background",
+);
+ok(
+  iconScript.includes("icon-maskable-192.png") && iconScript.includes("icon-maskable-512.png"),
+  "the icon generator writes both maskable sizes",
+);
+
 const html = read("deploy/os/index.html");
 ok(html.includes('rel="manifest" href="manifest.webmanifest"'), "the client links the manifest");
 ok(html.includes('rel="apple-touch-icon"'), "iOS gets a touch icon");
 ok(html.includes('name="apple-mobile-web-app-capable" content="yes"'), "iOS can launch full screen");
 ok(html.includes('name="apple-mobile-web-app-title" content="Avenoris"'), "iOS shows the app name");
 ok(html.includes("city3d.js"), "the 3D scene module is loaded");
-ok(html.includes("20261212-23"), "the client assets carry the current revision");
+ok(html.includes("20261213-2"), "the client assets carry the current revision");
+ok(html.includes('rel="mask-icon"'), "the browser can use the brand mark as a mask icon");
+ok(html.includes('id="bell-button"'), "the top bar has a notification bell");
 
 const sw = read("deploy/os/sw.js");
-ok(sw.includes('const VERSION = "avenoris-os-v24"'), "the shell cache has an explicit version");
+ok(sw.includes('const VERSION = "avenoris-os-v26"'), "the shell cache has an explicit version");
 ok(sw.includes('addEventListener("push"'), "the worker receives real push messages");
 ok(sw.includes('showNotification'), "a push becomes a device notification");
 ok(sw.includes('addEventListener("notificationclick"'), "a notification opens the relevant Avenoris screen");
@@ -121,7 +143,9 @@ ok(app.includes("/api/business/automations") && app.includes("data-automation-ru
 ok(app.includes("data-scheduler-issue") && app.includes("x-avenoris-scheduler-key"), "the scheduler key and cron header are shown");
 ok(css.includes(".automation-company") && app.includes("automation-company"), "the company name sits at the top of each automation");
 ok(css.includes(".automation-card") && css.includes(".switch"), "the automation list and switch have a mobile-safe style");
-ok(app.includes("renderPushSettingsPanel") && app.includes("Enable Avenoris notifications"), "settings offers phone notification setup");
+ok(app.includes("renderPushSettingsPanel") && app.includes("Enable phone notifications"), "settings offers phone notification setup");
+ok(app.includes("data-push-disable"), "a device subscription can be removed");
+ok(app.includes("handleNotificationQuery"), "a tapped push marks its event read after sign-in");
 ok(app.includes("Notification.requestPermission") && app.includes("pushManager.subscribe"), "the permission flow registers a real push subscription");
 ok(app.includes("/api/business/notifications/subscribe") && app.includes("/api/business/notifications/test"), "the subscription and test push use the backend");
 ok(app.includes("Add to Home Screen"), "iPhone installation is explained before enabling push");

@@ -254,7 +254,10 @@ const state = {
   leadDetailRequest: 0,
   leadsBusy: false,
   notificationsBusy: false,
-  notificationsLoaded: false
+  notificationsLoaded: false,
+  notificationPollTimer: 0,
+  lastUnread: null,
+  pushSyncedAt: 0
 };
 let lastFocus = null;
 
@@ -531,6 +534,9 @@ function showBootError(message) {
 
 function showAuth() {
   clearTimeout(state.inspectorTimer);
+  clearInterval(state.notificationPollTimer);
+  state.notificationPollTimer = 0;
+  state.lastUnread = null;
   const inspector = $('#inspector');
   const backdrop = $('#inspector-backdrop');
   inspector.classList.remove('open');
@@ -742,6 +748,9 @@ async function loadWorkspace() {
     showApp();
     renderNav();
     renderPage();
+    handleNotificationQuery();
+    startNotificationPolling();
+    syncPushDevice();
     return true;
   } catch (error) {
     if (error.status === 401) {
@@ -886,6 +895,14 @@ function renderMobileNav() {
   if (leadBadge) { leadBadge.textContent = leadCount > 99 ? '99+' : String(leadCount); leadBadge.hidden = leadCount === 0; }
   const notificationBadge = document.getElementById('mobile-notification-badge');
   if (notificationBadge) { notificationBadge.textContent = unread > 99 ? '99+' : String(unread); notificationBadge.hidden = unread === 0; }
+  const bellBadge = document.getElementById('bell-badge');
+  if (bellBadge) { bellBadge.textContent = unread > 99 ? '99+' : String(unread); bellBadge.hidden = unread === 0; }
+  const bellButton = document.getElementById('bell-button');
+  if (bellButton) {
+    bellButton.classList.toggle('has-unread', unread > 0);
+    bellButton.setAttribute('aria-label', unread ? `Open notifications, ${unread} unread` : 'Open notifications');
+  }
+  state.lastUnread = unread;
 }
 
 function openLead(id) {
@@ -3749,41 +3766,47 @@ function isIosBrowser() {
 }
 
 function renderPushSettingsPanel() {
-  const push = state.data?.automations?.notifications;
+  const push = notificationsData();
   const supportedApi = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
   const iosNeedsInstall = isIosBrowser() && navigator.standalone !== true;
   const active = (push?.subscriptions || []).filter((row) => row.status === 'active');
   const configured = Boolean(push?.configured && push?.vapidPublic);
+  const permission = 'Notification' in window ? Notification.permission : 'unsupported';
+  const blocked = permission === 'denied';
+  const canEnable = configured && supportedApi && !blocked;
   return `<section class="panel" id="notification-settings">
-    <div class="panel-head"><h2>Phone notifications</h2><span class="panel-meta">Web Push</span></div>
+    <div class="panel-head"><h2>Phone notifications</h2><span class="panel-meta">Web Push · this device</span></div>
     <div class="panel-body">
-      <p class="section-note">Avenoris sends real push messages from the server. No separate app is needed. On iPhone, iOS 16.4 or newer and Add to Home Screen are required.</p>
+      <p class="section-note">Avenoris sends a real push message from the server. The browser asks for permission only after you press Enable. In-app notifications stay available when push is blocked or unsupported.</p>
       <div class="fact-list" style="margin-top:12px">
         <div class="fact-row"><span>Browser support</span><strong>${supportedApi ? 'available' : 'not available in this browser'}</strong></div>
         <div class="fact-row"><span>Server push key</span><strong>${configured ? 'ready' : 'not configured'}</strong></div>
-        <div class="fact-row"><span>Active devices</span><strong>${number(active.length)}</strong></div>
-        <div class="fact-row"><span>Permission</span><strong>${'Notification' in window ? Notification.permission : 'unsupported'}</strong></div>
+        <div class="fact-row"><span>Permission</span><strong>${esc(permission)}</strong></div>
+        <div class="fact-row"><span>This account's devices</span><strong>${number((push?.subscriptions || []).length)}</strong></div>
       </div>
-      ${!configured ? notice(push?.keyError || 'Push is not configured on the server. Add INTEGRATION_ENCRYPTION_KEY and open this page again.', 'warning') : ''}
+      ${!push ? notice('Notification settings could not be loaded. No device is shown as subscribed.', 'warning') : ''}
+      ${!configured ? notice(push?.keyError || 'Push is not configured on the server. Set INTEGRATION_ENCRYPTION_KEY or the PUSH_VAPID_PUBLIC_KEY and PUSH_VAPID_PRIVATE_KEY deployment secrets.', 'warning') : ''}
       ${iosNeedsInstall ? notice('On iPhone, open this page in Safari, tap Share, then Add to Home Screen. Open Avenoris from the home screen before you enable notifications.', 'warning') : ''}
-      ${!supportedApi ? notice('This browser cannot receive Web Push. Use a current Chrome, Edge or Safari on a compatible device.', 'warning') : ''}
+      ${!supportedApi ? notice('This browser cannot receive Web Push. Use a current Chrome, Edge or Safari on a compatible device. The in-app inbox still works.', 'warning') : ''}
+      ${blocked ? notice('Notifications are blocked for this site. Open the browser site settings, allow notifications, then reload Avenoris.', 'warning') : ''}
       <div class="form-actions" style="margin-top:12px">
-        <button class="button primary" type="button" data-push-enable ${configured && supportedApi ? '' : 'disabled'}>Enable Avenoris notifications</button>
+        <button class="button primary" type="button" data-push-enable ${canEnable ? '' : 'disabled'}>${permission === 'granted' && active.length ? 'Refresh this device' : 'Enable phone notifications'}</button>
         <button class="button secondary" type="button" data-push-test ${active.length ? '' : 'disabled'}>Send test notification</button>
+        ${active.length ? `<button class="button ghost" type="button" data-push-disable>Remove this device</button>` : ''}
       </div>
-      ${(push?.subscriptions || []).length ? `<div class="table-wrap" style="margin-top:14px"><table><thead><tr><th>Device</th><th>Status</th><th>Last success</th><th>Last error</th></tr></thead><tbody>
-        ${push.subscriptions.map((row) => `<tr><td>${esc(short(row.device || row.endpointHost, 42))}</td><td>${esc(row.status)}</td><td>${row.lastSuccessAt ? esc(date(row.lastSuccessAt)) : 'never'}</td><td>${esc(short(row.error || '—', 60))}</td></tr>`).join('')}
-      </tbody></table></div>` : '<div class="small-empty" style="margin-top:12px">No device subscribed yet.</div>'}
+      ${(push?.subscriptions || []).length ? `<div class="table-wrap" style="margin-top:14px"><table class="push-device-table"><thead><tr><th>Device</th><th>Status</th><th>Last success</th></tr></thead><tbody>
+        ${push.subscriptions.map((row) => `<tr><td>${esc(short(row.device || row.endpointHost, 42))}</td><td>${esc(row.status)}</td><td>${row.lastSuccessAt ? esc(date(row.lastSuccessAt)) : 'never'}</td></tr>`).join('')}
+      </tbody></table></div>${(push.subscriptions || []).some((row) => row.error) ? `<p class="section-note">${esc(short((push.subscriptions || []).find((row) => row.error)?.error || '', 160))}</p>` : ''}` : '<div class="small-empty" style="margin-top:12px">No device subscribed yet. This account gets in-app notifications only.</div>'}
       <form id="push-preferences-form" style="margin-top:16px">
         <p class="eyebrow">Which messages</p>
         <div class="push-preferences">
-          ${(push?.categories || []).map((category) => `<label class="memory-check"><input type="checkbox" name="category" value="${esc(category.id)}" ${push?.preferences?.[category.id] ? 'checked' : ''}> <span><strong>${esc(category.label)}</strong><span class="panel-meta">${esc(category.description)}</span></span></label>`).join('') || '<p class="section-note">Notification categories load with the automation page.</p>'}
+          ${(push?.categories || []).map((category) => `<label class="memory-check"><input type="checkbox" name="category" value="${esc(category.id)}" ${push?.preferences?.[category.id] ? 'checked' : ''}> <span><strong>${esc(category.label)}</strong><span class="panel-meta">${esc(category.description)}</span></span></label>`).join('') || '<p class="section-note">Notification categories load with this page. Reload if the list stays empty.</p>'}
         </div>
         <div class="form-actions"><button class="button secondary small" type="submit" ${push?.categories ? '' : 'disabled'}>Save notification choices</button></div>
       </form>
       <div class="push-event-log">
         <p class="eyebrow">Recent notification attempts</p>
-        <p class="section-note">Every attempt is stored before delivery. A failed or suppressed push stays visible here even when no device received it.</p>
+        <p class="section-note">Every attempt is stored before delivery. A failed or suppressed push stays visible here even when no device received it. Sent means the push service accepted it, not that a phone showed it.</p>
         ${(push?.events || []).length ? (push.events || []).slice(0, 10).map((event) => {
           const tone = event.status === 'sent'
             ? 'live'
@@ -3798,11 +3821,11 @@ function renderPushSettingsPanel() {
             failed: 'Failed',
             no_subscription: 'No device',
             suppressed: 'Category off',
-            pending: 'Pending'
+            pending: 'Queued'
           }[event.status] || event.status;
           return `<div class="push-event">
             <div class="push-event-main"><strong>${esc(event.title)}</strong><span>${esc(short(event.body, 160))}</span></div>
-            <div class="push-event-meta"><span class="state ${tone}"><span class="status-dot ${tone === 'live' ? 'live' : tone}" aria-hidden="true"></span>${esc(label)}</span><small>${esc(date(event.createdAt))}</small>${event.error ? `<small class="push-event-error">${esc(short(event.error, 120))}</small>` : ''}</div>
+            <div class="push-event-meta"><span class="state ${tone}"><span class="status-dot ${tone === 'live' ? 'live' : tone}" aria-hidden="true"></span>${esc(label)}</span><small>${esc(date(event.createdAt))}</small>${event.confirmed ? '<small>confirmed on device</small>' : ''}${event.error ? `<small class="push-event-error">${esc(short(event.error, 120))}</small>` : ''}</div>
           </div>`;
         }).join('') : '<div class="small-empty" style="margin-top:10px">No notification attempts stored yet.</div>'}
       </div>
@@ -3810,16 +3833,27 @@ function renderPushSettingsPanel() {
   </section>`;
 }
 
+function refreshNotificationSurface() {
+  if (['notifications', 'settings', 'workspace-settings'].includes(state.route)) renderPage();
+}
+
 async function enablePushNotifications() {
   if (state.pushBusy) return;
   state.pushBusy = true;
   try {
-    const push = state.data?.automations?.notifications;
+    const push = notificationsData();
     if (!push?.configured || !push?.vapidPublic) throw new Error('Push is not configured on the server yet.');
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error('This browser cannot receive Web Push.');
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      throw new Error('This browser cannot receive Web Push. The in-app inbox keeps working.');
+    }
+    if (Notification.permission === 'denied') {
+      throw new Error('Notifications are blocked for this site. Allow them in the browser settings, then reload Avenoris.');
+    }
+    /* Permission is requested only from this explicit click. */
     const permission = await Notification.requestPermission();
-    if (permission !== 'granted') throw new Error('Notification permission was not granted. Allow it in the browser settings and try again.');
-    const registration = await navigator.serviceWorker.ready;
+    if (permission !== 'granted') throw new Error('Notification permission was not granted. The in-app inbox keeps working.');
+    const registration = await navigator.serviceWorker.getRegistration();
+    if (!registration) throw new Error('The Avenoris worker is not ready. Reload the app and try again.');
     const existing = await registration.pushManager.getSubscription();
     const subscription = existing || await registration.pushManager.subscribe({
       userVisibleOnly: true,
@@ -3830,13 +3864,22 @@ async function enablePushNotifications() {
       headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
       body: JSON.stringify({ subscription: subscription.toJSON() })
     });
-    const test = await api('/api/business/notifications/test', {
-      method: 'POST',
-      headers: { 'x-csrf-token': state.me.csrfToken }
-    });
-    if (!test.delivered) throw new Error(test.event?.error || 'The push service did not accept the test message.');
-    toast('Notifications enabled and a real test push was sent.');
-    await refreshAutomations();
+    state.pushSyncedAt = Date.now();
+    let testFailure = null;
+    try {
+      const test = await api('/api/business/notifications/test', {
+        method: 'POST',
+        headers: { 'x-csrf-token': state.me.csrfToken }
+      });
+      if (!test.delivered) testFailure = test.event?.error || 'The push service did not accept the test message.';
+    } catch (error) {
+      testFailure = error.message;
+    }
+    await refreshNotifications({ render: false });
+    refreshNotificationSurface();
+    toast(testFailure
+      ? `This device is subscribed, but the test push was not accepted: ${testFailure}`
+      : 'This device is subscribed. The push service accepted a test message; check the phone to confirm it appeared.');
   } catch (error) {
     toast(error.message);
   } finally {
@@ -3850,11 +3893,69 @@ async function sendTestPush() {
       method: 'POST',
       headers: { 'x-csrf-token': state.me.csrfToken }
     });
-    if (result.delivered) toast('Test push accepted by the push service.');
-    else toast(result.event?.error || 'No device accepted the test push.');
-    await refreshAutomations();
+    if (result.delivered) toast('The push service accepted the test message. Check this phone to confirm it appeared.');
+    else toast(result.event?.error || 'No device accepted the test push. Enable this device first.');
+    await refreshNotifications({ render: false });
+    refreshNotificationSurface();
   } catch (error) {
     toast(error.message);
+  }
+}
+
+async function disablePushNotifications() {
+  if (state.pushBusy) return;
+  if (!window.confirm('Remove this device from Avenoris notifications? The in-app inbox stays available.')) return;
+  state.pushBusy = true;
+  try {
+    let endpoint = '';
+    let subscription = null;
+    if ('serviceWorker' in navigator) {
+      const registration = await navigator.serviceWorker.getRegistration().catch(() => null);
+      subscription = await registration?.pushManager?.getSubscription?.().catch(() => null) || null;
+      endpoint = subscription?.endpoint || '';
+    }
+    if (endpoint) {
+      await api('/api/business/notifications/unsubscribe', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+        body: JSON.stringify({ endpoint })
+      });
+    }
+    await subscription?.unsubscribe?.().catch(() => null);
+    state.pushSyncedAt = 0;
+    await refreshNotifications({ render: false });
+    refreshNotificationSurface();
+    toast(endpoint ? 'This device was removed from phone notifications.' : 'No browser subscription was stored for this device.');
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    state.pushBusy = false;
+  }
+}
+
+/* Renew the server copy after a browser restarted or the endpoint rotated.
+   This never asks for permission and never creates a new subscription. */
+async function syncPushDevice({ force = false } = {}) {
+  if (state.pushSyncedAt && !force && Date.now() - state.pushSyncedAt < 6 * 60 * 60 * 1000) return;
+  const push = notificationsData();
+  if (!push?.configured || !push?.vapidPublic) return;
+  /* Renew a record this account already chose to keep. A removed device must
+     stay removed; only the explicit Enable button creates it again. */
+  if (!(push.subscriptions || []).some((row) => row.status === 'active')) return;
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return;
+  if (Notification.permission !== 'granted') return;
+  try {
+    const registration = await navigator.serviceWorker.getRegistration();
+    const subscription = await registration?.pushManager?.getSubscription?.();
+    if (!subscription) return;
+    await api('/api/business/notifications/subscribe', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({ subscription: subscription.toJSON() })
+    });
+    state.pushSyncedAt = Date.now();
+  } catch {
+    /* The inbox remains the fallback. No silent activation is attempted. */
   }
 }
 
@@ -3873,7 +3974,7 @@ async function requestPaidApproval() {
 
 async function savePushPreferences(form) {
   const categories = {};
-  for (const category of state.data?.automations?.notifications?.categories || []) {
+  for (const category of notificationsData()?.categories || []) {
     categories[category.id] = Boolean(form.querySelector(`input[value="${category.id}"]`)?.checked);
   }
   try {
@@ -3883,7 +3984,8 @@ async function savePushPreferences(form) {
       body: JSON.stringify({ categories })
     });
     toast('Notification choices saved.');
-    await refreshAutomations();
+    await refreshNotifications({ render: false });
+    refreshNotificationSurface();
   } catch (error) {
     toast(error.message);
   }
@@ -4403,7 +4505,7 @@ function renderWorkspaceSettingsPage() {
         ${panel('Session', 'browser', `<div class="panel-body"><p class="section-note">The session cookie is HttpOnly, host-only and SameSite=Lax. The CSRF token stays in memory and every mutation checks the exact origin.</p><div class="fact-list" style="margin-top:12px"><div class="fact-row"><span>Tenant source</span><strong>server session</strong></div><div class="fact-row"><span>Client tenant id</span><strong>not accepted</strong></div></div></div>`)}
         ${installPanel()}
         ${passwordPanel()}
-        ${isOwner() ? renderPushSettingsPanel() : ''}
+        ${renderPushSettingsPanel()}
       </div>
     </div>`;
 }
@@ -5201,12 +5303,20 @@ const LEAD_STATUS_META = Object.freeze({
 
 const NOTIFICATION_CATEGORY_LABELS = Object.freeze({
   lead_found: 'Potential customer found',
+  customer_request: 'Customer request',
+  proposal_review: 'Proposal review',
+  workflow_validated: 'Workflow validated',
+  workflow_activated: 'Automation activated',
+  workflow_paused: 'Automation paused',
+  automation_completed: 'Automation completed',
   automation_failed: 'Automation failed',
   automation_repeated_failure: 'Automation keeps failing',
   integration_disconnected: 'Integration needs attention',
   approval_needed: 'Approval needed',
   agent_blocked: 'Agent blocked',
   critical_error: 'System error',
+  test_notification: 'Test notification',
+  security_event: 'Security event',
   task_completed: 'Task completed'
 });
 
@@ -5495,21 +5605,59 @@ async function refreshLeads() {
   }
 }
 
-async function refreshNotifications({ render = true } = {}) {
+async function refreshNotifications({ render = true, quiet = false } = {}) {
   try {
+    const before = Number(state.data?.notifications?.unread ?? -1);
     const data = await api('/api/business/notifications');
     state.data.notifications = data;
     state.notificationsLoaded = true;
-    renderNav();
+    if (quiet && before === Number(data.unread || 0)) renderMobileNav();
+    else renderNav();
     if (render && state.route === 'notifications') renderPage();
+    syncPushDevice();
     return data;
   } catch (error) {
+    if (quiet) return null;
     state.data.notifications = { __unavailable: true, message: error.message, events: [], unread: 0, subscriptions: [], configured: false };
     state.notificationsLoaded = true;
     renderNav();
     if (render && state.route === 'notifications') renderPage();
     return null;
   }
+}
+
+function startNotificationPolling() {
+  clearInterval(state.notificationPollTimer);
+  state.notificationPollTimer = setInterval(() => {
+    if (document.hidden || !state.me?.activeBusiness) return;
+    refreshNotifications({ render: false, quiet: true });
+  }, 30_000);
+  if (!startNotificationPolling.bound) {
+    startNotificationPolling.bound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && state.me?.activeBusiness) {
+        refreshNotifications({ render: false, quiet: true });
+      }
+    });
+  }
+}
+
+/* A push click opens the target with ?notification=<id>. Mark it read after the
+   session and tenant are verified, then remove the query from the address. */
+function handleNotificationQuery() {
+  const id = new URLSearchParams(location.search).get('notification') || '';
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return;
+  const url = new URL(location.href);
+  url.searchParams.delete('notification');
+  history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+  markNotificationRead(id, { silent: true, render: false });
+}
+
+async function openNotification(id, href) {
+  if (id) await markNotificationRead(id, { silent: true, render: false });
+  const target = safeInternalHref(href, '/os/#notifications');
+  const fragment = target.includes('#') ? target.slice(target.indexOf('#') + 1) : 'notifications';
+  location.hash = fragment || 'notifications';
 }
 
 function applyLeadFilters() {
@@ -5625,7 +5773,7 @@ function homeNotificationRows() {
   const data = notificationsData();
   if (!data) return `<div class="small-empty">Notification data is unavailable. Nothing is inferred.</div>`;
   const events = (data.events || []).filter((event) => !event.readAt).slice(0, 3);
-  return events.length ? events.map((event) => `<a class="notification-mini" href="${esc(safeInternalHref(event.url))}"><span class="notification-mini-mark">${statusDot(event.severity === 'critical' ? 'failed' : event.severity === 'info' ? 'active' : 'attention')}</span><span><strong>${esc(event.title || 'Notification')}</strong><small>${esc(short(event.body || '', 72))}</small></span><time>${esc(relative(event.createdAt))}</time></a>`).join('') : `<div class="small-empty">No unread notification. The backend record is visible on the notification page.</div>`;
+  return events.length ? events.map((event) => `<button class="notification-mini" type="button" data-notification-open="${esc(event.id)}" data-notification-href="${esc(safeInternalHref(event.url))}"><span class="notification-mini-mark">${statusDot(event.severity === 'critical' ? 'failed' : event.severity === 'info' ? 'active' : 'attention')}</span><span><strong>${esc(event.title || 'Notification')}</strong><small>${esc(short(event.body || '', 72))}</small></span><time>${esc(relative(event.createdAt))}</time></button>`).join('') : `<div class="small-empty">No unread notification. The backend record is visible on the notification page.</div>`;
 }
 
 function notificationStatusMeta(event) {
@@ -5654,7 +5802,7 @@ function notificationEventRow(event) {
       <div class="notification-meta"><span>${esc(relative(event.createdAt))}</span>${event.delivered !== undefined ? `<span>${number(event.delivered || 0)} / ${number(event.attempted || 0)} devices</span>` : ''}${event.confirmedAt ? `<span>confirmed ${esc(relative(event.confirmedAt))}</span>` : ''}${event.error ? `<span class="notification-error">${esc(event.error)}</span>` : ''}</div>
     </div>
     <div class="notification-actions">
-      <a class="button small secondary" href="${esc(safeInternalHref(event.url))}">Open</a>
+      <button class="button small secondary" type="button" data-notification-open="${esc(event.id)}" data-notification-href="${esc(safeInternalHref(event.url))}">Open</button>
       ${event.readAt ? '<span class="notification-read">Read</span>' : `<button class="button small ghost" type="button" data-notification-read="${esc(event.id)}">Mark read</button>`}
     </div>
   </article>`;
@@ -5674,7 +5822,7 @@ function renderNotificationsPage() {
     `)}
     ${envelope?.__unavailable ? notice(envelope.message || 'The notification API is unavailable. Nothing is shown as delivered.', 'warning') : ''}
     ${data ? metrics([
-      { label: 'Stored events', count: events.length, note: 'From this workspace' },
+      { label: 'Recent events', count: events.length, note: 'From your visible events' },
       { label: 'Unread', count: unread, note: 'Open one to act', signal: unread > 0 },
       { label: 'Delivery problems', count: failed, note: 'Failed or partial attempts' },
       { label: 'Push endpoints', count: subscriptions.length, note: 'Stored subscription records' }
@@ -5690,12 +5838,13 @@ function renderNotificationsPage() {
       </section>
       <aside class="stack">
         ${panel('Push delivery', data?.configured ? 'configured' : 'not configured', `<div class="panel-body"><p class="section-note" style="margin-top:0">${esc(notificationDeliveryLabel())}. The inbox is the fallback when a device is not subscribed or a push fails.</p><div class="fact-list"><div class="fact-row"><span>Subscriptions</span><strong>${number(subscriptions.length)}</strong></div><div class="fact-row"><span>Active events</span><strong>${number(unread)} unread</strong></div></div><button class="button secondary wide" style="margin-top:12px" type="button" data-route="workspace-settings">${icon('settings')} Open notification settings</button></div>`)}
-        ${panel('What gets notified', 'stored categories', `<div class="panel-body"><p class="section-note" style="margin-top:0">Qualified potential customers, failed automations, blocked agents and pending approvals can create an event. A delivery attempt is recorded; Avenoris never marks a device delivery as successful without the push service response.</p><button class="text-link" type="button" data-route="leads">Open potential customers ${icon('arrow')}</button></div>`)}
+        ${panel('What gets notified', 'stored categories', `<div class="panel-body"><p class="section-note" style="margin-top:0">New customer requests, proposals, workflow validation and activation, approvals, completed or failed automations, disconnected integrations and security changes can create an event. A delivery attempt is recorded; Avenoris never marks a device delivery as successful without the push service response.</p><button class="text-link" type="button" data-route="leads">Open potential customers ${icon('arrow')}</button></div>`)}
       </aside>
-    </div>`;
+    </div>
+    ${renderPushSettingsPanel()}`;
 }
 
-async function markNotificationRead(id) {
+async function markNotificationRead(id, { silent = false, render = true } = {}) {
   if (!id || state.notificationsBusy) return;
   state.notificationsBusy = true;
   try {
@@ -5706,11 +5855,12 @@ async function markNotificationRead(id) {
     const event = data?.events?.find((row) => row.id === id);
     if (event) event.readAt = new Date().toISOString();
     if (data) data.unread = Number(result.unread || 0);
-    renderNav();
-    renderPage();
-    toast('Notification marked read.');
+    if (silent) renderMobileNav();
+    else renderNav();
+    if (render && state.route === 'notifications') renderPage();
+    if (!silent) toast('Notification marked read.');
   } catch (error) {
-    toast(error.message);
+    if (!silent) toast(error.message);
   } finally {
     state.notificationsBusy = false;
   }
@@ -7646,9 +7796,13 @@ function init() {
     const leadFilter = target.closest('[data-lead-filter]');
     if (leadFilter) { event.preventDefault(); state.leadStatus = leadFilter.dataset.leadFilter || 'all'; renderPage(); return; }
     if (target.closest('[data-lead-refresh]')) { event.preventDefault(); refreshLeads(); return; }
+    if (target.closest('#bell-button')) { event.preventDefault(); navigate('notifications'); return; }
+    const notificationOpen = target.closest('[data-notification-open]');
+    if (notificationOpen) { event.preventDefault(); openNotification(notificationOpen.dataset.notificationOpen, notificationOpen.dataset.notificationHref); return; }
     const notificationRead = target.closest('[data-notification-read]');
     if (notificationRead) { event.preventDefault(); markNotificationRead(notificationRead.dataset.notificationRead); return; }
     if (target.closest('[data-notification-read-all]')) { event.preventDefault(); markAllNotificationsRead(); return; }
+    if (target.closest('[data-push-disable]')) { event.preventDefault(); disablePushNotifications(); return; }
     const customerNew = target.closest('[data-customer-new]');
     if (customerNew) { event.preventDefault(); openCustomerCreate(); return; }
     const customerOpen = target.closest('[data-customer-open]');

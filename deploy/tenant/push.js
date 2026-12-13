@@ -24,6 +24,36 @@ export const NOTIFICATION_CATEGORIES = Object.freeze({
     description: "Public research found a qualified business that may need automation.",
     default: true,
   },
+  customer_request: {
+    label: "New customer request",
+    description: "A business asked for an Avenoris workspace. Platform owner only.",
+    default: true,
+  },
+  proposal_review: {
+    label: "Proposal needs review",
+    description: "A customer submitted an automation proposal for an owner decision.",
+    default: true,
+  },
+  workflow_validated: {
+    label: "Workflow validation finished",
+    description: "A proposal passed its delivery checks and can be activated.",
+    default: true,
+  },
+  workflow_activated: {
+    label: "Automation activated",
+    description: "A workflow and its trigger were switched on.",
+    default: true,
+  },
+  workflow_paused: {
+    label: "Automation paused",
+    description: "A workflow and its trigger were paused.",
+    default: true,
+  },
+  automation_completed: {
+    label: "Automation completed",
+    description: "A scheduled or triggered automation finished successfully.",
+    default: true,
+  },
   automation_failed: {
     label: "Automation failed",
     description: "A scheduled or manual automation run failed.",
@@ -54,6 +84,16 @@ export const NOTIFICATION_CATEGORIES = Object.freeze({
     description: "A server-side error stopped real work.",
     default: true,
   },
+  security_event: {
+    label: "Security event",
+    description: "A password, session or access change was recorded on your account.",
+    default: true,
+  },
+  test_notification: {
+    label: "Test notification",
+    description: "A test push you requested from notification settings.",
+    default: true,
+  },
   task_completed: {
     label: "Task completed",
     description: "An agent task finished. Off by default because it is frequent.",
@@ -62,6 +102,29 @@ export const NOTIFICATION_CATEGORIES = Object.freeze({
 });
 
 export const NOTIFICATION_CATEGORY_IDS = Object.freeze(Object.keys(NOTIFICATION_CATEGORIES));
+
+/* These events only exist in the platform owner's own desk. A customer must not
+   see a switch for a message that can never be delivered to them. */
+const PLATFORM_ONLY_CATEGORY_IDS = Object.freeze([
+  "customer_request",
+  "proposal_review",
+  "workflow_validated",
+]);
+
+/* platform: only a user with platform_role = 'platform_owner'.
+   customer: only a normal customer member of the business.
+   business: every active member of the business. */
+export const NOTIFICATION_AUDIENCES = Object.freeze(["platform", "customer", "business"]);
+
+function normalizeAudience(value) {
+  return NOTIFICATION_AUDIENCES.includes(value) ? value : "business";
+}
+
+function audienceClause(platformRole) {
+  return platformRole === "platform_owner"
+    ? "e.audience IN ('platform', 'business')"
+    : "e.audience IN ('customer', 'business')";
+}
 
 export class PushError extends Error {
   constructor(code, message, status = 400, detail = null) {
@@ -137,7 +200,55 @@ function timingSafeEqual(left, right) {
 
 /* --------------------------------------------------------------- VAPID keys */
 
+function vapidSubject(env) {
+  const origin = String(env?.APP_ORIGIN || "https://avenoris.tech").replace(/\/+$/, "");
+  const host = (() => {
+    try {
+      return new URL(origin).hostname;
+    } catch {
+      return "avenoris.tech";
+    }
+  })();
+  return typeof env?.PUSH_VAPID_SUBJECT === "string" && /^(mailto:|https:)/.test(env.PUSH_VAPID_SUBJECT)
+    ? env.PUSH_VAPID_SUBJECT
+    : `mailto:owner@${host}`;
+}
+
+/* A deployment may hold one VAPID pair in secrets. That key never enters D1.
+   When both values are absent, the per-workspace generated pair is used. A
+   partial or malformed pair fails closed instead of signing with another key
+   than the browser subscribed to. */
+function envVapid(env) {
+  const publicKey = String(env?.PUSH_VAPID_PUBLIC_KEY || "").trim();
+  const privateKey = String(env?.PUSH_VAPID_PRIVATE_KEY || "").trim();
+  if (!publicKey && !privateKey) return null;
+  if (!publicKey || !privateKey) {
+    throw new PushError(
+      "PUSH_ENV_KEY_INCOMPLETE",
+      "Set both PUSH_VAPID_PUBLIC_KEY and PUSH_VAPID_PRIVATE_KEY, or neither.",
+      503,
+    );
+  }
+  const publicBytes = fromBase64url(publicKey);
+  const privateBytes = fromBase64url(privateKey);
+  if (publicBytes.length !== 65 || publicBytes[0] !== 4 || privateBytes.length !== 32) {
+    throw new PushError(
+      "PUSH_ENV_KEY_INVALID",
+      "PUSH_VAPID_PUBLIC_KEY must be a 65-byte P-256 point and PUSH_VAPID_PRIVATE_KEY must be 32 bytes, both base64url.",
+      503,
+    );
+  }
+  return {
+    vapid_public: base64url(publicBytes),
+    vapid_private_enc: null,
+    subject: vapidSubject(env),
+    source: "env",
+  };
+}
+
 export async function ensureVapidSettings({ platformStore, env, businessId, now = nowIso() }) {
+  const deployment = envVapid(env);
+  if (deployment) return deployment;
   const existing = await platformStore.first(
     "SELECT * FROM push_settings WHERE business_id = ? LIMIT 1",
     businessId,
@@ -163,18 +274,7 @@ export async function ensureVapidSettings({ platformStore, env, businessId, now 
     fromBase64url(publicJwk.y),
   );
   const vapidPublic = base64url(rawPublic);
-  const origin = String(env?.APP_ORIGIN || "https://avenoris.tech").replace(/\/+$/, "");
-  const host = (() => {
-    try {
-      return new URL(origin).hostname;
-    } catch {
-      return "avenoris.tech";
-    }
-  })();
-  const subject =
-    typeof env?.PUSH_VAPID_SUBJECT === "string" && /^(mailto:|https:)/.test(env.PUSH_VAPID_SUBJECT)
-      ? env.PUSH_VAPID_SUBJECT
-      : `mailto:owner@${host}`;
+  const subject = vapidSubject(env);
   const privateEnc = await sealJson(env, {
     x: privateJwk.x,
     y: privateJwk.y,
@@ -207,6 +307,27 @@ async function vapidPrivateKey(env, sealed) {
   return crypto.subtle.importKey(
     "jwk",
     { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, d: jwk.d, ext: true },
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["sign"],
+  );
+}
+
+async function deploymentVapidPrivateKey(env) {
+  const deployment = envVapid(env);
+  if (!deployment) throw new PushError("PUSH_ENV_KEY_MISSING", "No deployment VAPID key is set.", 503);
+  const publicBytes = fromBase64url(deployment.vapid_public);
+  const privateBytes = fromBase64url(String(env.PUSH_VAPID_PRIVATE_KEY));
+  return crypto.subtle.importKey(
+    "jwk",
+    {
+      kty: "EC",
+      crv: "P-256",
+      x: base64url(publicBytes.slice(1, 33)),
+      y: base64url(publicBytes.slice(33, 65)),
+      d: base64url(privateBytes),
+      ext: true,
+    },
     { name: "ECDSA", namedCurve: "P-256" },
     false,
     ["sign"],
@@ -353,6 +474,26 @@ export async function saveNotificationPreferences({
 
 /* ----------------------------------------------------------- subscriptions */
 
+function isPrivateHost(hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host === "::1") return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    );
+  }
+  /* Link-local IPv6 and unique-local IPv6, including the URL form `[fd00::1]`. */
+  if (/^(fe80|fc|fd)/i.test(host) && host.includes(":")) return true;
+  return false;
+}
+
 export async function savePushSubscription({
   platformStore,
   businessId,
@@ -371,9 +512,18 @@ export async function savePushSubscription({
   if (parsed.protocol !== "https:") {
     throw new PushError("PUSH_ENDPOINT_INSECURE", "The push endpoint must use HTTPS.", 400);
   }
+  if (endpoint.length > 2048 || isPrivateHost(parsed.hostname)) {
+    throw new PushError("PUSH_ENDPOINT_INVALID", "The push endpoint is not a public HTTPS service.", 400);
+  }
   const p256dh = String(subscription?.keys?.p256dh || "");
   const auth = String(subscription?.keys?.auth || "");
-  if (fromBase64url(p256dh).length !== 65 || fromBase64url(auth).length !== 16) {
+  let keysValid = false;
+  try {
+    keysValid = fromBase64url(p256dh).length === 65 && fromBase64url(auth).length === 16;
+  } catch {
+    keysValid = false;
+  }
+  if (!keysValid) {
     throw new PushError("PUSH_KEYS_INVALID", "The browser returned an invalid push key.", 400);
   }
   await platformStore.run(
@@ -420,28 +570,39 @@ async function deliverOne({ env, subscription, payload, vapid }) {
     auth: subscription.auth,
     payload,
   });
-  const privateKey = await vapidPrivateKey(env, vapid.vapid_private_enc);
+  const privateKey = vapid.source === "env"
+    ? await deploymentVapidPrivateKey(env)
+    : await vapidPrivateKey(env, vapid.vapid_private_enc);
   const audience = new URL(subscription.endpoint).origin;
   const jwt = await vapidJwt({
     privateKey,
     audience,
     subject: vapid.subject,
   });
-  const response = await fetch(subscription.endpoint, {
-    method: "POST",
-    headers: {
-      authorization: `vapid t=${jwt}, k=${vapid.vapid_public}`,
-      "content-encoding": "aes128gcm",
-      "content-type": "application/octet-stream",
-      ttl: String(PUSH_TTL_SECONDS),
-      urgency: String(payload.severity || "warning") === "critical" ? "high" : "normal",
-      "content-length": String(encrypted.body.length),
-    },
-    body: encrypted.body,
-    redirect: "manual",
-  });
-  await response.text().catch(() => "");
-  return { status: response.status, ok: response.ok };
+  /* A push service that never answers must not hold the workflow request open.
+     The caller records the failure and continues; the event stays stored. */
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const response = await fetch(subscription.endpoint, {
+      method: "POST",
+      headers: {
+        authorization: `vapid t=${jwt}, k=${vapid.vapid_public}`,
+        "content-encoding": "aes128gcm",
+        "content-type": "application/octet-stream",
+        ttl: String(PUSH_TTL_SECONDS),
+        urgency: String(payload.severity || "warning") === "critical" ? "high" : "normal",
+        "content-length": String(encrypted.body.length),
+      },
+      body: encrypted.body,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    await response.text().catch(() => "");
+    return { status: response.status, ok: response.ok };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 /* Public-safe event row for the notification inbox. */
@@ -461,7 +622,10 @@ export function notificationView(row) {
     confirmedAt: row.confirmed_at || null,
     confirmedCount: Number(row.confirmed_count || 0),
     error: row.error || null,
-    readAt: row.read_at || null,
+    audience: row.audience || "platform",
+    /* Read state is per person. Legacy business-wide read_at was backfilled into
+       notification_reads by migration 0030 and must not leak across members. */
+    readAt: row.user_read_at || null,
     createdAt: row.created_at,
     sentAt: row.sent_at,
   };
@@ -506,6 +670,31 @@ export async function confirmNotificationReceipt({
   return { confirmed: true, confirmedAt: now };
 }
 
+function cleanPreview(value, max) {
+  return String(value || "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+}
+
+/* Resolve the platform owner's own desk. Platform events live there, never in a
+   customer business, so a customer inbox cannot contain an owner decision. */
+export async function platformOwnerBusinessId(platformStore) {
+  const row = await platformStore.first(
+    `SELECT m.business_id
+       FROM business_memberships m
+       JOIN users u ON u.id = m.user_id
+      WHERE u.platform_role = 'platform_owner'
+        AND u.status = 'active'
+        AND m.status = 'active'
+        AND m.role = 'owner'
+      ORDER BY m.created_at ASC
+      LIMIT 1`,
+  );
+  return row?.business_id || null;
+}
+
 export async function notify({
   platformStore,
   env,
@@ -517,23 +706,30 @@ export async function notify({
   url = "/os/#automations",
   severity = "warning",
   force = false,
+  audience = "business",
+  userId = null,
 }) {
   if (!NOTIFICATION_CATEGORIES[category]) {
     throw new PushError("NOTIFICATION_CATEGORY_UNKNOWN", "Unknown notification category.", 400);
   }
+  const scope = normalizeAudience(audience);
+  const recipient = userId ? String(userId) : null;
   const now = nowIso();
   const id = crypto.randomUUID();
+  const storedDedupe = `${scope}:${recipient || "*"}:${String(dedupeKey || `${category}:${now}`)}`.slice(0, 240);
   const inserted = await platformStore.run(
     `INSERT OR IGNORE INTO notification_events
-       (id, business_id, category, dedupe_key, title, body, url, severity, status,
+       (id, business_id, audience, user_id, category, dedupe_key, title, body, url, severity, status,
         delivered, attempted, confirmed_count, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, 0, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, 0, ?)`,
     id,
     businessId,
+    scope,
+    recipient,
     category,
-    String(dedupeKey || `${category}:${now}`).slice(0, 240),
-    String(title || "Avenoris").slice(0, 120),
-    String(body || "").slice(0, 500),
+    storedDedupe,
+    cleanPreview(title || "Avenoris", 120),
+    cleanPreview(body || "", 500),
     String(url || "/os/#automations").slice(0, 300),
     ["info", "warning", "critical"].includes(severity) ? severity : "warning",
     now,
@@ -542,8 +738,24 @@ export async function notify({
     return { duplicate: true, delivered: 0, attempted: 0, event: null };
   }
   const subscriptions = await platformStore.all(
-    "SELECT * FROM push_subscriptions WHERE business_id = ? AND status = 'active'",
+    `SELECT s.*, u.platform_role
+       FROM push_subscriptions s
+       JOIN users u ON u.id = s.user_id
+       JOIN business_memberships m
+         ON m.user_id = s.user_id AND m.business_id = s.business_id AND m.status = 'active'
+      WHERE s.business_id = ? AND s.status = 'active'
+        AND (
+          (? = 'platform' AND u.platform_role = 'platform_owner')
+          OR (? = 'customer' AND u.platform_role = 'user')
+          OR (? = 'business')
+        )
+        AND (? IS NULL OR s.user_id = ?)`,
     businessId,
+    scope,
+    scope,
+    scope,
+    recipient,
+    recipient,
   );
   const preferences = new Map();
   for (const subscription of subscriptions) {
@@ -567,20 +779,17 @@ export async function notify({
     : subscriptions.filter(
         (subscription) => preferences.get(subscription.user_id)?.[category] === true,
       );
+  const readBack = () =>
+    platformStore
+      .first("SELECT * FROM notification_events WHERE id = ? LIMIT 1", id)
+      .then(notificationView);
   if (!subscriptions.length) {
     await platformStore.run(
       "UPDATE notification_events SET status = 'no_subscription', error = ? WHERE id = ?",
-      "No active push subscription. Open Avenoris Settings on your phone and enable notifications.",
+      "No active push subscription for this recipient. Open Avenoris notification settings and enable this device.",
       id,
     );
-    return {
-      duplicate: false,
-      delivered: 0,
-      attempted: 0,
-      event: notificationView(
-        await platformStore.first("SELECT * FROM notification_events WHERE id = ? LIMIT 1", id),
-      ),
-    };
+    return { duplicate: false, delivered: 0, attempted: 0, event: await readBack() };
   }
   if (!allowed.length) {
     await platformStore.run(
@@ -588,14 +797,7 @@ export async function notify({
       "This category is switched off for every subscribed device.",
       id,
     );
-    return {
-      duplicate: false,
-      delivered: 0,
-      attempted: 0,
-      event: notificationView(
-        await platformStore.first("SELECT * FROM notification_events WHERE id = ? LIMIT 1", id),
-      ),
-    };
+    return { duplicate: false, delivered: 0, attempted: 0, event: await readBack() };
   }
   let vapid;
   try {
@@ -606,20 +808,14 @@ export async function notify({
       String(error?.message || "Push signing is not configured.").slice(0, 400),
       id,
     );
-    return {
-      duplicate: false,
-      delivered: 0,
-      attempted: 0,
-      event: notificationView(
-        await platformStore.first("SELECT * FROM notification_events WHERE id = ? LIMIT 1", id),
-      ),
-    };
+    return { duplicate: false, delivered: 0, attempted: 0, event: await readBack() };
   }
   const payload = {
-    title: String(title || "Avenoris").slice(0, 120),
-    body: String(body || "").slice(0, 400),
+    title: cleanPreview(title || "Avenoris", 120),
+    body: cleanPreview(body || "", 400),
     url: String(url || "/os/#automations"),
     category,
+    audience: scope,
     severity,
     tag: String(dedupeKey || id).slice(0, 120),
     eventId: id,
@@ -692,17 +888,48 @@ export async function notify({
     delivered ? now : null,
     id,
   );
-  return {
-    duplicate: false,
-    delivered,
-    attempted,
-    event: notificationView(
-      await platformStore.first("SELECT * FROM notification_events WHERE id = ? LIMIT 1", id),
-    ),
-  };
+  return { duplicate: false, delivered, attempted, event: await readBack() };
 }
 
-export async function pushOverview({ platformStore, env, businessId, userId, publicOrigin = "" }) {
+/* Platform-owner notification. It is stored in the owner's own desk, not in the
+   customer tenant, so it can never appear in a customer inbox or push. */
+export async function notifyPlatform({
+  platformStore,
+  env,
+  category,
+  dedupeKey,
+  title,
+  body,
+  url = "/os/#platform",
+  severity = "warning",
+  force = false,
+  sourceBusinessId = "",
+}) {
+  const businessId = await platformOwnerBusinessId(platformStore);
+  if (!businessId) return { skipped: true, reason: "NO_PLATFORM_OWNER", delivered: 0, attempted: 0 };
+  return notify({
+    platformStore,
+    env,
+    businessId,
+    category,
+    dedupeKey: sourceBusinessId ? `${sourceBusinessId}:${dedupeKey}` : dedupeKey,
+    title,
+    body,
+    url,
+    severity,
+    force,
+    audience: "platform",
+  });
+}
+
+export async function pushOverview({
+  platformStore,
+  env,
+  businessId,
+  userId,
+  platformRole = "user",
+  publicOrigin = "",
+}) {
   let configured = false;
   let vapidPublic = null;
   let keyError = null;
@@ -713,25 +940,35 @@ export async function pushOverview({ platformStore, env, businessId, userId, pub
   } catch (error) {
     keyError = error?.message || "Push is not configured.";
   }
+  const visibility = audienceClause(platformRole);
   const [subscriptions, events, preferences, scheduler, unreadRow] = await Promise.all([
     platformStore.all(
       `SELECT id, endpoint, user_agent, status, last_success_at, last_failure_at, last_error, created_at
-         FROM push_subscriptions WHERE business_id = ? ORDER BY created_at DESC`,
+         FROM push_subscriptions
+        WHERE business_id = ? AND user_id = ?
+        ORDER BY created_at DESC`,
       businessId,
+      userId,
     ),
     platformStore.all(
-      "SELECT * FROM notification_events WHERE business_id = ? ORDER BY created_at DESC LIMIT 25",
+      `SELECT e.*, r.read_at AS user_read_at
+         FROM notification_events e
+         LEFT JOIN notification_reads r
+           ON r.notification_id = e.id AND r.user_id = ?
+        WHERE e.business_id = ?
+          AND ${visibility}
+          AND (e.user_id IS NULL OR e.user_id = ?)
+        ORDER BY e.created_at DESC LIMIT 25`,
+      userId,
       businessId,
+      userId,
     ),
     getNotificationPreferences({ platformStore, businessId, userId }),
     platformStore.first(
       "SELECT * FROM automation_scheduler WHERE business_id = ? LIMIT 1",
       businessId,
     ),
-    platformStore.first(
-      "SELECT COUNT(*) AS count FROM notification_events WHERE business_id = ? AND read_at IS NULL",
-      businessId,
-    ),
+    unreadCount(platformStore, { businessId, userId, platformRole }),
   ]);
   return {
     ok: true,
@@ -756,9 +993,12 @@ export async function pushOverview({ platformStore, env, businessId, userId, pub
       createdAt: row.created_at,
     })),
     preferences: preferences.categories,
-    categories: preferences.available,
+    categories:
+      platformRole === "platform_owner"
+        ? preferences.available
+        : preferences.available.filter((category) => !PLATFORM_ONLY_CATEGORY_IDS.includes(category.id)),
     events: events.map(notificationView),
-    unread: Number(unreadRow?.count || 0),
+    unread: Number(unreadRow?.count || unreadRow || 0),
     scheduler: scheduler
       ? {
           tokenIssuedAt: scheduler.token_issued_at,
@@ -781,10 +1021,19 @@ export async function pushOverview({ platformStore, env, businessId, userId, pub
   };
 }
 
-async function unreadCount(platformStore, businessId) {
+async function unreadCount(platformStore, { businessId, userId, platformRole }) {
   const row = await platformStore.first(
-    "SELECT COUNT(*) AS count FROM notification_events WHERE business_id = ? AND read_at IS NULL",
+    `SELECT COUNT(*) AS count
+       FROM notification_events e
+       LEFT JOIN notification_reads r
+         ON r.notification_id = e.id AND r.user_id = ?
+      WHERE e.business_id = ?
+        AND ${audienceClause(platformRole)}
+        AND (e.user_id IS NULL OR e.user_id = ?)
+        AND r.notification_id IS NULL`,
+    userId,
     businessId,
+    userId,
   );
   return Number(row?.count || 0);
 }
@@ -792,32 +1041,68 @@ async function unreadCount(platformStore, businessId) {
 export async function markNotificationRead({
   platformStore,
   businessId,
+  userId,
+  platformRole = "user",
   notificationId,
   now = nowIso(),
 }) {
-  const result = await platformStore.run(
-    `UPDATE notification_events SET read_at = COALESCE(read_at, ?)
-      WHERE business_id = ? AND id = ?`,
-    now,
-    businessId,
+  const visible = await platformStore.first(
+    `SELECT e.id
+       FROM notification_events e
+      WHERE e.id = ? AND e.business_id = ?
+        AND ${audienceClause(platformRole)}
+        AND (e.user_id IS NULL OR e.user_id = ?)
+      LIMIT 1`,
     notificationId,
+    businessId,
+    userId,
   );
-  if (Number(result?.meta?.changes || 0) === 0) {
+  if (!visible) {
     throw new PushError("NOTIFICATION_NOT_FOUND", "Notification not found.", 404);
   }
-  return { ok: true, unread: await unreadCount(platformStore, businessId) };
+  await platformStore.run(
+    `INSERT INTO notification_reads (notification_id, business_id, user_id, read_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (notification_id, user_id)
+     DO UPDATE SET read_at = notification_reads.read_at`,
+    notificationId,
+    businessId,
+    userId,
+    now,
+  );
+  return {
+    ok: true,
+    unread: await unreadCount(platformStore, { businessId, userId, platformRole }),
+  };
 }
 
-export async function markAllNotificationsRead({ platformStore, businessId, now = nowIso() }) {
+export async function markAllNotificationsRead({
+  platformStore,
+  businessId,
+  userId,
+  platformRole = "user",
+  now = nowIso(),
+}) {
   const result = await platformStore.run(
-    "UPDATE notification_events SET read_at = ? WHERE business_id = ? AND read_at IS NULL",
+    `INSERT OR IGNORE INTO notification_reads (notification_id, business_id, user_id, read_at)
+     SELECT e.id, e.business_id, ?, ?
+       FROM notification_events e
+       LEFT JOIN notification_reads r
+         ON r.notification_id = e.id AND r.user_id = ?
+      WHERE e.business_id = ?
+        AND ${audienceClause(platformRole)}
+        AND (e.user_id IS NULL OR e.user_id = ?)
+        AND r.notification_id IS NULL`,
+    userId,
     now,
+    userId,
     businessId,
+    userId,
   );
   return {
     ok: true,
     marked: Number(result?.meta?.changes || 0),
-    unread: await unreadCount(platformStore, businessId),
+    unread: await unreadCount(platformStore, { businessId, userId, platformRole }),
   };
 }
 

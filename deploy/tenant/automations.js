@@ -16,7 +16,7 @@
 
 import { briefText, calendarRead, gmailRead, GoogleReadError } from "./google-read.js";
 import { executeN8nTrigger, N8nError } from "./n8n.js";
-import { notify } from "./push.js";
+import { notify, notifyPlatform } from "./push.js";
 
 const SCHEDULER_STALE_MS = 15 * 60 * 1000;
 const RETRY_DELAY_MS = 2 * 60 * 1000;
@@ -741,11 +741,21 @@ async function notifyFailure({ platformStore, env, row, error, attempt, now }) {
     category: "automation_failed",
     dedupeKey: `automation:${row.id}:failure:${episode}`,
     title: "Avenoris — Automation failed",
-    body: `${row.name} for ${row.company_name || "this workspace"} failed: ${String(
-      error?.message || "unknown error",
-    ).slice(0, 180)}`,
+    body: "An automation run failed. Open Avenoris to inspect the error and retry when ready.",
     url: "/os/#automations",
     severity: "warning",
+    audience: "business",
+  }).catch(() => null);
+  await notifyPlatform({
+    platformStore,
+    env,
+    category: "automation_failed",
+    dedupeKey: `automation:${row.id}:failure:${episode}`,
+    title: "Avenoris — Automation failed",
+    body: "A customer automation failed. Open the Agency Center to inspect it.",
+    url: "/os/#platform",
+    severity: "warning",
+    sourceBusinessId: row.business_id,
   }).catch(() => null);
   /* Escalate at the third failure, then once per ten further failures in the
      same unresolved episode. The attempt number is not part of the previous
@@ -759,9 +769,21 @@ async function notifyFailure({ platformStore, env, row, error, attempt, now }) {
       category: "automation_repeated_failure",
       dedupeKey: `automation:${row.id}:repeat:${episode}:${attempt}`,
       title: "Avenoris — Automation keeps failing",
-      body: `${row.name} for ${row.company_name || "this workspace"} has failed ${attempt} times in a row. Open Avenoris to inspect the error.`,
+      body: "An automation keeps failing. Open Avenoris to inspect the error.",
       url: "/os/#automations",
       severity: "critical",
+      audience: "business",
+    }).catch(() => null);
+    await notifyPlatform({
+      platformStore,
+      env,
+      category: "automation_repeated_failure",
+      dedupeKey: `automation:${row.id}:repeat:${episode}:${attempt}`,
+      title: "Avenoris — Automation keeps failing",
+      body: "A customer automation keeps failing. Open the Agency Center to inspect it.",
+      url: "/os/#platform",
+      severity: "critical",
+      sourceBusinessId: row.business_id,
     }).catch(() => null);
   }
   const code = String(error?.code || "");
@@ -775,11 +797,21 @@ async function notifyFailure({ platformStore, env, row, error, attempt, now }) {
       category: "integration_disconnected",
       dedupeKey: `integration:${row.integration_label}:${now.slice(0, 10)}`,
       title: "Avenoris — Integration needs attention",
-      body: `${row.integration_label} is not usable for ${row.name}: ${String(
-        error?.message || "",
-      ).slice(0, 180)}`,
+      body: "A connected service needs to be reconnected. Open Integrations to repair it.",
       url: "/os/#integrations",
       severity: "critical",
+      audience: "business",
+    }).catch(() => null);
+    await notifyPlatform({
+      platformStore,
+      env,
+      category: "integration_disconnected",
+      dedupeKey: `integration:${row.integration_label}:${now.slice(0, 10)}`,
+      title: "Avenoris — Integration needs attention",
+      body: "A customer integration is disconnected. Open the Agency Center to inspect it.",
+      url: "/os/#platform",
+      severity: "critical",
+      sourceBusinessId: row.business_id,
     }).catch(() => null);
   }
 }
@@ -984,6 +1016,18 @@ export async function runAutomation({
     businessId,
     automationId,
   );
+  await notify({
+    platformStore,
+    env,
+    businessId,
+    category: "automation_completed",
+    dedupeKey: `automation:${automationId}:completed:${runId}`,
+    title: "Avenoris — Automation completed",
+    body: "An automation run finished successfully. Open Avenoris to see the result.",
+    url: "/os/#automations",
+    severity: "info",
+    audience: "business",
+  }).catch(() => null);
   return {
     skipped: false,
     automationId,

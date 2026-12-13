@@ -7,7 +7,7 @@
  * Every API call stays network-only; a failed API call is shown as a failed
  * API call, never as stale private data.
  */
-const VERSION = "avenoris-os-v24";
+const VERSION = "avenoris-os-v26";
 const SHELL = [
   "./",
   "./app.css",
@@ -16,6 +16,8 @@ const SHELL = [
   "./manifest.webmanifest",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
+  "./icons/icon-maskable-192.png",
+  "./icons/icon-maskable-512.png",
   "./icons/apple-touch-icon.png",
   "./fonts/geist-latin.woff2",
   "./fonts/geist-mono-latin.woff2",
@@ -107,7 +109,7 @@ self.addEventListener("push", (event) => {
     tag: data.tag ? String(data.tag).slice(0, 120) : undefined,
     renotify: false,
     requireInteraction: data.severity === "critical",
-    data: { url: data.url || "/os/" },
+    data: { url: data.url || "/os/", eventId: data.eventId || null },
   };
   event.waitUntil(
     (async () => {
@@ -133,16 +135,22 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const target = new URL(event.notification.data?.url || "/os/", self.location.origin).toString();
+  const target = new URL(event.notification.data?.url || "/os/", self.location.origin);
+  /* The app marks this event read after it verifies the session. A service
+     worker cannot read the CSRF token, so it never mutates the inbox itself. */
+  if (event.notification.data?.eventId) {
+    target.searchParams.set("notification", String(event.notification.data.eventId));
+  }
+  const href = target.toString();
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {
         if (client.url.startsWith(self.location.origin) && "focus" in client) {
-          client.navigate(target).catch(() => undefined);
+          client.navigate(href).catch(() => undefined);
           return client.focus();
         }
       }
-      return self.clients.openWindow(target);
+      return self.clients.openWindow(href);
     }),
   );
 });

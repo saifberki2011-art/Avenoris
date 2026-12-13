@@ -37,14 +37,17 @@ explicit manual action; it does not turn the schedule back on.
 
 A notification event moves through explicit states:
 
-- `pending`: stored, not sent yet.
+- `pending`: stored, not sent yet. The interface labels it **Queued**.
 - `sent`: the push service accepted the message (HTTP 2xx). This does not prove
   that the phone showed it.
-- `confirmed`: the service worker on the device posted a receipt. The event and
-  the device must belong to the same business. A repeated receipt increments
-  `confirmed_count` and keeps the first `confirmed_at`.
-- `partial`, `failed`, `no_subscription`, `suppressed`: the reason is stored on
-  the event and shown in the notification inbox.
+- An event can also be **confirmed**: the service worker on the device posted a
+  receipt. The event and the device must belong to the same business. A repeated
+  receipt increments `confirmed_count` and keeps the first `confirmed_at`.
+- `partial`: at least one device accepted the push and another failed.
+- `failed`, `no_subscription`, `suppressed`: the reason is stored on the event
+  and shown in the notification inbox.
+- A **subscription** becomes `expired` after HTTP 404/410. The event records the
+  failed attempt; the subscription must be created again by the user.
 
 A receipt from another device, another business or an event that was never sent
 is refused. The receipt route reveals nothing about why.
@@ -132,34 +135,73 @@ heartbeat, so the scheduler must prove itself again with the new key.
 The owner can also press **Run due now** while the app is open. That is a manual
 tick and does not replace a cron.
 
+## Notification audiences
+
+Every event has one audience and an optional user:
+
+- `platform`: only the platform owner sees it. It is stored in the owner's own
+  desk business, never in a customer tenant. New customer requests, proposal
+  reviews and workflow validation results use this audience.
+- `customer`: only a non-owner member of the workspace sees it. Workflow status,
+  approvals, completions, failures and disconnect warnings use this audience.
+- `business`: every active member of that workspace can see it, unless `user_id`
+  narrows it to one person (for example a password-change event).
+
+Read state is per user in `notification_reads`. Two members of one business no
+longer share an unread badge, and a legacy `read_at` value is backfilled once by
+migration `0030_notification_delivery`.
+
+Notification routes are available to every active member. Automation
+create/update/run routes remain owner-only. A request body cannot select a
+business or another user's subscription.
+
 ## Web Push
 
-- The server generates one VAPID P-256 key pair per workspace. The private half
-  is sealed with `INTEGRATION_ENCRYPTION_KEY`.
+- The server uses a deployment VAPID pair when both `PUSH_VAPID_PUBLIC_KEY` and
+  `PUSH_VAPID_PRIVATE_KEY` are set. Otherwise it generates one P-256 pair per
+  workspace and seals the private half with `INTEGRATION_ENCRYPTION_KEY`.
+- A partial or malformed deployment pair fails closed. It never signs with a
+  different key than the browser subscribed to.
 - A browser subscription stores the endpoint, `p256dh`, `auth`, the user and a
   device label. No browser private key reaches the server.
 - Each push is encrypted with RFC 8291 (`aes128gcm`) and signed with RFC 8292
   VAPID. The test suite decrypts a real body with the device's private key.
 - HTTP 404/410 marks the subscription `expired`. Other failures increment a
-  counter and keep the error.
-- Every notification event is stored before delivery. A dedupe key stops the
-  same unresolved failure from paging the owner again. The repeated-failure
+  counter and keep the error. A repeated subscribe renews the same endpoint
+  instead of creating a duplicate row.
+- Every notification event is stored before delivery. Duplicate events are
+  stopped by an audience-and-user-scoped dedupe key. A repeated failure
   escalation fires at the third failure and then once per ten further failures
   in the same unresolved episode, not on every retry.
 - If no device is subscribed, or every device switched that category off, the
   event is stored as `no_subscription` or `suppressed`. It stays visible under
   Settings → Phone notifications → **Recent notification attempts**, together
   with delivered, partial and failed attempts.
-- Qualified potential customers use the `lead_found` category. The event is
-  stored before delivery and links to `/os/#leads/<id>`; the Notifications tab
-  shows unread/read state and is the fallback when no device is subscribed.
-  There is no send action for a lead or its draft.
+- A tap opens the linked screen and adds `?notification=<eventId>`. After the
+  session is verified, the app marks that event read. A service worker never
+  mutates the inbox without the user's authenticated app.
+
+### Deployment configuration
+
+Web Push needs HTTPS. Set these as deployment secrets; do not commit them and do
+not paste them into chat:
+
+| Secret | Required | Format |
+| --- | --- | --- |
+| `PUSH_VAPID_PUBLIC_KEY` | Optional pair | 65-byte uncompressed P-256 point, base64url |
+| `PUSH_VAPID_PRIVATE_KEY` | Optional pair | 32-byte P-256 scalar, base64url |
+| `PUSH_VAPID_SUBJECT` | Recommended | `mailto:` or `https:` contact for the push service |
+| `INTEGRATION_ENCRYPTION_KEY` | Needed for the generated fallback | 32-byte base64/hex key or passphrase |
+
+Generate a pair with `bunx web-push generate-vapid-keys`. Set both VAPID values
+or neither. Changing a deployment pair makes every existing browser
+subscription stale; each member must enable phone notifications again.
 
 ### iPhone
 
 iOS 16.4 or newer is required. In Safari: Share → Add to Home Screen. Open
 Avenoris from the home screen, then open Settings → Phone notifications →
-Enable Avenoris notifications. Safari on iOS does not deliver Web Push to a
+**Enable phone notifications**. Safari on iOS does not deliver Web Push to a
 normal tab.
 
 ### Android and Windows
@@ -178,9 +220,25 @@ Verified in `deploy/check-automations.mjs`:
 - An expired endpoint (HTTP 410) is marked and the failure is stored.
 - Preferences suppress a category and the event is still recorded.
 
+Verified in `deploy/simulate-noordside-acceptance.mjs` against the real Worker
+and an isolated D1 database:
+
+- A new customer request, proposal, validation, activation, pause, approval,
+  completion, failure, integration disconnect and password change each create a
+  stored event.
+- The customer reads its inbox without owner access and receives no platform
+  event; the platform owner receives no customer-only event.
+- One user's read action does not clear another user's badge.
+- A second tenant cannot read or mark the first tenant's event.
+- Repeated delivery of the same event stores one row.
+- Tapping a notification marks exactly that event read, and repeated reads are
+  idempotent.
+
 Not verified here: delivery to a physical iPhone, Android phone or Windows
-machine. That needs a real device, HTTPS and the owner's permission click. Do
-not claim a device works until its test notification arrives.
+machine. That needs a real device, HTTPS, an installed home-screen app and the
+user's permission click. A mock push service proves the encrypted request and
+VAPID header, not that a phone displayed it. Do not claim a device works until
+its test notification arrives.
 
 ## Google setup (read-only first test)
 

@@ -9,6 +9,7 @@
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="icon" href="icons/favicon-32.png" sizes="32x32" type="image/png">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" sizes="180x180">
+  <link rel="mask-icon" href="favicon.svg" color="#1b1916">
   <link rel="manifest" href="manifest.webmanifest">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
@@ -18,7 +19,7 @@
   <meta name="description" content="Avenoris is the operating surface for a company's AI specialists: agent status, task execution, approvals and runtime diagnostics in one place.">
   <title>Avenoris — AI operating system</title>
   <link rel="preload" href="/os/fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/os/app.css?v=20261212-23">
+  <link rel="stylesheet" href="/os/app.css?v=20261213-2">
 </head>
 <body>
   <a class="skip-link" href="#view">Skip to workspace</a>
@@ -58,7 +59,7 @@
           <p id="auth-error" class="form-error" role="alert" hidden></p>
         </form>
 
-        <p class="auth-switch">Private owner access only. There is no public sign-up.</p>
+        <p class="auth-switch">Private access only. Workspaces are opened by invitation from the platform owner.</p>
         <p class="auth-foot"><span class="status-dot" aria-hidden="true"></span>HttpOnly session cookie · CSRF protected · tenant isolated</p>
       </div>
 
@@ -178,6 +179,10 @@
         <button id="open-nav" class="icon-button nav-open" aria-label="Open navigation" type="button"></button>
         <div class="crumb" aria-label="Breadcrumb"><span id="crumb-root">Workspace</span><span class="crumb-sep" aria-hidden="true">/</span><strong id="page-crumb">Mission control</strong></div>
         <div class="topbar-actions">
+          <button id="bell-button" class="icon-button bell-button" type="button" aria-label="Open notifications" title="Notifications">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>
+            <span id="bell-badge" class="bell-badge" hidden>0</span>
+          </button>
           <button id="keys-button" class="button ghost small" type="button" hidden>Keys</button>
           <span id="sync-state" class="sync-state">Snapshot</span>
           <button id="refresh" class="button ghost small" type="button"></button>
@@ -227,7 +232,7 @@
   </aside>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/os/city3d.js?v=20261212-23" defer></script>
-  <script src="/os/app.js?v=20261212-23" defer></script>
+  <script src="/os/city3d.js?v=20261213-2" defer></script>
+  <script src="/os/app.js?v=20261213-2" defer></script>
 </body>
 </html>

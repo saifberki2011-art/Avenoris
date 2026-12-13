@@ -20,6 +20,7 @@ import { TenantStore } from "./tenant/store.js";
 import { PlatformStore } from "./tenant/platform-store.js";
 import { connectWithCredentials } from "./tenant/integrations.js";
 import { sealJson } from "./tenant/crypto.js";
+import { notify, platformOwnerBusinessId } from "./tenant/push.js";
 
 const appOrigin = "https://noordside.acceptance.test";
 const setupToken = "local-noordside-setup-token";
@@ -1173,7 +1174,11 @@ async function main() {
         "Accept one incoming booking request, validate the required fields, check the real calendar for conflicts, prepare the appointment, and never create the event or email before the owner approves each write.",
     },
   });
-  check(submittedProposal.status === 201, "the customer submits a real automation proposal");
+  check(
+    submittedProposal.status === 201,
+    "the customer submits a real automation proposal",
+    JSON.stringify(submittedProposal.payload).slice(0, 400),
+  );
   check(
     submittedProposal.payload?.proposal?.status === "in_review" &&
       submittedProposal.payload.proposal.steps.length >= 4,
@@ -1547,6 +1552,10 @@ async function main() {
       versionsAfterActivation.payload.versions.find((row) => row.status === "active")?.version === 2,
     "only the current workflow version is marked active",
   );
+  const pauseNotificationsBefore = await d1
+    .prepare("SELECT COUNT(*) AS count FROM notification_events WHERE business_id = ? AND category = 'workflow_paused'")
+    .bind(customer.businessId)
+    .first();
   const pausedWorkflow = await request(`/api/business/workflows/${workflowId}/pause`, {
     method: "POST",
     session: customer.session,
@@ -1557,6 +1566,14 @@ async function main() {
       pausedWorkflow.payload.workflow.status === "paused" &&
       pausedWorkflow.payload.trigger.status === "paused",
     "pausing a workflow also pauses its incoming trigger",
+  );
+  const pauseNotificationsAfter = await d1
+    .prepare("SELECT COUNT(*) AS count FROM notification_events WHERE business_id = ? AND category = 'workflow_paused'")
+    .bind(customer.businessId)
+    .first();
+  check(
+    Number(pauseNotificationsAfter.count) > Number(pauseNotificationsBefore.count),
+    "the direct workflow pause creates its own notification",
   );
   const pausedEvent = await request(triggerPath, {
     method: "POST",
@@ -1719,6 +1736,313 @@ async function main() {
     .bind(customer.businessId)
     .first();
   check(Number(taskRows.count) >= 12, "the database stores the booking task and approval history");
+
+  step("Notifications from real application events");
+  const ownerDeskId = await platformOwnerBusinessId(platformStore);
+  const customerInbox = await request("/api/business/notifications", { session: customer.session });
+  const ownerInbox = await request("/api/business/notifications", { session: owner });
+  const otherInbox = await request("/api/business/notifications", { session: other.session });
+  check(
+    customerInbox.status === 200 && Array.isArray(customerInbox.payload.events) && customerInbox.payload.events.length > 0,
+    "the customer reads a notification inbox without owner access",
+  );
+  check(
+    ownerInbox.status === 200 && ownerInbox.payload.events.length > 0,
+    "the platform owner reads its private desk inbox",
+    `${ownerInbox.status} ${JSON.stringify(ownerInbox.payload).slice(0, 200)}`,
+  );
+  check(
+    customerInbox.payload.events.every((row) => ["customer", "business"].includes(row.audience)),
+    "the customer inbox holds no platform-only event",
+  );
+  const customerCategoryIds = new Set((customerInbox.payload.categories || []).map((row) => row.id));
+  const ownerCategoryIds = new Set((ownerInbox.payload.categories || []).map((row) => row.id));
+  check(
+    !customerCategoryIds.has("customer_request") &&
+      !customerCategoryIds.has("proposal_review") &&
+      !customerCategoryIds.has("workflow_validated"),
+    "the customer preference list hides platform-only categories",
+  );
+  check(
+    ownerCategoryIds.has("customer_request") &&
+      ownerCategoryIds.has("proposal_review") &&
+      ownerCategoryIds.has("workflow_validated"),
+    "the platform-owner preference list includes owner categories",
+  );
+  const insecurePush = await request("/api/business/notifications/subscribe", {
+    method: "POST",
+    session: customer.session,
+    body: {
+      endpoint: "http://push.example.test/device",
+      keys: { p256dh: "x".repeat(87), auth: "x".repeat(22) },
+    },
+  });
+  check(insecurePush.status === 400, "an insecure push endpoint is refused");
+  const privatePush = await request("/api/business/notifications/subscribe", {
+    method: "POST",
+    session: customer.session,
+    body: {
+      endpoint: "https://127.0.0.1/push/device",
+      keys: { p256dh: "x".repeat(87), auth: "x".repeat(22) },
+    },
+  });
+  check(privatePush.status === 400, "a loopback push endpoint is refused");
+  const malformedPush = await request("/api/business/notifications/subscribe", {
+    method: "POST",
+    session: customer.session,
+    body: {
+      endpoint: "https://push.example.test/device",
+      keys: { p256dh: "%%%", auth: "%%%" },
+    },
+  });
+  check(malformedPush.status === 400, "malformed browser push keys are a client error, not a server crash");
+  check(
+    ownerInbox.payload.events.every((row) => ["platform", "business"].includes(row.audience)),
+    "the platform-owner inbox holds no customer-only event",
+  );
+  const otherIds = new Set((otherInbox.payload.events || []).map((row) => row.id));
+  check(
+    customerInbox.payload.events.every((row) => !otherIds.has(row.id)),
+    "two tenants do not share notification rows",
+  );
+  check(
+    customerInbox.payload.events.every((row) => String(row.url).startsWith("/os/#")),
+    "every stored notification points into the app",
+  );
+  const approvalLink = customerInbox.payload.events.find((row) => row.category === "approval_needed");
+  check(approvalLink?.url === "/os/#approvals", "an approval notification links to the approval page");
+  const completionLink = customerInbox.payload.events.find((row) => row.category === "automation_completed");
+  check(completionLink?.url === "/os/#workflows", "a completion notification links to the workflow page");
+
+  const realEventRows = await d1
+    .prepare(
+      "SELECT id, business_id, audience, category, dedupe_key, url, title, body, user_id FROM notification_events",
+    )
+    .all();
+  const customerCategories = new Set(
+    realEventRows.results
+      .filter((row) => row.business_id === customer.businessId && ["customer", "business"].includes(row.audience))
+      .map((row) => row.category),
+  );
+  const ownerCategories = new Set(
+    realEventRows.results
+      .filter((row) => row.business_id === ownerDeskId && ["platform", "business"].includes(row.audience))
+      .map((row) => row.category),
+  );
+  for (const category of [
+    "workflow_activated",
+    "workflow_paused",
+    "approval_needed",
+    "automation_completed",
+    "automation_failed",
+    "integration_disconnected",
+  ]) {
+    check(customerCategories.has(category), `a real event created the customer ${category} notification`);
+  }
+  const approvalNotifications = realEventRows.results.filter(
+    (row) =>
+      row.business_id === customer.businessId &&
+      row.category === "approval_needed" &&
+      row.audience === "business",
+  );
+  const approvalKeys = new Set(approvalNotifications.map((row) => row.dedupe_key));
+  check(
+    approvalKeys.size >= 4,
+    "each distinct pending approval created its own notification",
+    `${approvalKeys.size} approval events`,
+  );
+  for (const category of [
+    "customer_request",
+    "proposal_review",
+    "workflow_validated",
+    "workflow_activated",
+    "workflow_paused",
+    "approval_needed",
+    "automation_failed",
+    "integration_disconnected",
+  ]) {
+    check(ownerCategories.has(category), `a real event created the platform ${category} notification`);
+  }
+  const platformPreviews = realEventRows.results.filter((row) =>
+    ["customer_request", "proposal_review"].includes(row.category),
+  );
+  check(
+    platformPreviews.length > 0 &&
+      platformPreviews.every((row) => !String(row.body).includes("@") && !String(row.body).includes("Noordside")),
+    "owner previews contain no customer name or address",
+  );
+
+  const firstUnread = customerInbox.payload.events.find((row) => !row.readAt);
+  check(Boolean(firstUnread), "the customer inbox has an unread event");
+  const readOne = await request(`/api/business/notifications/${firstUnread.id}/read`, {
+    method: "POST",
+    session: customer.session,
+  });
+  check(readOne.status === 200 && readOne.payload.ok === true, "opening one notification marks it read");
+  const afterRead = await request("/api/business/notifications", { session: customer.session });
+  check(
+    afterRead.payload.events.find((row) => row.id === firstUnread.id)?.readAt,
+    "the read state survives a second inbox fetch",
+  );
+  const readAgain = await request(`/api/business/notifications/${firstUnread.id}/read`, {
+    method: "POST",
+    session: customer.session,
+  });
+  check(readAgain.status === 200 && readAgain.payload.unread === readOne.payload.unread, "a repeated read is idempotent");
+
+  const duplicateKey = `simulation:duplicate:${Date.now()}`;
+  const duplicateArgs = {
+    platformStore,
+    env,
+    businessId: customer.businessId,
+    category: "security_event",
+    dedupeKey: duplicateKey,
+    title: "Avenoris — Duplicate control",
+    body: "This event must exist once.",
+    url: "/os/#notifications",
+    audience: "customer",
+  };
+  const firstDelivery = await notify(duplicateArgs);
+  const secondDelivery = await notify(duplicateArgs);
+  const duplicateCount = await d1
+    .prepare("SELECT COUNT(*) AS count FROM notification_events WHERE business_id = ? AND dedupe_key LIKE ?")
+    .bind(customer.businessId, `customer:%:${duplicateKey}`)
+    .first();
+  check(
+    firstDelivery.duplicate === false && secondDelivery.duplicate === true && Number(duplicateCount.count) === 1,
+    "a repeated event is stored once",
+  );
+
+  const platformProbe = await notify({
+    platformStore,
+    env,
+    businessId: customer.businessId,
+    category: "security_event",
+    dedupeKey: `simulation:platform-probe:${Date.now()}`,
+    title: "Avenoris — Owner-only probe",
+    body: "Never visible to the customer.",
+    url: "/os/#platform",
+    audience: "platform",
+  });
+  const afterProbe = await request("/api/business/notifications", { session: customer.session });
+  check(
+    !(afterProbe.payload.events || []).some((row) => row.id === platformProbe.event?.id),
+    "a platform-only event stays out of the customer inbox",
+  );
+  const probeRead = await request(`/api/business/notifications/${platformProbe.event.id}/read`, {
+    method: "POST",
+    session: customer.session,
+  });
+  check(probeRead.status === 404, "a customer cannot mark a platform-only event read");
+
+  const crossTenantRead = await request(`/api/business/notifications/${firstUnread.id}/read`, {
+    method: "POST",
+    session: other.session,
+  });
+  check(crossTenantRead.status === 404, "another tenant cannot read this notification");
+
+  const ownerBefore = await request("/api/business/notifications", { session: owner });
+  const markAll = await request("/api/business/notifications/read-all", {
+    method: "POST",
+    session: customer.session,
+  });
+  const afterAll = await request("/api/business/notifications", { session: customer.session });
+  const ownerAfter = await request("/api/business/notifications", { session: owner });
+  check(markAll.status === 200 && markAll.payload.unread === 0, "mark all as read clears the customer badge");
+  check(
+    afterAll.payload.events.filter((row) => ["customer", "business"].includes(row.audience)).every((row) => row.readAt),
+    "every visible customer event is now read",
+  );
+  check(
+    ownerBefore.payload.unread > 0 && ownerAfter.payload.unread === ownerBefore.payload.unread,
+    "a customer read action does not clear the owner badge",
+  );
+  check(ownerAfter.payload.unread > 0, "owner-only events remain unread for the owner");
+
+  const addMember = await request("/api/business/team", {
+    method: "POST",
+    session: customer.session,
+    body: { email: other.email },
+  });
+  check(addMember.status === 201, "the workspace owner adds a second member to the same business");
+  const memberSwitch = await request("/api/auth/switch-business", {
+    method: "POST",
+    session: other.session,
+    body: { businessId: customer.businessId },
+  });
+  check(memberSwitch.status === 200, "the second member can switch into the shared workspace");
+  const memberInbox = await request("/api/business/notifications", { session: other.session });
+  check(
+    memberInbox.status === 200 && memberInbox.payload.events.length > 0,
+    "the second member reads the shared workspace inbox",
+  );
+
+  const perUserProbe = await notify({
+    platformStore,
+    env,
+    businessId: customer.businessId,
+    category: "security_event",
+    dedupeKey: `simulation:per-user:${Date.now()}`,
+    title: "Avenoris — Per-user read probe",
+    body: "One member marks this read without clearing the other badge.",
+    url: "/os/#notifications",
+    audience: "business",
+  });
+  const customerProbeInbox = await request("/api/business/notifications", { session: customer.session });
+  const memberProbeInbox = await request("/api/business/notifications", { session: other.session });
+  const customerProbe = customerProbeInbox.payload.events.find((row) => row.id === perUserProbe.event.id);
+  const memberProbe = memberProbeInbox.payload.events.find((row) => row.id === perUserProbe.event.id);
+  check(Boolean(customerProbe && memberProbe), "one shared event is visible to both members of the business");
+  const customerProbeRead = await request(`/api/business/notifications/${perUserProbe.event.id}/read`, {
+    method: "POST",
+    session: customer.session,
+  });
+  const memberProbeAfter = await request("/api/business/notifications", { session: other.session });
+  check(
+    customerProbeRead.status === 200 &&
+      memberProbeAfter.payload.events.find((row) => row.id === perUserProbe.event.id)?.readAt === null,
+    "one member's read does not mark a shared event read for the other member",
+  );
+  const memberProbeRead = await request(`/api/business/notifications/${perUserProbe.event.id}/read`, {
+    method: "POST",
+    session: other.session,
+  });
+  const customerProbeAfter = await request("/api/business/notifications", { session: customer.session });
+  check(
+    memberProbeRead.status === 200 &&
+      Boolean(customerProbeAfter.payload.events.find((row) => row.id === perUserProbe.event.id)?.readAt) &&
+      customerProbeAfter.payload.unread === customerProbeRead.payload.unread,
+    "the other member's read is independent and keeps the first member's state",
+  );
+
+  const passwordChange = await request("/api/auth/password", {
+    method: "POST",
+    session: customer.session,
+    body: {
+      currentPassword: customerPassword,
+      newPassword: "Noordside-Customer-Pass-2026-Updated!",
+    },
+  });
+  check(passwordChange.status === 200, "the customer changes password through the real endpoint");
+  const securityInbox = await request("/api/business/notifications", { session: customer.session });
+  const securityEvent = (securityInbox.payload.events || []).find((row) => row.category === "security_event");
+  check(Boolean(securityEvent), "a real password change creates a security notification");
+  check(securityEvent?.url === "/os/#settings", "the security notification links to settings");
+  const memberSecurityInbox = await request("/api/business/notifications", { session: other.session });
+  check(
+    !(memberSecurityInbox.payload.events || []).some((row) => row.id === securityEvent?.id),
+    "a person-scoped security event stays out of another member's inbox",
+  );
+
+  evidence.notifications = {
+    customerEvents: customerInbox.payload.events.length,
+    ownerEvents: ownerInbox.payload.events.length,
+    customerUnreadBefore: customerInbox.payload.unread,
+    ownerUnread: ownerAfter.payload.unread,
+    customerCategories: [...customerCategories].sort(),
+    ownerCategories: [...ownerCategories].sort(),
+    push: "No push endpoint is registered in this isolated run; delivery state is stored, not claimed.",
+  };
 
   step("Result");
   evidence.finishedAt = new Date().toISOString();

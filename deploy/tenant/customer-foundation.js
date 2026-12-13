@@ -21,6 +21,7 @@ import {
 } from "./auth.js";
 import { encryptionConfigured, openJson, sealJson } from "./crypto.js";
 import { isPrivateHostname } from "./net.js";
+import { notify, notifyPlatform } from "./push.js";
 import { DEFAULT_BUSINESS_AGENTS } from "./store.js";
 
 const LINK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -1085,6 +1086,18 @@ export async function handleOwnerCustomerRequest({
       row.business_id,
     );
     await addCustomerEvent(platformStore, row.business_id, "credentials.revoked", "Stored credentials were deleted.", now);
+    await notify({
+      platformStore,
+      env,
+      businessId: row.business_id,
+      category: "integration_disconnected",
+      dedupeKey: `credentials:${now}`,
+      title: "Avenoris — Connection removed",
+      body: "A stored connection was removed. Open Integrations to reconnect it.",
+      url: "/os/#integrations",
+      severity: "warning",
+      audience: "business",
+    }).catch(() => null);
     return json({ ok: true, revoked: true });
   }
 
@@ -1391,6 +1404,29 @@ export async function handlePublicCustomerRequest(request, env) {
         );
       }
       await addCustomerEvent(platformStore, row.business_id, "integration.disconnected", `${provider} disconnected.`, now);
+      await notify({
+        platformStore,
+        env,
+        businessId: row.business_id,
+        category: "integration_disconnected",
+        dedupeKey: `integration:${provider}:${now.slice(0, 10)}`,
+        title: "Avenoris — Integration needs attention",
+        body: "A connected service needs to be reconnected. Open Integrations to repair it.",
+        url: "/os/#integrations",
+        severity: "warning",
+        audience: "business",
+      }).catch(() => null);
+      await notifyPlatform({
+        platformStore,
+        env,
+        category: "integration_disconnected",
+        dedupeKey: `integration:${provider}:${now.slice(0, 10)}`,
+        title: "Avenoris — Integration needs attention",
+        body: "A customer integration was disconnected. Open the Agency Center to inspect it.",
+        url: "/os/#platform",
+        severity: "warning",
+        sourceBusinessId: row.business_id,
+      }).catch(() => null);
       return json({ ok: true, provider, status: "disconnected" });
     }
   }

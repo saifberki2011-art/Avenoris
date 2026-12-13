@@ -1570,9 +1570,10 @@ workspace's Sites list, so publication from here is not possible. See
 
 ## 15a. Potential customers and notifications
 
-All routes below require an authenticated **owner** session. The tenant comes
-from the session; a request body cannot select another business. Mutations also
-require the CSRF header.
+Lead and automation routes below require an authenticated **owner** session.
+Notification routes are available to every active member of the workspace. The
+tenant and recipient come from the session; a request body cannot select another
+business or another user's device. Mutations also require the CSRF header.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -1582,8 +1583,13 @@ require the CSRF header.
 | PATCH | `/api/business/leads/:id` | Change status and/or notes |
 | POST | `/api/business/leads/:id/drafts` | Prepare a stored draft; body: `tone` (`professional` or `friendly`) |
 | GET | `/api/business/notifications` | Stored notification events, unread count and push subscriptions |
-| POST | `/api/business/notifications/:id/read` | Mark one event read |
-| POST | `/api/business/notifications/read-all` | Mark all events read |
+| POST | `/api/business/notifications/:id/read` | Mark one visible event read for this user |
+| POST | `/api/business/notifications/read-all` | Mark every visible event read for this user |
+| POST | `/api/business/notifications/subscribe` | Store or renew this user's device subscription |
+| POST | `/api/business/notifications/unsubscribe` | Remove this user's subscription by endpoint |
+| PUT | `/api/business/notifications/preferences` | Store this user's category switches |
+| POST | `/api/business/notifications/test` | Send a real test push to this user's devices only |
+| POST | `/api/notifications/receipt` | Service-worker receipt for one accepted push |
 
 There is deliberately **no send route** for a lead or draft. A draft response
 has status `draft`; the owner must send it from their own mail client.
@@ -1596,8 +1602,17 @@ is an assumption, and the report marks it as such.
 
 A qualified lead stores a notification event before delivery. A missing device
 is recorded as `no_subscription`; `sent` means the push service accepted the
-request, not that a human saw it. The stored inbox is the fallback and can be
-opened at `/os/#notifications`. The event includes a short selection reason.
+request, not that a human saw it. `confirmed` requires a receipt from the
+device. The stored inbox is the fallback and can be opened at
+`/os/#notifications`.
+
+Each event has an audience (`platform`, `customer` or `business`) and an
+optional `user_id`. Platform events live in the owner's own desk business, so a
+customer tenant never contains them. Read state is stored per user in
+`notification_reads`; one member's read action never clears another member's
+badge. The service worker opens the linked screen with
+`?notification=<eventId>`; the app marks it read only after the session is
+verified.
 
 The Assistant also accepts “Research this business: https://…” for one owned
 public website. That path reads only the supplied homepage, stores the supplied

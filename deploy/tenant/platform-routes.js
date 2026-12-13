@@ -43,6 +43,41 @@ import {
 } from "./google-sheets.js";
 import { checkAnthropicCredential } from "./providers.js";
 import { resetOwnerSecretCache } from "./owner-secrets.js";
+import { notify, platformOwnerBusinessId } from "./push.js";
+
+/* A security change must not fail because its informational notification could
+   not be stored. The audit row remains the authoritative record. */
+async function notifySecurityEvent({
+  platformStore,
+  env,
+  context,
+  dedupeKey,
+  title,
+  body,
+  url = "/os/#settings",
+  severity = "critical",
+  now = nowIso(),
+}) {
+  const businessId =
+    context.session.active_business_id ||
+    (await platformOwnerBusinessId(platformStore).catch(() => null));
+  if (!businessId) return;
+  const isPlatformOwner =
+    (context.user.platformRole || context.user.platform_role) === "platform_owner";
+  await notify({
+    platformStore,
+    env,
+    businessId,
+    category: "security_event",
+    dedupeKey,
+    title,
+    body,
+    url,
+    severity,
+    audience: isPlatformOwner ? "platform" : "business",
+    userId: context.user.id,
+  }).catch(() => null);
+}
 import {
   handleOwnerCustomerRequest,
   handlePublicCustomerExecutionRequest,
@@ -362,14 +397,25 @@ export async function handlePlatformTenantRequest(request, env, { store, context
           );
         }
         const removed = await platformStore.deleteUserSession(context.user.id, target.token_hash);
+        const revokedAt = nowIso();
         await platformStore.run(
           `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
            VALUES (?, ?, NULL, 'auth.session_revoked', 'session', ?, '{}', ?)`,
           crypto.randomUUID(),
           context.user.id,
           prefix,
-          nowIso(),
+          revokedAt,
         );
+        await notifySecurityEvent({
+          platformStore,
+          env,
+          context,
+          dedupeKey: `security:session:${context.user.id}:${prefix}:${revokedAt}`,
+          title: "Avenoris — Session signed out",
+          body: "One other session was signed out from your account. If this was not you, change your password now.",
+          severity: "warning",
+          now: revokedAt,
+        });
         return json({ ok: true, revoked: removed });
       }
       if (path === "/api/auth/password" && method === "POST") {
@@ -409,6 +455,15 @@ export async function handlePlatformTenantRequest(request, env, { store, context
           JSON.stringify({ otherSessionsRevoked: revoked }),
           now,
         );
+        await notifySecurityEvent({
+          platformStore,
+          env,
+          context,
+          dedupeKey: `security:password:${context.user.id}:${now}`,
+          title: "Avenoris — Password changed",
+          body: `Your password changed and ${revoked} other session${revoked === 1 ? "" : "s"} were signed out. If this was not you, contact the platform owner now.`,
+          now,
+        });
         return json({ ok: true, otherSessionsRevoked: revoked });
       }
       return json({ ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use a supported method." } }, 405);
