@@ -2,9 +2,9 @@
 
    Kept separate from the preserved account/tenant router so the original
    handlers stay unchanged. `handlePlatformTenantRequest` is called only after
-   the session has been verified; `handlePlatformPublicRequest` handles the two
-   intentionally public entry points (OAuth callback and n8n webhook) and
-   verifies its own state/signature. */
+   the session has been verified; the OAuth callback is session-bound and
+   `handlePlatformPublicRequest` handles only the public webhook and metrics
+   endpoints, which verify their own signatures. */
 
 import {
   assertPlatformOwner,
@@ -25,15 +25,22 @@ import {
   INTEGRATION_CATALOG,
   beginOAuth,
   checkIntegrationHealth,
+  clearOAuthStateCookie,
   completeOAuth,
   connectWithCredentials,
   disconnectIntegration,
   getIntegrationConnection,
   integrationCallbackUrl,
   listIntegrationConnections,
+  oauthStateBinding,
   providerCatalogView,
 } from "./integrations.js";
-import { sheetsAppend, sheetsRead } from "./google-sheets.js";
+import {
+  approveSheetWrite,
+  executeApprovedSheetWrite,
+  requestSheetWrite,
+  sheetsRead,
+} from "./google-sheets.js";
 import { checkAnthropicCredential } from "./providers.js";
 import { resetOwnerSecretCache } from "./owner-secrets.js";
 import {
@@ -644,6 +651,25 @@ export async function handlePlatformTenantRequest(request, env, { store, context
       requireCsrf(request, context.session);
       await limit(platformStore, `google-app:${businessId}`, 10, 60_000);
       const existing = await platformStore.getTenantOAuthApp(businessId, "google");
+      const connections = await platformStore.listIntegrations(businessId);
+      const dependent = connections
+        .filter((row) => String(row.provider || "").startsWith("google_") && row.credentials_enc)
+        .map((row) => row.provider);
+      if (dependent.length) {
+        await auditTenantOAuthApp(platformStore, {
+          actorUserId: context.user.id,
+          businessId,
+          action: "integration.google_app_remove_blocked",
+          clientId: existing?.client_id || null,
+          detail: `Removal blocked while connected Google integrations exist: ${dependent.join(", ")}.`,
+          now: nowIso(),
+        });
+        throw new TenantError(
+          "GOOGLE_APP_IN_USE",
+          `Disconnect these Google integrations before removing the app: ${dependent.join(", ")}.`,
+          409,
+        );
+      }
       await platformStore.deleteTenantOAuthApp(businessId, "google");
       await auditTenantOAuthApp(platformStore, {
         actorUserId: context.user.id,
@@ -702,37 +728,63 @@ export async function handlePlatformTenantRequest(request, env, { store, context
       return json({ ok: true, googleApp: googleAppView(updated) });
     }
 
-    /* Read and append are separate actions, not a generic proxy: only these
-       two Google Sheets calls exist and only an owner can make them. */
-    const sheetsMatch = /^\/api\/business\/integrations\/google_sheets\/(read|append)$/.exec(
-      path,
-    );
+    /* Read and write are separate providers. A write needs a hash-only request
+       and a second explicit owner approval before Google is called. */
+    const sheetsMatch =
+      /^\/api\/business\/integrations\/(google_sheets_read|google_sheets_write)\/(read|request|approve|execute)$/.exec(
+        path,
+      );
     if (sheetsMatch) {
       requireOwner(membership);
       requireCsrf(request, context.session);
       if (method !== "POST") {
         throw new TenantError("METHOD_NOT_ALLOWED", "Use POST.", 405);
       }
+      const provider = sheetsMatch[1];
+      const sheetAction = sheetsMatch[2];
+      if (provider === "google_sheets_read" && sheetAction !== "read") {
+        throw new TenantError("SHEETS_ACTION_INVALID", "The read connection only supports read.", 400);
+      }
+      if (provider === "google_sheets_write" && sheetAction === "read") {
+        throw new TenantError("SHEETS_ACTION_INVALID", "The write connection does not expose reads here.", 400);
+      }
       await limit(platformStore, `sheets:${businessId}`, 20, 60_000);
-      const body = await readJson(request, 32 * 1024);
+      const body = await readJson(request, 1024 * 1024);
       try {
-        const result =
-          sheetsMatch[1] === "read"
-            ? await sheetsRead({
-                platformStore,
-                env,
-                businessId,
-                spreadsheetId: body?.spreadsheetId,
-                range: body?.range,
-              })
-            : await sheetsAppend({
-                platformStore,
-                env,
-                businessId,
-                spreadsheetId: body?.spreadsheetId,
-                range: body?.range,
-                values: body?.values,
-              });
+        let result;
+        if (sheetAction === "read") {
+          result = await sheetsRead({
+            platformStore,
+            env,
+            businessId,
+            spreadsheetId: body?.spreadsheetId,
+            range: body?.range,
+          });
+        } else if (sheetAction === "request") {
+          await limit(platformStore, `sheet-write:${businessId}`, 10, 60_000);
+          result = await requestSheetWrite({
+            platformStore,
+            businessId,
+            userId: context.user.id,
+            spreadsheetId: body?.spreadsheetId,
+            range: body?.range,
+            values: body?.values,
+            now: nowIso(),
+          });
+        } else {
+          const writer = sheetAction === "approve" ? approveSheetWrite : executeApprovedSheetWrite;
+          result = await writer({
+            platformStore,
+            env,
+            businessId,
+            userId: context.user.id,
+            requestId: body?.requestId,
+            spreadsheetId: body?.spreadsheetId,
+            range: body?.range,
+            values: body?.values,
+            now: nowIso(),
+          });
+        }
         return json({ ok: true, ...result });
       } catch (error) {
         if (String(error?.code || "").startsWith("SHEETS_") || String(error?.code || "").startsWith("GOOGLE_")) {
@@ -764,9 +816,25 @@ export async function handlePlatformTenantRequest(request, env, { store, context
             businessId,
             userId: context.user.id,
             provider,
+            config: body?.config || body || {},
             now: nowIso(),
           });
-          return json({ ok: true, mode: "oauth", ...started });
+          const { bindingCookie, ...publicStarted } = started;
+          await platformStore.run(
+            `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+             VALUES (?, ?, ?, 'oauth.started', 'integration', ?, ?, ?)`,
+            crypto.randomUUID(),
+            context.user.id,
+            businessId,
+            provider,
+            JSON.stringify({ provider }),
+            nowIso(),
+          );
+          return json(
+            { ok: true, mode: "oauth", ...publicStarted },
+            200,
+            { "set-cookie": bindingCookie },
+          );
         }
         const result = await connectWithCredentials({
           platformStore,
@@ -1384,6 +1452,103 @@ export async function handlePlatformTenantRequest(request, env, { store, context
   }
 }
 
+function oauthRedirect(location, cookie) {
+  const headers = { location, "cache-control": "no-store" };
+  if (cookie) headers["set-cookie"] = cookie;
+  return new Response(null, { status: 302, headers });
+}
+
+function safeOAuthCode(value) {
+  const text = String(value || "");
+  return /^[A-Za-z0-9_]{1,64}$/.test(text) ? text.toLowerCase() : "oauth_failed";
+}
+
+function safeStateId(value) {
+  const text = String(value || "");
+  return /^[A-Za-z0-9_-]{20,100}$/.test(text) ? text : "";
+}
+
+async function auditOAuthFailure({ platformStore, context, provider, code, now }) {
+  if (!platformStore?.run) return;
+  try {
+    await platformStore.run(
+      `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+       VALUES (?, ?, ?, 'oauth.failed', 'integration', ?, ?, ?)`,
+      crypto.randomUUID(),
+      context?.user?.id || null,
+      context?.session?.active_business_id || null,
+      provider,
+      JSON.stringify({ code: safeOAuthCode(code) }),
+      now,
+    );
+  } catch {
+    /* Keep the redirect useful even when the audit table is unavailable. */
+  }
+}
+
+/* The callback is cross-origin, so it bypasses same-origin enforcement. It is
+   never public: routes.js requires the session first, then this handler proves
+   the state belongs to this browser, user and workspace before consuming it. */
+export async function handleOAuthCallback({ request, env, context }) {
+  const url = new URL(request.url);
+  const appOrigin = String(env?.APP_ORIGIN || url.origin).replace(/\/+$/, "");
+  const state = safeStateId(url.searchParams.get("state"));
+  const code = url.searchParams.get("code") || "";
+  const providerParam = String(url.searchParams.get("provider") || "google");
+  const provider = /^[a-z0-9_]{1,64}$/.test(providerParam) ? providerParam : "google";
+  const providerError = url.searchParams.get("error") || "";
+  const now = nowIso();
+  const platformStore = env?.DB ? new PlatformStore(env.DB) : null;
+
+  if (providerError) {
+    await auditOAuthFailure({ platformStore, context, provider, code: "oauth_denied", now });
+    return oauthRedirect(
+      `${appOrigin}/os/#google-connection?error=oauth_denied`,
+      state ? clearOAuthStateCookie(state) : null,
+    );
+  }
+  if (!state || !code) {
+    await auditOAuthFailure({ platformStore, context, provider, code: "oauth_incomplete", now });
+    return oauthRedirect(
+      `${appOrigin}/os/#google-connection?error=oauth_incomplete`,
+      state ? clearOAuthStateCookie(state) : null,
+    );
+  }
+  if (!platformStore) {
+    return oauthRedirect(`${appOrigin}/os/#google-connection?error=database_unavailable`);
+  }
+  const binding = oauthStateBinding(request, state);
+  try {
+    const result = await completeOAuth({
+      platformStore,
+      env,
+      stateId: state,
+      code,
+      binding,
+      userId: context?.user?.id,
+      businessId: context?.session?.active_business_id,
+      now,
+    });
+    if (result.status !== "connected") {
+      return oauthRedirect(
+        `${appOrigin}/os/#google-connection?error=integration_unverified&provider=${encodeURIComponent(result.provider)}`,
+        clearOAuthStateCookie(state),
+      );
+    }
+    return oauthRedirect(
+      `${appOrigin}/os/#google-connection?connected=${encodeURIComponent(result.provider)}`,
+      clearOAuthStateCookie(state),
+    );
+  } catch (failure) {
+    const codeName = safeOAuthCode(failure?.code);
+    await auditOAuthFailure({ platformStore, context, provider, code: codeName, now });
+    return oauthRedirect(
+      `${appOrigin}/os/#google-connection?error=${encodeURIComponent(codeName)}`,
+      clearOAuthStateCookie(state),
+    );
+  }
+}
+
 export async function handlePlatformPublicRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -1511,46 +1676,6 @@ export async function handlePlatformPublicRequest(request, env) {
       return json(result);
     } catch (error) {
       return errorJson(error);
-    }
-  }
-
-  if (path === "/api/integrations/callback" && request.method === "GET") {
-    const provider = url.searchParams.get("provider") || "google";
-    const error = url.searchParams.get("error");
-    const state = url.searchParams.get("state") || "";
-    const code = url.searchParams.get("code") || "";
-    const appOrigin = String(env?.APP_ORIGIN || url.origin).replace(/\/+$/, "");
-    if (error) {
-      return Response.redirect(`${appOrigin}/os/#integrations?error=${encodeURIComponent(error)}`, 302);
-    }
-    if (!state || !code) {
-      return Response.redirect(`${appOrigin}/os/#integrations?error=oauth_incomplete`, 302);
-    }
-    const platformStore = new PlatformStore(env.DB);
-    try {
-      const result = await completeOAuth({
-        platformStore,
-        env,
-        stateId: state,
-        code,
-        now: nowIso(),
-      });
-      if (result.status !== "connected") {
-        return Response.redirect(
-          `${appOrigin}/os/#integrations?error=integration_unverified&provider=${encodeURIComponent(result.provider)}`,
-          302,
-        );
-      }
-      return Response.redirect(
-        `${appOrigin}/os/#integrations?connected=${encodeURIComponent(result.provider)}`,
-        302,
-      );
-    } catch (failure) {
-      const codeName = failure?.code || "oauth_failed";
-      return Response.redirect(
-        `${appOrigin}/os/#integrations?error=${encodeURIComponent(codeName)}`,
-        302,
-      );
     }
   }
 

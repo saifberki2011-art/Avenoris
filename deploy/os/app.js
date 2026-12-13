@@ -759,7 +759,7 @@ async function loadWorkspace() {
   }
 }
 
-/* The OAuth callback returns to #integrations?connected=... or ?error=... .
+/* The OAuth callback returns to #google-connection?connected=... or ?error=... .
    Show the real result once, then remove the query so a refresh is clean. */
 function showOAuthResult() {
   const raw = String(location.hash || '');
@@ -769,14 +769,18 @@ function showOAuthResult() {
   const connected = params.get('connected');
   const error = params.get('error');
   if (!connected && !error) return;
-  history.replaceState(null, '', `${location.pathname}${location.search}#integrations`);
+  history.replaceState(null, '', `${location.pathname}${location.search}#google-connection`);
   const label = (value) => String(value || '').replaceAll('_', ' ');
   if (connected) {
-    toast(`${label(connected)} connected and verified by the provider.`);
+    toast(`${label(connected)} connected. The provider health check must still pass before it is shown as healthy.`);
   } else if (error === 'integration_unverified') {
-    toast(`${label(params.get('provider'))} did not pass the connection test. Nothing is shown as connected.`);
+    toast(`${label(params.get('provider'))} token was stored, but the provider test did not pass. Nothing is shown as connected.`);
   } else if (error === 'oauth_incomplete') {
-    toast('The sign-in did not return a code. Try again.');
+    toast('The sign-in did not return a state and code. Start the connection again.');
+  } else if (error === 'oauth_state_unbound') {
+    toast('This browser did not start that Google connection, or the state expired. Start it again from this browser.');
+  } else if (error === 'oauth_denied') {
+    toast('Google access was cancelled. No connection was created.');
   } else {
     toast(`The connection failed: ${label(error)}.`);
   }
@@ -2430,12 +2434,13 @@ function integrationCard(item) {
 
 function integrationTone(status) {
   if (status === 'connected') return 'live';
-  if (status === 'error') return 'attention';
+  if (status === 'error' || status === 'revocation_pending') return 'attention';
   return 'paused';
 }
 
 function integrationLabel(status) {
   if (status === 'connected') return 'Connected';
+  if (status === 'revocation_pending') return 'Revocation pending';
   if (status === 'error') return 'Needs attention';
   return 'Not connected';
 }
@@ -2494,6 +2499,9 @@ function integrationCard(entry, connection) {
     </div>
     <div><div class="integration-name">${esc(entry.label)}</div><div class="integration-kind">${esc(entry.category)} · ${esc(entry.auth === 'oauth2' ? 'OAuth 2.0' : entry.auth === 'webhook' ? 'Signed webhook' : 'API credential')}</div></div>
     <p class="integration-copy">${esc(entry.setup)}</p>
+    <div class="fact-list">
+      <div class="fact-row"><span>Scopes</span><strong>${(entry.scopes || []).map((scope) => `<code>${esc(scope)}</code>`).join(' ') || 'none'}</strong></div>
+    </div>
     ${connection ? `<div class="fact-list">
       ${health.note ? `<div class="fact-row"><span>Health</span><strong>${esc(short(health.note, 60))}</strong></div>` : ''}
       <div class="fact-row"><span>Checked</span><strong>${connection.lastCheckedAt ? esc(timeFormat.format(new Date(connection.lastCheckedAt))) : 'never'}</strong></div>
@@ -2579,7 +2587,7 @@ function googleConnectionRail(app) {
   return `<div class="google-rail">
     ${stage('01', 'App credentials', app.configured ? 'done' : 'active', app.configured ? 'saved' : 'not configured')}
     ${stage('02', 'Mock test', testState, testNote)}
-    ${stage('03', 'Real OAuth', 'idle', 'not in prototype')}
+    ${stage('03', 'Real OAuth', 'active', 'implemented · not live-tested')}
   </div>`;
 }
 
@@ -2589,6 +2597,11 @@ function renderGoogleConnectionPage() {
   const app = envelope?.googleApp || { configured: false };
   const appState = googleAppState(app);
   const callbackUrl = envelope?.callbackUrl || '';
+  const connections = envelope?.connections || [];
+  const connectionByProvider = new Map(connections.map((row) => [row.provider, row]));
+  const googleCatalog = (envelope?.catalog || []).filter(
+    (entry) => entry.auth === 'oauth2' && String(entry.id).startsWith('google_'),
+  );
   const steps = [
     {
       title: 'Choose the customer project',
@@ -2611,16 +2624,10 @@ function renderGoogleConnectionPage() {
       copy: 'Copy the Client ID and Client secret. Enter them below. The secret is encrypted before it is stored and is never returned by the API.',
     },
   ];
-  const scopes = [
-    ['Gmail read', 'https://www.googleapis.com/auth/gmail.readonly'],
-    ['Calendar read', 'https://www.googleapis.com/auth/calendar.readonly'],
-    ['Sheets read', 'https://www.googleapis.com/auth/spreadsheets.readonly'],
-  ];
-
   $('#view').innerHTML = `
-    ${pageHead('Workspace / Connections', 'Google connection', 'A customer-owned Internal app keeps Google verification and app ownership with the customer. This prototype stores and tests the app record only.', '<span class="head-meta">prototype · no Google request</span>')}
+    ${pageHead('Workspace / Connections', 'Google connection', 'A customer-owned Internal app keeps Google verification and app ownership with the customer. The OAuth flow is implemented here, but it has not been live-tested against Google.', '<span class="head-meta">implemented · not live-tested</span>')}
     ${unavailable ? notice(`The integration API is unavailable (${envelope.code || envelope.status}). No credential state is inferred.`, 'bad') : ''}
-    ${notice('Prototype only. No Google Cloud project is created here, no consent screen opens, and no real account is connected. The mock test checks the stored record only.', 'warning', 'lock')}
+    ${notice('Real Google OAuth is implemented, but this build has not been live-tested and opened no consent screen. No real Google account was connected during this work. The mock app test checks the stored record only; it does not prove a Google connection.', 'warning', 'lock')}
     ${!envelope?.encryptionConfigured ? notice('INTEGRATION_ENCRYPTION_KEY is not configured on the server. Credentials cannot be stored until it is set.', 'warning', 'lock') : ''}
     <section class="section google-connection-hero">
       <div class="google-connection-main">
@@ -2655,10 +2662,30 @@ function renderGoogleConnectionPage() {
         <div><span class="eyebrow">Authorized redirect URI</span>${callbackUrl ? `<code>${esc(callbackUrl)}</code>` : '<strong>Unavailable — APP_ORIGIN is not configured on the server</strong>'}</div>
         ${callbackUrl ? `<button class="button small secondary" type="button" data-google-copy-callback="${esc(callbackUrl)}">Copy</button>` : ''}
       </div>
-      <div class="google-scope-list">
-        ${scopes.map(([label, scope]) => `<div><span>${esc(label)}</span><code>${esc(scope)}</code></div>`).join('')}
+      <p class="section-note">Read and write are separate connections. Sheets read asks only for <code>spreadsheets.readonly</code>. Sheets write asks for <code>spreadsheets</code> and every append needs a second owner approval. Gmail and Calendar read connections ask only for their read scopes. The exact scope for every connection is listed under Connect Google.</p>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><h2 class="section-title">Connect Google</h2><p class="section-note">Choose a connection. A read connection cannot write; a write connection is labeled and approval-gated. Real OAuth starts only when you press Connect.</p></div><span class="head-meta">${googleCatalog.length} integrations</span></div>
+      <div class="google-connect-list">
+        ${googleCatalog.map((entry) => {
+          const connection = connectionByProvider.get(entry.id);
+          const status = connection?.status || 'not_connected';
+          const configured = entry.oauthConfigured;
+          const health = connection?.health || {};
+          return `<div class="google-connect-row">
+            <div class="google-connect-meta">
+              <strong>${esc(entry.label)}</strong>
+              <code>${esc((entry.scopes || []).join(' '))}</code>
+              ${health.note ? `<small>${esc(short(health.note, 100))}</small>` : ''}
+            </div>
+            <div class="google-connect-actions">
+              <span class="state ${integrationTone(status)}">${statusDot(status === 'connected' ? 'live' : status === 'error' || status === 'revocation_pending' ? 'attention' : 'idle')}${esc(integrationLabel(status))}</span>
+              ${configured ? `<button class="button small ${connection ? 'secondary' : 'primary'}" type="button" data-integration-oauth="${esc(entry.id)}">${connection ? 'Reconnect' : 'Connect'}</button>` : '<span class="panel-meta">OAuth app missing</span>'}
+            </div>
+          </div>`;
+        }).join('') || '<div class="small-empty">The Google catalog is unavailable. Open Integrations to check the server configuration.</div>'}
       </div>
-      <p class="section-note">The existing Sheets connector also appends rows, so it requests <code>spreadsheets</code>. Use <code>spreadsheets.readonly</code> only for a read-only connector.</p>
+      ${!googleCatalog.some((entry) => entry.oauthConfigured) ? notice('No Google OAuth app is configured yet. Save the customer app credentials below first.', 'warning', 'lock') : ''}
     </section>
     <section class="section">
       <div class="section-head"><div><h2 class="section-title">Save app credentials</h2><p class="section-note">The client secret is encrypted with the server key. It is never returned by the API or written to the page after saving.</p></div><span class="head-meta">${app.configured ? 'stored' : 'empty'}</span></div>
@@ -2687,11 +2714,11 @@ function renderGoogleConnectionPage() {
       ${notice('Neither fallback is implemented in this task. No forwarding address or iCal poller exists yet.', 'warning')}
     </section>
     <section class="section">
-      <div class="section-head"><div><h2 class="section-title">Before a real test</h2><p class="section-note">This page stops before any Google request. The items below are still required.</p></div></div>
+      <div class="section-head"><div><h2 class="section-title">Before a real test</h2><p class="section-note">The OAuth implementation is complete, but no live Google test has run. The items below are still required.</p></div></div>
       <div class="panel"><div class="panel-body"><div class="fact-list">
         <div class="fact-row"><span>Customer Workspace</span><strong>required for Internal</strong></div>
         <div class="fact-row"><span>Customer-owned app</span><strong>created in their console</strong></div>
-        <div class="fact-row"><span>Real OAuth</span><strong>not performed</strong></div>
+        <div class="fact-row"><span>Real OAuth</span><strong>implemented · not live-tested</strong></div>
         <div class="fact-row"><span>Google verification</span><strong>not required for Internal</strong></div>
         <div class="fact-row"><span>Mock test</span><strong>local record only</strong></div>
       </div></div></div>
@@ -2771,7 +2798,8 @@ function renderIntegrationsPage() {
   const n8n = state.data.n8n && !state.data.n8n.__unavailable ? state.data.n8n : null;
   const connected = connections.filter((row) => row.status === 'connected').length;
   const usage = envelope?.usage || [];
-  const sheetsConnected = byProvider.get('google_sheets')?.status === 'connected';
+  const sheetsRead = byProvider.get('google_sheets_read');
+  const sheetsWrite = byProvider.get('google_sheets_write');
   const providerLabels = new Map(catalog.map((entry) => [entry.id, entry.label]));
   const toolsEnvelope = state.data.tools && !state.data.tools.__unavailable ? state.data.tools : null;
   const toolCatalog = toolsEnvelope?.tools || [];
@@ -2799,18 +2827,30 @@ function renderIntegrationsPage() {
       ${usage.length ? `<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>Automation</th><th>Uses</th><th>State</th></tr></thead><tbody>${usage.map((row) => `<tr><td>${esc(row.name)}</td><td>${esc((row.providers || []).map((id) => providerLabels.get(id) || id).join(', ') || row.integrationLabel || '—')}</td><td>${row.enabled ? 'on' : 'off'}</td></tr>`).join('')}</tbody></table></div>` : ''}
       ${(envelope?.events || []).length ? `<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>Time</th><th>Provider</th><th>Event</th><th>Detail</th></tr></thead><tbody>${envelope.events.map((row) => `<tr><td>${esc(row.createdAt || row.created_at ? timeFormat.format(new Date(row.createdAt || row.created_at)) : '—')}</td><td>${esc(providerLabels.get(row.provider) || row.provider)}</td><td>${esc(String(row.kind || '').replaceAll('_', ' '))}</td><td>${esc(short(row.detail || '—', 90))}</td></tr>`).join('')}</tbody></table></div>` : ''}
     </section>
-    ${sheetsConnected ? `<section class="section">
-      <div class="section-head"><div><h2 class="section-title">Google Sheets data</h2><p class="section-note">Read or add rows with the connected Google account. Copy the id from the sheet URL, between /d/ and /edit.</p></div><span class="head-meta">connected</span></div>
+    ${sheetsRead?.status === 'connected' ? `<section class="section">
+      <div class="section-head"><div><h2 class="section-title">Google Sheets read</h2><p class="section-note">This read-only connection requests <code>spreadsheets.readonly</code>. Copy the id from the sheet URL, between /d/ and /edit.</p></div><span class="head-meta">read only</span></div>
       <form id="sheets-form" class="panel"><div class="panel-body stack" style="gap:12px">
         <div class="form-row">
           <label class="field grow"><span>Spreadsheet id</span><input name="spreadsheetId" required maxlength="120" placeholder="1AbC..."></label>
           <label class="field grow"><span>Range</span><input name="range" required maxlength="120" value="Sheet1!A1:E20"></label>
         </div>
-        <label class="field"><span>Rows to append (JSON, optional)</span><textarea name="values" rows="3" placeholder='[["Test customer","New"]]'></textarea></label>
-        <div class="form-actions"><button class="button secondary" type="submit" data-sheets-action="read">Read rows</button><button class="button primary" type="submit" data-sheets-action="append">Append rows</button><span class="panel-meta">The token stays on the server. Nothing is written until you press Append.</span></div>
+        <div class="form-actions"><button class="button secondary" type="submit" data-sheets-action="read">Read rows</button><span class="panel-meta">The token stays on the server. This path cannot write.</span></div>
       </div></form>
-      <div id="sheets-result" class="panel" hidden><div class="panel-body"></div></div>
+      <div id="sheets-read-result" class="panel" hidden><div class="panel-body"></div></div>
     </section>` : ''}
+    ${sheetsWrite?.status === 'connected' ? `<section class="section">
+      <div class="section-head"><div><h2 class="section-title">Google Sheets write</h2><p class="section-note">This connection requests <code>spreadsheets</code>. It cannot append until the request is explicitly approved. Approval stores only a hash; the sheet values stay in this form until you approve.</p></div><span class="head-meta">write · approval required</span></div>
+      <form id="sheets-write-form" class="panel"><div class="panel-body stack" style="gap:12px">
+        <div class="form-row">
+          <label class="field grow"><span>Spreadsheet id</span><input name="spreadsheetId" required maxlength="120" placeholder="1AbC..."></label>
+          <label class="field grow"><span>Range</span><input name="range" required maxlength="120" value="Sheet1!A1"></label>
+        </div>
+        <label class="field"><span>Rows to append (JSON)</span><textarea name="values" rows="3" required placeholder='[["Test customer","New"]]'></textarea></label>
+        <div class="form-actions"><button class="button primary" type="submit" data-sheets-action="request">Request approval</button><span class="panel-meta">No row is written by this first action.</span></div>
+      </div></form>
+      <div id="sheets-write-result" class="panel" hidden><div class="panel-body"></div></div>
+    </section>` : ''}
+    ${!sheetsRead && !sheetsWrite ? notice('Google Sheets is not connected. Use the Google Sheets read or write card above to connect the separate scopes.', 'info', 'integrations') : ''}
     <section class="section">
       <div class="section-head"><div><h2 class="section-title">Tool execution</h2><p class="section-note">Read tools run immediately. A write tool is parked as pending approval and runs exactly once after an owner decision.</p></div><span class="head-meta">${toolCatalog.length} tools</span></div>
       <form id="tool-run-form" class="panel"><div class="panel-body stack" style="gap:12px">
@@ -6175,9 +6215,15 @@ function csrfJson() {
 }
 
 async function connectIntegrationOAuth(provider) {
+  const body = {};
+  if (String(provider).startsWith('google_sheets_')) {
+    const testSpreadsheetId = window.prompt('Test spreadsheet id for the Google Sheets health check. Copy it from the sheet URL, between /d/ and /edit:');
+    if (!testSpreadsheetId) return;
+    body.config = { testSpreadsheetId: testSpreadsheetId.trim(), testRange: 'A1:B2' };
+  }
   try {
     const result = await api(`/api/business/integrations/${provider}/connect`, {
-      method: 'POST', headers: csrfJson(), body: '{}'
+      method: 'POST', headers: csrfJson(), body: JSON.stringify(body)
     });
     if (result?.authorizationUrl) { location.href = result.authorizationUrl; return; }
     toast('The server returned no authorization URL.');
@@ -6211,39 +6257,81 @@ async function checkIntegration(provider) {
   }
 }
 
-async function submitSheetsForm(form, action) {
+function sheetFormBody(form, withValues) {
   const data = new FormData(form);
   const body = {
     spreadsheetId: String(data.get('spreadsheetId') || '').trim(),
     range: String(data.get('range') || '').trim()
   };
-  if (action === 'append') {
+  if (withValues) {
     try {
       body.values = JSON.parse(String(data.get('values') || ''));
     } catch {
       toast('The rows to append are not valid JSON.');
-      return;
+      return null;
     }
   }
-  try {
-    const result = await api(`/api/business/integrations/google_sheets/${action}`, {
-      method: 'POST', headers: csrfJson(), body: JSON.stringify(body)
-    });
-    const box = document.querySelector('#sheets-result');
-    const inner = box?.querySelector('.panel-body');
-    if (box && inner) {
-      box.hidden = false;
-      if (action === 'read') {
+  return body;
+}
+
+function showSheetsWriteResult(html) {
+  const box = document.querySelector('#sheets-write-result');
+  const inner = box?.querySelector('.panel-body');
+  if (!box || !inner) return;
+  box.hidden = false;
+  inner.innerHTML = html;
+}
+
+async function submitSheetsForm(form, action) {
+  if (action === 'read') {
+    const body = sheetFormBody(form, false);
+    try {
+      const result = await api('/api/business/integrations/google_sheets_read/read', {
+        method: 'POST', headers: csrfJson(), body: JSON.stringify(body)
+      });
+      const box = document.querySelector('#sheets-read-result');
+      const inner = box?.querySelector('.panel-body');
+      if (box && inner) {
+        box.hidden = false;
         const rows = result.rows || [];
         inner.innerHTML = `<div class="table-wrap"><table><thead><tr><th>#</th><th>Values</th></tr></thead><tbody>${rows.map((row, index) => `<tr><td>${index + 1}</td><td>${esc((row || []).join(' · '))}</td></tr>`).join('') || '<tr><td colspan="2"><div class="small-empty">The range is empty.</div></td></tr>'}</tbody></table></div>`;
-        toast(`${rows.length} row(s) read from ${result.range}.`);
-      } else {
-        inner.innerHTML = `<p class="section-note">Appended ${number(result.appended || 0)} row(s) to ${esc(result.updatedRange || body.range)}. Google confirmed ${number(result.updatedCells || 0)} cell(s).</p>`;
-        toast(`${result.updatedRows || 0} row(s) appended.`);
       }
+      toast(`${(result.rows || []).length} row(s) read from ${result.range}.`);
+    } catch (error) {
+      toast(error.message);
     }
+    return;
+  }
+
+  const body = sheetFormBody(form, true);
+  if (!body) return;
+  try {
+    const result = await api('/api/business/integrations/google_sheets_write/request', {
+      method: 'POST', headers: csrfJson(), body: JSON.stringify(body)
+    });
+    showSheetsWriteResult(`<p class="section-note">Write request <code>${esc(result.requestId)}</code> was created. Nothing was written. It expires at ${esc(timeFormat.format(new Date(result.expiresAt)))}.</p><div class="form-actions"><button class="button primary" type="button" data-sheets-approve="${esc(result.requestId)}">Approve and write</button></div>`);
+    toast('Write request created. It needs your explicit approval before Google is called.');
   } catch (error) {
     toast(error.message);
+  }
+}
+
+async function approveSheetsWrite(requestId) {
+  const form = document.querySelector('#sheets-write-form');
+  if (!form) { toast('The write form is no longer open. Create a new request.'); return; }
+  const body = sheetFormBody(form, true);
+  if (!body) return;
+  const button = document.querySelector('[data-sheets-approve]');
+  if (button) button.disabled = true;
+  try {
+    const result = await api('/api/business/integrations/google_sheets_write/approve', {
+      method: 'POST', headers: csrfJson(), body: JSON.stringify({ ...body, requestId })
+    });
+    showSheetsWriteResult(`<p class="section-note">Approved and appended ${number(result.appended || 0)} row(s) to ${esc(result.updatedRange || body.range)}. Google confirmed ${number(result.updatedCells || 0)} cell(s).</p>`);
+    toast(`${result.updatedRows || 0} row(s) appended after approval.`);
+  } catch (error) {
+    toast(error.message);
+    if (button) button.disabled = false;
   }
 }
 
@@ -6251,7 +6339,9 @@ async function disconnectIntegration(provider) {
   try {
     const result = await api(`/api/business/integrations/${provider}/disconnect`, { method: 'POST', headers: csrfJson(), body: '{}' });
     const revocation = result?.revocation || {};
-    toast(result?.status === 'revocation_pending'
+    toast(result?.status === 'blocked'
+      ? `${provider}: stored credentials could not be decrypted. The connection is blocked and was not deleted. An operator must resolve it.`
+      : result?.status === 'revocation_pending'
       ? `${provider}: Google did not confirm the token revocation. The connection was kept so you can retry.`
       : revocation.attempted && !revocation.revoked
         ? `${provider} disconnected locally. Google did not confirm the token revocation.`
@@ -7233,6 +7323,8 @@ function init() {
     if (integrationHealth) { event.preventDefault(); checkIntegration(integrationHealth.dataset.integrationHealth); return; }
     const integrationDisconnect = target.closest('[data-integration-disconnect]');
     if (integrationDisconnect) { event.preventDefault(); disconnectIntegration(integrationDisconnect.dataset.integrationDisconnect); return; }
+    const sheetsApprove = target.closest('[data-sheets-approve]');
+    if (sheetsApprove) { event.preventDefault(); approveSheetsWrite(sheetsApprove.dataset.sheetsApprove); return; }
     const googleAppTest = target.closest('[data-google-app-test]');
     if (googleAppTest) { event.preventDefault(); testGoogleApp(); return; }
     const googleAppRemove = target.closest('[data-google-app-remove]');
@@ -7428,6 +7520,7 @@ function init() {
     if (event.target.id === 'n8n-api-create-form') { event.preventDefault(); createRemoteN8nWorkflow(event.target); }
     if (event.target.id === 'n8n-remote-update-form') { event.preventDefault(); updateRemoteN8nWorkflow(event.target); }
     if (event.target.id === 'sheets-form') { event.preventDefault(); submitSheetsForm(event.target, event.submitter?.dataset.sheetsAction || 'read'); }
+    if (event.target.id === 'sheets-write-form') { event.preventDefault(); submitSheetsForm(event.target, event.submitter?.dataset.sheetsAction || 'request'); }
     if (event.target.id === 'tool-run-form') { event.preventDefault(); runTool(event.target); }
     if (event.target.id === 'automation-create-form') { event.preventDefault(); createAutomationFromForm(event.target); }
     if (event.target.id === 'push-preferences-form') { event.preventDefault(); savePushPreferences(event.target); }

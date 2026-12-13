@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import worker from "./worker.js";
 import { LocalD1 } from "./tenant/local-d1.mjs";
@@ -15,7 +16,7 @@ import { createProviderRuntime, estimateCostMicros, resolveProviderChain } from 
 import { openJson, sealJson, sealSecret } from "./tenant/crypto.js";
 import { extractPdfText } from "./tenant/documents.js";
 import { signN8nPayload } from "./tenant/n8n.js";
-import { checkIntegrationHealth } from "./tenant/integrations.js";
+import { checkIntegrationHealth, getAccessToken } from "./tenant/integrations.js";
 import { runDueJobs } from "./tenant/jobs.js";
 import { executeApprovedTool, executeTool } from "./tenant/tools.js";
 
@@ -30,6 +31,9 @@ const migrations = [
   "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql",   "0011_agent_daily_usage.sql",
   "0021_ai_budget.sql", "0022_ai_minute_budget.sql",
   "0025_tenant_oauth_apps.sql",
+  "0026_oauth_state_binding.sql",
+  "0027_sheet_write_requests.sql",
+  "0028_integration_revocation_status.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrations) {
@@ -89,6 +93,9 @@ const state = {
   signatureSeen: null,
   resendEmails: 0,
   tokenRefreshes: 0,
+  tokenBodies: [],
+  refreshError: null,
+  refreshStatus: 0,
   googleRevocations: [],
   googleRevokeStatus: 200,
   cuaAction: "ok",
@@ -160,13 +167,22 @@ globalThis.fetch = async (input, init = {}) => {
   }
   if (url.includes("oauth2.googleapis.com/token")) {
     state.tokenRefreshes += 1;
-    const isRefresh = String(init.body || "").includes("refresh_token");
+    const tokenBody = new URLSearchParams(String(init.body || ""));
+    state.tokenBodies.push(tokenBody);
+    const isRefresh = tokenBody.has("refresh_token");
+    if (isRefresh && state.refreshError === "invalid_grant") {
+      return response({ error: "invalid_grant" }, 400);
+    }
+    if (isRefresh && state.refreshStatus) {
+      return response({ error: "temporary refresh failure" }, state.refreshStatus);
+    }
     return response({
       access_token: isRefresh ? "ya29.refreshed" : "ya29.primary",
       refresh_token: isRefresh ? "refresh-2" : "refresh-1",
       expires_in: 3600,
       token_type: "Bearer",
-      scope: "https://www.googleapis.com/auth/calendar.events",
+      scope:
+        "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly",
     });
   }
   if (url.includes("www.googleapis.com/calendar/v3/users/me/calendarList")) {
@@ -230,6 +246,10 @@ async function request(path, { method = "GET", body, cookie, csrf, origin = appO
   const type = res.headers.get("content-type") || "";
   const payload = type.includes("application/json") ? await res.json() : await res.text();
   return { response: res, payload, setCookie };
+}
+
+function onlyCookie(setCookie) {
+  return String(setCookie || "").split(";")[0];
 }
 
 const password = "Avenoris-Platform-Passphrase-2026!";
@@ -489,34 +509,220 @@ const oauthStart = await request("/api/business/integrations/google_calendar/con
   body: {},
 });
 assert(oauthStart.payload.ok === true && oauthStart.payload.mode === "oauth", "OAuth start returns a redirect URL");
+assert(
+  !("bindingCookie" in oauthStart.payload),
+  "the browser binding stays in the cookie header, never in JSON",
+);
 const authorize = new URL(oauthStart.payload.authorizationUrl);
 assert(authorize.searchParams.get("code_challenge_method") === "S256", "OAuth uses PKCE");
 assert(authorize.searchParams.get("client_id") === "google-client-id", "OAuth uses the configured client");
+assert(
+  authorize.searchParams.get("scope") ===
+    "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly",
+  "OAuth requests exactly the Calendar scopes needed by its operations",
+);
+assert(!authorize.searchParams.has("include_granted_scopes"), "OAuth does not request broad granted scopes");
 const oauthState = authorize.searchParams.get("state");
+const missingSheetConfig = await request(
+  "/api/business/integrations/google_sheets_read/connect",
+  { method: "POST", cookie: a.cookie, csrf: a.csrf, body: {} },
+);
+assert(
+  missingSheetConfig.response.status === 400 &&
+    missingSheetConfig.payload.error?.code === "SHEETS_TEST_SHEET_REQUIRED",
+  "Sheets OAuth start requires a test spreadsheet for the real health read",
+);
+const sheetStart = await request(
+  "/api/business/integrations/google_sheets_read/connect",
+  {
+    method: "POST",
+    cookie: a.cookie,
+    csrf: a.csrf,
+    body: { config: { testSpreadsheetId: "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", testRange: "A1:B2" } },
+  },
+);
+const sheetAuthorize = new URL(sheetStart.payload.authorizationUrl);
+assert(
+  sheetAuthorize.searchParams.get("scope") ===
+    "https://www.googleapis.com/auth/spreadsheets.readonly",
+  "Sheets read requests exactly spreadsheets.readonly",
+);
+assert(
+  onlyCookie(sheetStart.setCookie) !== onlyCookie(oauthStart.setCookie) &&
+    sheetAuthorize.searchParams.get("state") !== oauthState,
+  "concurrent OAuth flows keep separate state and cookie names",
+);
+const stateCookieHeader = String(oauthStart.setCookie || "");
+const stateCookie = onlyCookie(stateCookieHeader);
+assert(
+  stateCookie.startsWith(`__Secure-avenoris_oauth_${oauthState}=`),
+  "each OAuth state has its own browser-binding cookie",
+);
+assert(stateCookieHeader.includes("HttpOnly"), "the binding cookie is HttpOnly");
+assert(stateCookieHeader.includes("Secure"), "the binding cookie is Secure");
+assert(stateCookieHeader.includes("SameSite=Lax"), "the binding cookie is SameSite=Lax");
+assert(
+  stateCookieHeader.includes("Path=/api/integrations/callback"),
+  "the binding cookie is limited to the callback path",
+);
+
+const callbackWithoutCookie = await request(
+  `/api/integrations/callback?state=${encodeURIComponent(oauthState)}&code=accepted-code`,
+  { origin: "https://accounts.google.com", cookie: a.cookie },
+);
+assert(
+  callbackWithoutCookie.response.status === 302 &&
+    callbackWithoutCookie.response.headers.get("location").includes("error=oauth_state_unbound"),
+  "a callback without the binding cookie fails",
+);
+
+const callbackWithoutSession = await request(
+  `/api/integrations/callback?state=${encodeURIComponent(oauthState)}&code=accepted-code`,
+  { origin: "https://accounts.google.com", cookie: stateCookie },
+);
+assert(
+  callbackWithoutSession.response.status === 401,
+  "the OAuth callback is not public and requires a session",
+);
+
+const forgedBrowser = await request(
+  `/api/integrations/callback?state=${encodeURIComponent(oauthState)}&code=accepted-code`,
+  {
+    origin: "https://accounts.google.com",
+    cookie: `${a.cookie}; __Secure-avenoris_oauth_${oauthState}=forged-browser`,
+  },
+);
+assert(
+  forgedBrowser.response.headers.get("location").includes("error=oauth_state_unbound"),
+  "a different browser cannot complete the flow",
+);
+
+const differentUser = await request(
+  `/api/integrations/callback?state=${encodeURIComponent(oauthState)}&code=accepted-code`,
+  {
+    origin: "https://accounts.google.com",
+    cookie: `${b.cookie}; ${stateCookie}`,
+  },
+);
+assert(
+      differentUser.response.headers.get("location").toLowerCase().includes("error=oauth_state_user_mismatch"),
+  "a different user's session cannot complete the flow",
+);
 
 const callback = await request(
   `/api/integrations/callback?state=${encodeURIComponent(oauthState)}&code=accepted-code`,
-  { origin: "https://accounts.google.com" },
+  { origin: "https://accounts.google.com", cookie: `${a.cookie}; ${stateCookie}` },
 );
 assert(callback.response.status === 302, "the OAuth callback redirects back to the app");
 assert(
-  callback.response.headers.get("location").includes("connected=google_calendar"),
-  "the callback reports the connected provider",
+  callback.response.headers.get("location").includes("connected=google_calendar") &&
+    callback.response.headers.get("location").includes("#google-connection"),
+  "the callback reports the connected provider on the Google connection screen",
+);
+assert(
+  String(callback.response.headers.get("set-cookie") || "").includes("Max-Age=0"),
+  "the callback clears the browser binding cookie",
+);
+const callbackToken = state.tokenBodies[state.tokenBodies.length - 1];
+const verifier = callbackToken.get("code_verifier");
+assert(Boolean(verifier), "the token exchange sends the PKCE verifier");
+assert(
+  createHash("sha256").update(String(verifier)).digest("base64url") ===
+    authorize.searchParams.get("code_challenge"),
+  "the PKCE verifier matches the S256 challenge",
 );
 const googleRow = await platformStore.getIntegration(a.business.id, "google_calendar");
 assert(googleRow.status === "connected", "the OAuth connection is stored as connected");
 assert(googleRow.credentials_enc && !googleRow.credentials_enc.includes("ya29.primary"), "OAuth tokens are encrypted");
 const googleTokens = await openJson(env, googleRow.credentials_enc);
 assert(googleTokens.refreshToken === "refresh-1", "the refresh token is retained");
+assert(
+  JSON.parse(googleRow.scopes_json).includes("https://www.googleapis.com/auth/calendar.readonly"),
+  "the granted Calendar scope is stored",
+);
+
+const businessStart = await request("/api/business/integrations/google_calendar/connect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+const businessAuthorize = new URL(businessStart.payload.authorizationUrl);
+const businessState = businessAuthorize.searchParams.get("state");
+const businessCookie = onlyCookie(businessStart.setCookie);
+await d1
+  .prepare("UPDATE sessions SET active_business_id = ? WHERE token_hash = ?")
+  .bind(b.business.id, await sha256(a.token))
+  .run();
+const businessMismatch = await request(
+  `/api/integrations/callback?state=${encodeURIComponent(businessState)}&code=business-code`,
+  { origin: "https://accounts.google.com", cookie: `${a.cookie}; ${businessCookie}` },
+);
+assert(
+  businessMismatch.response.headers.get("location").includes("error=oauth_state_business_mismatch"),
+  "an OAuth state cannot be completed from another business context",
+);
+await d1
+  .prepare("UPDATE sessions SET active_business_id = ? WHERE token_hash = ?")
+  .bind(a.business.id, await sha256(a.token))
+  .run();
 
 const stateReuse = await request(
   `/api/integrations/callback?state=${encodeURIComponent(oauthState)}&code=replay`,
-  { origin: "https://accounts.google.com" },
+  { origin: "https://accounts.google.com", cookie: `${a.cookie}; ${stateCookie}` },
 );
 assert(
   stateReuse.response.headers.get("location").includes("error="),
   "an OAuth state cannot be replayed",
 );
+
+const expiredStart = await request("/api/business/integrations/google_calendar/connect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+const expiredAuthorize = new URL(expiredStart.payload.authorizationUrl);
+const expiredState = expiredAuthorize.searchParams.get("state");
+const expiredCookie = onlyCookie(expiredStart.setCookie);
+await d1
+  .prepare("UPDATE oauth_states SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+  .bind(expiredState)
+  .run();
+const expiredCallback = await request(
+  `/api/integrations/callback?state=${encodeURIComponent(expiredState)}&code=expired-code`,
+  { origin: "https://accounts.google.com", cookie: `${a.cookie}; ${expiredCookie}` },
+);
+assert(
+  expiredCallback.response.headers.get("location").includes("error="),
+  "an expired OAuth state fails",
+);
+
+const inactiveStart = await request("/api/business/integrations/google_calendar/connect", {
+  method: "POST",
+  cookie: a.cookie,
+  csrf: a.csrf,
+  body: {},
+});
+const inactiveAuthorize = new URL(inactiveStart.payload.authorizationUrl);
+const inactiveState = inactiveAuthorize.searchParams.get("state");
+const inactiveCookie = onlyCookie(inactiveStart.setCookie);
+await d1
+  .prepare("UPDATE business_memberships SET status = 'disabled' WHERE user_id = ? AND business_id = ?")
+  .bind(a.user.id, a.business.id)
+  .run();
+const inactiveCallback = await request(
+  `/api/integrations/callback?state=${encodeURIComponent(inactiveState)}&code=inactive-code`,
+  { origin: "https://accounts.google.com", cookie: `${a.cookie}; ${inactiveCookie}` },
+);
+assert(
+  inactiveCallback.response.headers.get("location").toLowerCase().includes("error=oauth_membership_invalid"),
+  "a deleted or inactive membership cannot complete the flow",
+);
+await d1
+  .prepare("UPDATE business_memberships SET status = 'active' WHERE user_id = ? AND business_id = ?")
+  .bind(a.user.id, a.business.id)
+  .run();
 
 const health = await checkIntegrationHealth({
   platformStore,
@@ -540,6 +746,114 @@ const refreshed = await checkIntegrationHealth({
 });
 assert(refreshed.status === "connected", "an expired OAuth token is refreshed");
 assert(state.tokenRefreshes >= 1, "the refresh endpoint was used");
+const rotatedTokens = await openJson(
+  env,
+  (await platformStore.getIntegration(a.business.id, "google_calendar")).credentials_enc,
+);
+assert(rotatedTokens.refreshToken === "refresh-2", "a rotated refresh token is stored, not discarded");
+
+await platformStore.updateIntegration({
+  businessId: a.business.id,
+  provider: "google_calendar",
+  credentialsEnc: await sealJson(env, {
+    ...rotatedTokens,
+    refreshToken: null,
+    expiresAt: "2000-01-01T00:00:00.000Z",
+  }),
+  now: new Date().toISOString(),
+});
+const expiredWithoutRefresh = await checkIntegrationHealth({
+  platformStore,
+  env,
+  businessId: a.business.id,
+  provider: "google_calendar",
+});
+assert(
+  expiredWithoutRefresh.status === "error" &&
+    expiredWithoutRefresh.health.code === "INTEGRATION_REAUTH_REQUIRED",
+  "an expired token without a refresh token requires reauthentication",
+);
+let staleToken = null;
+try {
+  staleToken = await getAccessToken({
+    platformStore,
+    env,
+    businessId: a.business.id,
+    provider: "google_calendar",
+  });
+} catch (error) {
+  staleToken = error;
+}
+assert(
+  staleToken?.code === "INTEGRATION_REAUTH_REQUIRED",
+  "no known-expired token is returned as usable",
+);
+
+await platformStore.updateIntegration({
+  businessId: a.business.id,
+  provider: "google_calendar",
+  credentialsEnc: await sealJson(env, {
+    ...rotatedTokens,
+    expiresAt: "2000-01-01T00:00:00.000Z",
+  }),
+  now: new Date().toISOString(),
+});
+state.refreshError = "invalid_grant";
+const revokedRefresh = await checkIntegrationHealth({
+  platformStore,
+  env,
+  businessId: a.business.id,
+  provider: "google_calendar",
+});
+assert(
+  revokedRefresh.status === "error" &&
+    revokedRefresh.health.code === "INTEGRATION_REAUTH_REQUIRED",
+  "Google invalid_grant maps to a reconnect-required state",
+);
+state.refreshError = null;
+state.refreshStatus = 500;
+const failedRefresh = await checkIntegrationHealth({
+  platformStore,
+  env,
+  businessId: a.business.id,
+  provider: "google_calendar",
+});
+assert(
+  failedRefresh.status === "error" && failedRefresh.health.code === "OAUTH_TOKEN_REJECTED",
+  "a temporary refresh failure is reported without returning the stale token",
+);
+state.refreshStatus = 0;
+await platformStore.updateIntegration({
+  businessId: a.business.id,
+  provider: "google_calendar",
+  credentialsEnc: await sealJson(env, rotatedTokens),
+  status: "connected",
+  now: new Date().toISOString(),
+});
+
+const oauthAudit = await platformStore.all(
+  `SELECT action, metadata_json FROM audit_log
+    WHERE business_id = ? AND target_type = 'integration'
+      AND action IN ('oauth.started', 'oauth.connected', 'oauth.failed',
+                     'integration.refresh_failed', 'integration.reauth_required')`,
+  a.business.id,
+);
+const oauthAuditActions = new Set(oauthAudit.map((row) => row.action));
+for (const action of [
+  "oauth.started",
+  "oauth.connected",
+  "oauth.failed",
+  "integration.refresh_failed",
+  "integration.reauth_required",
+]) {
+  assert(oauthAuditActions.has(action), `OAuth audit records ${action}`);
+}
+const oauthAuditJson = JSON.stringify(oauthAudit);
+assert(!oauthAuditJson.includes("ya29."), "OAuth audit records never contain access tokens");
+assert(!oauthAuditJson.includes("refresh-1") && !oauthAuditJson.includes("refresh-2"), "OAuth audit records never contain refresh tokens");
+assert(!oauthAuditJson.includes("accepted-code"), "OAuth audit records never contain authorization codes");
+assert(!oauthAuditJson.includes("code_verifier"), "OAuth audit records never contain PKCE verifiers");
+assert(!oauthAuditJson.includes("google-client-secret"), "OAuth audit records never contain client secrets");
 
 const resendConnect = await request("/api/business/integrations/email_resend/connect", {
   method: "POST",
@@ -604,9 +918,10 @@ const reconnectStart = await request("/api/business/integrations/google_calendar
 });
 const reconnectAuthorize = new URL(reconnectStart.payload.authorizationUrl);
 const reconnectState = reconnectAuthorize.searchParams.get("state");
+const reconnectCookie = onlyCookie(reconnectStart.setCookie);
 const reconnectCallback = await request(
   `/api/integrations/callback?state=${encodeURIComponent(reconnectState)}&code=reconnect-code`,
-  { origin: "https://accounts.google.com" },
+  { origin: "https://accounts.google.com", cookie: `${a.cookie}; ${reconnectCookie}` },
 );
 assert(
   reconnectCallback.response.headers.get("location").includes("connected=google_calendar"),
@@ -621,6 +936,11 @@ assert(
   failedDisconnect.payload.status === "revocation_pending" &&
     failedDisconnect.payload.revocation?.revoked === false,
   "a failed Google revocation is reported as pending",
+);
+assert(
+  (await platformStore.getIntegration(a.business.id, "google_calendar"))?.status ===
+    "revocation_pending",
+  "a failed revocation stays visible as revocation_pending",
 );
 assert(
   Boolean(await platformStore.getIntegration(a.business.id, "google_calendar")),
@@ -640,6 +960,36 @@ assert(
   (await platformStore.getIntegration(a.business.id, "google_calendar")) === null,
   "the credential is deleted only after confirmed revocation",
 );
+
+/* Unreadable credentials must block removal, not delete the row. */
+await platformStore.upsertIntegration({
+  id: crypto.randomUUID(),
+  businessId: a.business.id,
+  provider: "google_gmail_read",
+  status: "connected",
+  config: {},
+  credentialsEnc: "v1:not-a-valid-envelope:not-a-tag",
+  scopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+  connectedBy: a.user.id,
+  health: { verified: true, checkedAt: new Date().toISOString() },
+  now: new Date().toISOString(),
+});
+const blockedDisconnect = await request(
+  "/api/business/integrations/google_gmail_read/disconnect",
+  { method: "POST", cookie: a.cookie, csrf: a.csrf },
+);
+assert(
+  blockedDisconnect.payload.status === "blocked" && blockedDisconnect.payload.blocked === true,
+  "unreadable credentials block disconnect instead of deleting the integration",
+);
+const blockedRow = await platformStore.getIntegration(a.business.id, "google_gmail_read");
+assert(
+  blockedRow &&
+    blockedRow.status === "error" &&
+    JSON.parse(blockedRow.health_json).code === "INTEGRATION_CREDENTIALS_BLOCKED",
+  "the blocked integration stays stored with an operator-visible reason",
+);
+await platformStore.deleteIntegration(a.business.id, "google_gmail_read");
 
 /* ------------------------------------------- customer-owned OAuth app */
 
@@ -795,12 +1145,36 @@ assert(
   "the audit trail never contains the client secret",
 );
 
+await platformStore.upsertIntegration({
+  id: crypto.randomUUID(),
+  businessId: a.business.id,
+  provider: "google_gmail_read",
+  status: "connected",
+  config: {},
+  credentialsEnc: await sealJson(env, { accessToken: "ya29.app", refreshToken: "refresh-app" }),
+  scopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+  connectedBy: a.user.id,
+  health: { verified: true, checkedAt: new Date().toISOString() },
+  now: new Date().toISOString(),
+});
+const blockedAppDelete = await request("/api/business/integrations/google-app", {
+  method: "DELETE",
+  cookie: a.cookie,
+  csrf: a.csrf,
+});
+assert(
+  blockedAppDelete.response.status === 409 &&
+    blockedAppDelete.payload.error?.code === "GOOGLE_APP_IN_USE",
+  "tenant app removal is blocked while a Google integration still depends on it",
+);
+await platformStore.deleteIntegration(a.business.id, "google_gmail_read");
+
 const aGoogleDelete = await request("/api/business/integrations/google-app", {
   method: "DELETE",
   cookie: a.cookie,
   csrf: a.csrf,
 });
-assert(aGoogleDelete.payload.googleApp.configured === false, "tenant A can remove its app");
+assert(aGoogleDelete.payload.googleApp.configured === false, "tenant A can remove its app after its Google integrations are gone");
 assert(
   (await platformStore.getTenantOAuthApp(a.business.id, "google")) === null,
   "tenant A's app row is deleted",

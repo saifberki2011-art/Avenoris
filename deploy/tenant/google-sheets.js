@@ -1,8 +1,9 @@
 /* Google Sheets read and append through the stored Google OAuth token.
 
-   The connection is the `google_sheets` provider. Only a spreadsheet id and a
-   range are accepted; the token stays server-side. A missing scope, a revoked
-   token and a Google error are reported as such, never as an empty sheet. */
+   Read and write are separate providers with separate scopes. A write never
+   happens from the first request: the server stores only a hash of the proposed
+   payload, the owner approves it, and the same payload is checked again before
+   Google is called. */
 
 import { getAccessToken } from "./integrations.js";
 
@@ -12,6 +13,8 @@ const RANGE = /^[A-Za-z0-9 _'!.:$-]{1,120}$/;
 const MAX_ROWS = 100;
 const MAX_COLUMNS = 26;
 const MAX_CELL = 1000;
+const READ_PROVIDER = "google_sheets_read";
+const WRITE_PROVIDER = "google_sheets_write";
 
 export class SheetsError extends Error {
   constructor(code, message, status = 400, detail = null) {
@@ -147,10 +150,11 @@ export async function sheetsRead({
   businessId,
   spreadsheetId,
   range,
+  provider = READ_PROVIDER,
 }) {
   const id = validateSpreadsheetId(spreadsheetId);
   const target = validateRange(range, "A1:E20");
-  const token = await getAccessToken({ platformStore, env, businessId, provider: "google_sheets" });
+  const token = await getAccessToken({ platformStore, env, businessId, provider });
   const data = await googleRequest(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(id)}/values/${encodeURIComponent(target)}?majorDimension=ROWS`,
     token,
@@ -171,11 +175,12 @@ export async function sheetsAppend({
   spreadsheetId,
   range,
   values,
+  provider = WRITE_PROVIDER,
 }) {
   const id = validateSpreadsheetId(spreadsheetId);
   const target = validateRange(range, "A1");
   const rows = validateValues(values);
-  const token = await getAccessToken({ platformStore, env, businessId, provider: "google_sheets" });
+  const token = await getAccessToken({ platformStore, env, businessId, provider });
   const data = await googleRequest(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(id)}/values/${encodeURIComponent(
       target,
@@ -190,4 +195,149 @@ export async function sheetsAppend({
     updatedCells: Number(data.updates?.updatedCells || 0),
     appended: rows.length,
   };
+}
+
+export async function sheetWritePayloadHash({ spreadsheetId, range, values }) {
+  const id = validateSpreadsheetId(spreadsheetId);
+  const target = validateRange(range, "A1");
+  const rows = validateValues(values);
+  const payload = JSON.stringify({ spreadsheetId: id, range: target, values: rows });
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload)),
+  );
+  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function requestSheetWrite({
+  platformStore,
+  businessId,
+  userId,
+  spreadsheetId,
+  range,
+  values,
+  now = new Date().toISOString(),
+}) {
+  const id = validateSpreadsheetId(spreadsheetId);
+  const target = validateRange(range, "A1");
+  const rows = validateValues(values);
+  const payloadHash = await sheetWritePayloadHash({ spreadsheetId: id, range: target, values: rows });
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const request = await platformStore.createSheetWriteRequest({
+    id: crypto.randomUUID(),
+    businessId,
+    provider: WRITE_PROVIDER,
+    userId,
+    payloadHash,
+    expiresAt,
+    now,
+  });
+  return {
+    requestId: request.id,
+    expiresAt: request.expires_at,
+    payloadHash,
+    requiresApproval: true,
+    spreadsheetId: id,
+    range: target,
+    rows: rows.length,
+  };
+}
+
+async function checkedWriteRequest({ platformStore, businessId, requestId, spreadsheetId, range, values, now }) {
+  const request = await platformStore.getSheetWriteRequest(String(requestId || ""), businessId);
+  if (!request) {
+    throw new SheetsError("SHEETS_APPROVAL_NOT_FOUND", "This write request was not found.", 404);
+  }
+  if (request.provider !== WRITE_PROVIDER) {
+    throw new SheetsError("SHEETS_APPROVAL_INVALID", "This approval is not for Google Sheets write.", 400);
+  }
+  if (Date.parse(request.expires_at) <= Date.parse(now)) {
+    throw new SheetsError("SHEETS_APPROVAL_EXPIRED", "This write approval expired. Create a new request.", 409);
+  }
+  const expected = await sheetWritePayloadHash({ spreadsheetId, range, values });
+  if (expected !== request.payload_hash) {
+    throw new SheetsError(
+      "SHEETS_APPROVAL_MISMATCH",
+      "The approved payload changed. Create a new request; nothing was written.",
+      409,
+    );
+  }
+  return request;
+}
+
+export async function executeApprovedSheetWrite({
+  platformStore,
+  env,
+  businessId,
+  userId,
+  requestId,
+  spreadsheetId,
+  range,
+  values,
+  now = new Date().toISOString(),
+}) {
+  const request = await checkedWriteRequest({
+    platformStore,
+    businessId,
+    requestId,
+    spreadsheetId,
+    range,
+    values,
+    now,
+  });
+  if (request.status !== "approved") {
+    throw new SheetsError(
+      "SHEETS_APPROVAL_REQUIRED",
+      "Approve this write request before it can run.",
+      409,
+    );
+  }
+  const result = await sheetsAppend({ platformStore, env, businessId, spreadsheetId, range, values });
+  await platformStore.markSheetWriteExecuted({ id: request.id, businessId, now });
+  return { ...result, requestId: request.id, approvedBy: request.approved_by || userId || null };
+}
+
+export async function approveSheetWrite({
+  platformStore,
+  env,
+  businessId,
+  userId,
+  requestId,
+  spreadsheetId,
+  range,
+  values,
+  now = new Date().toISOString(),
+}) {
+  const request = await checkedWriteRequest({
+    platformStore,
+    businessId,
+    requestId,
+    spreadsheetId,
+    range,
+    values,
+    now,
+  });
+  if (request.status === "pending") {
+    const approved = await platformStore.approveSheetWriteRequest({
+      id: request.id,
+      businessId,
+      userId,
+      now,
+    });
+    if (!approved) {
+      throw new SheetsError("SHEETS_APPROVAL_EXPIRED", "This write approval expired. Create a new request.", 409);
+    }
+  } else if (request.status !== "approved") {
+    throw new SheetsError("SHEETS_APPROVAL_REQUIRED", "This write request cannot be approved.", 409);
+  }
+  return executeApprovedSheetWrite({
+    platformStore,
+    env,
+    businessId,
+    userId,
+    requestId,
+    spreadsheetId,
+    range,
+    values,
+    now,
+  });
 }

@@ -40,6 +40,9 @@ const migrationFiles = [
   "0014_assistant_attachments.sql",
   "0015_automations_push.sql",
   "0025_tenant_oauth_apps.sql",
+  "0026_oauth_state_binding.sql",
+  "0027_sheet_write_requests.sql",
+  "0028_integration_revocation_status.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrationFiles) {
@@ -167,12 +170,6 @@ globalThis.fetch = async (input, init = {}) => {
       }),
       { status: 200, headers: { "content-type": "application/json" } },
     );
-  }
-  if (url.startsWith("https://www.googleapis.com/oauth2/v3/userinfo")) {
-    return new Response(JSON.stringify({ email: "owner@automation.test" }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
   }
   if (url.startsWith("https://sheets.googleapis.com/v4/spreadsheets/")) {
     if (url.includes(":append")) {
@@ -328,28 +325,35 @@ async function seedGoogle(businessId, now = new Date().toISOString()) {
   }
 }
 
-async function seedSheets(businessId, now = new Date().toISOString()) {
+async function seedSheets(businessId, sheetId, now = new Date().toISOString()) {
   const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-  await d1
-    .prepare(
-      `INSERT INTO integrations
-         (id, business_id, provider, status, config_json, credentials_enc, scopes_json,
-          created_at, updated_at)
-       VALUES (?, ?, 'google_sheets', 'connected', '{}', ?, ?, ?, ?)`,
-    )
-    .bind(
-      crypto.randomUUID(),
-      businessId,
-      await sealJson(env, {
-        accessToken: "access-google_sheets",
-        refreshToken: null,
-        expiresAt,
-      }),
-      JSON.stringify(["https://www.googleapis.com/auth/spreadsheets"]),
-      now,
-      now,
-    )
-    .run();
+  for (const [provider, scope] of [
+    ["google_sheets_read", "https://www.googleapis.com/auth/spreadsheets.readonly"],
+    ["google_sheets_write", "https://www.googleapis.com/auth/spreadsheets"],
+  ]) {
+    await d1
+      .prepare(
+        `INSERT INTO integrations
+           (id, business_id, provider, status, config_json, credentials_enc, scopes_json,
+            created_at, updated_at)
+         VALUES (?, ?, ?, 'connected', ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        businessId,
+        provider,
+        JSON.stringify({ testSpreadsheetId: sheetId, testRange: "A1:B2" }),
+        await sealJson(env, {
+          accessToken: `access-${provider}`,
+          refreshToken: null,
+          expiresAt,
+        }),
+        JSON.stringify([scope]),
+        now,
+        now,
+      )
+      .run();
+  }
 }
 
 async function decryptPush(body, privateKey, clientPublic, authSecret) {
@@ -938,32 +942,51 @@ const calendarHealthCheck = await request("/api/business/integrations/google_cal
 assert(calendarHealthCheck.payload.status === "connected", "the read-only Calendar connection is connected after a real API answer");
 assert(calendarHealthCheck.payload.health?.verified === true, "the Calendar health check is marked verified");
 
-await seedSheets(owner.business.id);
-const sheetsHealthCheck = await request("/api/business/integrations/google_sheets/health", {
+await seedSheets(owner.business.id, sheetTestId);
+const sheetCatalog = await request("/api/business/integrations", { cookie: owner.cookie });
+const sheetReadEntry = sheetCatalog.payload.catalog.find((entry) => entry.id === "google_sheets_read");
+const sheetWriteEntry = sheetCatalog.payload.catalog.find((entry) => entry.id === "google_sheets_write");
+assert(
+  JSON.stringify(sheetReadEntry.scopes) === JSON.stringify(["https://www.googleapis.com/auth/spreadsheets.readonly"]),
+  "Sheets read requests only spreadsheets.readonly",
+);
+assert(
+  JSON.stringify(sheetWriteEntry.scopes) === JSON.stringify(["https://www.googleapis.com/auth/spreadsheets"]),
+  "Sheets write requests the separate write scope",
+);
+const sheetsHealthCheck = await request("/api/business/integrations/google_sheets_read/health", {
   method: "POST",
   cookie: owner.cookie,
   csrf: owner.csrf,
 });
-assert(sheetsHealthCheck.response.status === 200, "the owner runs a health check on the Sheets connection");
-assert(sheetsHealthCheck.payload.status === "connected", "Sheets is connected only after the token and scope check passes");
-assert(sheetsHealthCheck.payload.health?.verified === true, "the Sheets health check is marked verified");
+assert(sheetsHealthCheck.response.status === 200, "the owner runs a health check on the Sheets read connection");
+assert(sheetsHealthCheck.payload.status === "connected", "Sheets read is connected only after a real Sheets read");
+assert(sheetsHealthCheck.payload.health?.verified === true, "the Sheets read health check is marked verified");
+assert(sheetAppends.length === 0, "the Sheets health check does not append");
+const sheetsWriteHealth = await request("/api/business/integrations/google_sheets_write/health", {
+  method: "POST",
+  cookie: owner.cookie,
+  csrf: owner.csrf,
+});
+assert(sheetsWriteHealth.payload.status === "connected", "Sheets write is checked with a real Sheets read");
+assert(sheetsWriteHealth.payload.health?.verified === true, "the Sheets write health check is marked verified");
 const sheetScopes = JSON.stringify(["https://www.googleapis.com/auth/userinfo.email"]);
 await d1
-  .prepare("UPDATE integrations SET scopes_json = ? WHERE business_id = ? AND provider = 'google_sheets'")
+  .prepare("UPDATE integrations SET scopes_json = ? WHERE business_id = ? AND provider = 'google_sheets_read'")
   .bind(sheetScopes, owner.business.id)
   .run();
-const sheetsMissingScope = await request("/api/business/integrations/google_sheets/health", {
+const sheetsMissingScope = await request("/api/business/integrations/google_sheets_read/health", {
   method: "POST",
   cookie: owner.cookie,
   csrf: owner.csrf,
 });
-assert(sheetsMissingScope.payload.status === "error", "a Sheets token without the Sheets scope is not connected");
-assert(sheetsMissingScope.payload.health?.verified === false, "the missing scope is reported as unverified");
+assert(sheetsMissingScope.payload.status === "error", "a Sheets read token without the Sheets scope is not connected");
+assert(sheetsMissingScope.payload.health?.verified === false, "the missing read scope is reported as unverified");
 await d1
-  .prepare("UPDATE integrations SET scopes_json = ? WHERE business_id = ? AND provider = 'google_sheets'")
-  .bind(JSON.stringify(["https://www.googleapis.com/auth/spreadsheets"]), owner.business.id)
+  .prepare("UPDATE integrations SET scopes_json = ? WHERE business_id = ? AND provider = 'google_sheets_read'")
+  .bind(JSON.stringify(["https://www.googleapis.com/auth/spreadsheets.readonly"]), owner.business.id)
   .run();
-const sheetRead = await request("/api/business/integrations/google_sheets/read", {
+const sheetRead = await request("/api/business/integrations/google_sheets_read/read", {
   method: "POST",
   cookie: owner.cookie,
   csrf: owner.csrf,
@@ -972,30 +995,102 @@ const sheetRead = await request("/api/business/integrations/google_sheets/read",
 assert(sheetRead.response.status === 200, "the owner reads rows from a connected Google Sheet");
 assert(sheetRead.payload.rowCount === 2, "every returned sheet row is counted");
 assert(sheetRead.payload.rows[0][0] === "Name", "the sheet cells come back in order");
-const sheetAppend = await request("/api/business/integrations/google_sheets/append", {
-  method: "POST",
-  cookie: owner.cookie,
-  csrf: owner.csrf,
-  body: { spreadsheetId: sheetTestId, range: "Sheet1!A1", values: [["Test customer", "New"]] },
-});
-assert(sheetAppend.response.status === 200, "the owner appends a row to the connected sheet");
+const writeAttemptOnRead = await request(
+  "/api/business/integrations/google_sheets_read/request",
+  {
+    method: "POST",
+    cookie: owner.cookie,
+    csrf: owner.csrf,
+    body: { spreadsheetId: sheetTestId, range: "Sheet1!A1", values: [["No", "Write"]] },
+  },
+);
+assert(writeAttemptOnRead.response.status === 400, "a read connection cannot request a write");
+const sheetWriteRequest = await request(
+  "/api/business/integrations/google_sheets_write/request",
+  {
+    method: "POST",
+    cookie: owner.cookie,
+    csrf: owner.csrf,
+    body: { spreadsheetId: sheetTestId, range: "Sheet1!A1", values: [["Test customer", "New"]] },
+  },
+);
+assert(sheetWriteRequest.payload.requiresApproval === true, "a Sheets write returns an approval request");
+assert(Boolean(sheetWriteRequest.payload.requestId), "the write request has an id");
+assert(sheetAppends.length === 0, "requesting a write does not call Google");
+const storedWrite = await d1
+  .prepare("SELECT * FROM sheet_write_requests WHERE id = ?")
+  .bind(sheetWriteRequest.payload.requestId)
+  .first();
+assert(Boolean(storedWrite), "the write request is stored");
+assert(/^[a-f0-9]{64}$/.test(storedWrite.payload_hash), "only a payload hash is stored");
+assert(!JSON.stringify(storedWrite).includes("Test customer"), "sheet values are not stored with the request");
+const changedApproval = await request(
+  "/api/business/integrations/google_sheets_write/approve",
+  {
+    method: "POST",
+    cookie: owner.cookie,
+    csrf: owner.csrf,
+    body: {
+      requestId: sheetWriteRequest.payload.requestId,
+      spreadsheetId: sheetTestId,
+      range: "Sheet1!A1",
+      values: [["Changed", "Payload"]],
+    },
+  },
+);
+assert(changedApproval.response.status === 409, "changed values cannot use the original approval");
+assert(sheetAppends.length === 0, "a changed payload does not reach Google");
+const sheetAppend = await request(
+  "/api/business/integrations/google_sheets_write/approve",
+  {
+    method: "POST",
+    cookie: owner.cookie,
+    csrf: owner.csrf,
+    body: {
+      requestId: sheetWriteRequest.payload.requestId,
+      spreadsheetId: sheetTestId,
+      range: "Sheet1!A1",
+      values: [["Test customer", "New"]],
+    },
+  },
+);
+assert(sheetAppend.response.status === 200, "the owner approves and appends the exact stored request");
 assert(sheetAppend.payload.updatedRows === 1, "Google confirms the appended row");
 assert(sheetAppends.length === 1, "exactly one append request reached Google");
-assert(sheetAppends[0].values[0][1] === "New", "the append body carries only the owner's values");
-const badSheet = await request("/api/business/integrations/google_sheets/read", {
+assert(sheetAppends[0].values[0][1] === "New", "the append body carries only the approved values");
+const replayApproval = await request(
+  "/api/business/integrations/google_sheets_write/execute",
+  {
+    method: "POST",
+    cookie: owner.cookie,
+    csrf: owner.csrf,
+    body: {
+      requestId: sheetWriteRequest.payload.requestId,
+      spreadsheetId: sheetTestId,
+      range: "Sheet1!A1",
+      values: [["Test customer", "New"]],
+    },
+  },
+);
+assert(replayApproval.response.status === 409, "an executed write approval cannot be replayed");
+assert(sheetAppends.length === 1, "a replayed approval does not write again");
+const badSheet = await request("/api/business/integrations/google_sheets_read/read", {
   method: "POST",
   cookie: owner.cookie,
   csrf: owner.csrf,
   body: { spreadsheetId: "https://evil.example/steal", range: "A1:B2" },
 });
 assert(badSheet.response.status === 400, "an invalid spreadsheet id is refused before any Google call");
-assert(sheetAppends.length === 1, "the refused request made no Google call");
-const longCell = await request("/api/business/integrations/google_sheets/append", {
-  method: "POST",
-  cookie: owner.cookie,
-  csrf: owner.csrf,
-  body: { spreadsheetId: sheetTestId, range: "Sheet1!A1", values: [["x".repeat(1001)]] },
-});
+assert(sheetAppends.length === 1, "the refused read made no Google call");
+const longCell = await request(
+  "/api/business/integrations/google_sheets_write/request",
+  {
+    method: "POST",
+    cookie: owner.cookie,
+    csrf: owner.csrf,
+    body: { spreadsheetId: sheetTestId, range: "Sheet1!A1", values: [["x".repeat(1001)]] },
+  },
+);
 assert(longCell.response.status === 400, "a cell above the limit is refused, not truncated");
 assert(sheetAppends.length === 1, "the long cell made no Google call");
 

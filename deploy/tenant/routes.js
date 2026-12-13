@@ -42,7 +42,7 @@ import {
   validateWorkflowSteps,
 } from "./workflow-runner.js";
 import { PlatformStore } from "./platform-store.js";
-import { handlePlatformTenantRequest } from "./platform-routes.js";
+import { handleOAuthCallback, handlePlatformTenantRequest } from "./platform-routes.js";
 import { denyApprovedTool, executeApprovedTool } from "./tools.js";
 
 import {
@@ -1976,7 +1976,9 @@ async function handleSetupOwner(request, env, store) {
 export async function handleTenantRequest(request, env, options = {}) {
   const url = new URL(request.url);
   const path = url.pathname;
+  const isOAuthCallback = path === "/api/integrations/callback";
   if (
+    !isOAuthCallback &&
     !path.startsWith("/api/auth/") &&
     !path.startsWith("/api/business/") &&
     !path.startsWith("/api/owner/") &&
@@ -1986,6 +1988,13 @@ export async function handleTenantRequest(request, env, options = {}) {
     !path.startsWith("/api/setup/")
   ) {
     return null;
+  }
+  if (isOAuthCallback && request.method !== "GET") {
+    return json(
+      { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Use GET." } },
+      405,
+      { allow: "GET" },
+    );
   }
 
   if (!env.DB) {
@@ -2084,6 +2093,14 @@ export async function handleTenantRequest(request, env, options = {}) {
     if (publicAutomation) return publicAutomation;
     const receipt = await handleNotificationReceipt(request, env);
     if (receipt) return receipt;
+
+    /* Google redirects here cross-origin, so there is no Origin header to
+       compare. The session cookie is still required, and the handler proves the
+       state belongs to this browser, user and workspace. */
+    if (isOAuthCallback) {
+      const context = await requireSession(request, store);
+      return await handleOAuthCallback({ request, env, context });
+    }
 
     requireSameOrigin(request, env);
 

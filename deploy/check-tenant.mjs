@@ -11,7 +11,7 @@ import {
 } from "./tenant/auth.js";
 
 const d1 = new LocalD1();
-for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_business_memory.sql", "0004_workflow_runs.sql", "0005_legacy_knowledge_permissions.sql", "0006_orchestrator.sql", "0007_platform.sql", "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql", "0011_agent_daily_usage.sql", "0015_automations_push.sql", "0018_prospects_notifications.sql", "0021_ai_budget.sql", "0022_ai_minute_budget.sql", "0025_tenant_oauth_apps.sql"]) {
+for (const file of ["0001_multitenant.sql", "0002_onboarding.sql", "0003_business_memory.sql", "0004_workflow_runs.sql", "0005_legacy_knowledge_permissions.sql", "0006_orchestrator.sql", "0007_platform.sql", "0008_agent_policy.sql", "0009_execution.sql", "0010_agent_center.sql", "0011_agent_daily_usage.sql", "0015_automations_push.sql", "0018_prospects_notifications.sql", "0021_ai_budget.sql", "0022_ai_minute_budget.sql", "0025_tenant_oauth_apps.sql", "0026_oauth_state_binding.sql", "0027_sheet_write_requests.sql", "0028_integration_revocation_status.sql"]) {
   d1.exec(readFileSync(new URL(`./db/migrations/${file}`, import.meta.url), "utf8"));
 }
 d1.exec("PRAGMA foreign_keys = ON");

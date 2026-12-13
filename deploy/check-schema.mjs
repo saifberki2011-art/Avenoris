@@ -58,6 +58,7 @@ for (const name of [
   "ai_budget_events",
   "ai_result_cache",
   "tenant_oauth_apps",
+  "sheet_write_requests",
 ]) {
   ok(tables.has(name), `table exists after upgrade: ${name}`);
 }
@@ -83,6 +84,9 @@ for (const name of [
   "0021_ai_budget",
   "0022_ai_minute_budget",
   "0025_tenant_oauth_apps",
+  "0026_oauth_state_binding",
+  "0027_sheet_write_requests",
+  "0028_integration_revocation_status",
 ]) {
   ok(recorded.has(name), `version is recorded: ${name}`);
 }
@@ -91,6 +95,20 @@ const columns = new Set(
   (await db.prepare("PRAGMA table_info(ai_usage)").all()).results.map((row) => row.name),
 );
 ok(columns.has("cost_micros"), "an added column is present after the upgrade");
+
+const oauthColumns = new Set(
+  (await db.prepare("PRAGMA table_info(oauth_states)").all()).results.map((row) => row.name),
+);
+ok(oauthColumns.has("binding_hash"), "OAuth state has a browser binding hash");
+ok(oauthColumns.has("config_json"), "OAuth state stores per-flow configuration");
+
+const integrationSql = (
+  await db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'integrations'").first()
+)?.sql || "";
+ok(
+  integrationSql.includes("revocation_pending"),
+  "failed Google revocations have a visible pending status",
+);
 
 const again = await ensureSchema(db);
 ok(again.applied === 0, "a migrated database needs no work on the next boot");

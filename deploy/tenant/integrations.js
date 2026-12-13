@@ -48,17 +48,29 @@ export const INTEGRATION_CATALOG = Object.freeze({
     setup:
       "Use the same Google OAuth app. Enable the Google Calendar API and add https://www.googleapis.com/auth/calendar.readonly to the consent screen. No write scope is requested here.",
   },
-  google_sheets: {
-    id: "google_sheets",
-    label: "Google Sheets",
+  google_sheets_read: {
+    id: "google_sheets_read",
+    label: "Google Sheets (read only)",
+    category: "Data",
+    auth: "oauth2",
+    oauthApp: "google",
+    scopes: ["https://www.googleapis.com/auth/spreadsheets.readonly"],
+    capabilities: ["sheets.read"],
+    docsUrl: "https://developers.google.com/sheets/api/scopes",
+    setup:
+      "Use the same Google OAuth app. Enable the Google Sheets API and add https://www.googleapis.com/auth/spreadsheets.readonly. This connection can read a sheet and cannot change it.",
+  },
+  google_sheets_write: {
+    id: "google_sheets_write",
+    label: "Google Sheets (write)",
     category: "Data",
     auth: "oauth2",
     oauthApp: "google",
     scopes: ["https://www.googleapis.com/auth/spreadsheets"],
-    capabilities: ["sheets.read", "sheets.append"],
+    capabilities: ["sheets.append"],
     docsUrl: "https://developers.google.com/sheets/api/scopes",
     setup:
-      "Use the same Google OAuth app. Enable the Google Sheets API and add https://www.googleapis.com/auth/spreadsheets to the consent screen. After you connect, paste a spreadsheet id to read or append rows.",
+      "Write access is separate. Add https://www.googleapis.com/auth/spreadsheets only when the customer approves append operations. Every append needs a second owner approval.",
   },
   google_calendar: {
     id: "google_calendar",
@@ -180,7 +192,7 @@ const OAUTH_APPS = Object.freeze({
     tokenUrl: "https://oauth2.googleapis.com/token",
     clientIdEnv: "GOOGLE_CLIENT_ID",
     clientSecretEnv: "GOOGLE_CLIENT_SECRET",
-    extraAuthParams: { access_type: "offline", prompt: "consent", include_granted_scopes: "true" },
+    extraAuthParams: { access_type: "offline", prompt: "consent" },
   },
   hubspot: {
     authorizeUrl: "https://app.hubspot.com/oauth/authorize",
@@ -342,6 +354,100 @@ function base64url(bytes) {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
+const OAUTH_COOKIE_PREFIX = "__Secure-avenoris_oauth_";
+const OAUTH_COOKIE_PATH = "/api/integrations/callback";
+const OAUTH_COOKIE_MAX_AGE = 600;
+const SHEET_TEST_ID = /^[A-Za-z0-9_-]{20,120}$/;
+const SHEET_TEST_RANGE = /^[A-Za-z0-9 _'!.:$-]{1,120}$/;
+
+export function oauthStateCookieName(stateId) {
+  return `${OAUTH_COOKIE_PREFIX}${String(stateId || "")}`;
+}
+
+export function oauthStateCookie(stateId, binding) {
+  return `${oauthStateCookieName(stateId)}=${binding}; Path=${OAUTH_COOKIE_PATH}; Max-Age=${OAUTH_COOKIE_MAX_AGE}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+export function clearOAuthStateCookie(stateId) {
+  return `${oauthStateCookieName(stateId)}=; Path=${OAUTH_COOKIE_PATH}; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function readCookie(request, name) {
+  const raw = String(request?.headers?.get("cookie") || "");
+  for (const part of raw.split(";")) {
+    const index = part.indexOf("=");
+    if (index < 0) continue;
+    if (part.slice(0, index).trim() === name) return part.slice(index + 1).trim();
+  }
+  return "";
+}
+
+export function oauthStateBinding(request, stateId) {
+  return readCookie(request, oauthStateCookieName(stateId));
+}
+
+async function sha256Hex(value) {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(value))),
+  );
+  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function constantTimeEqual(left, right) {
+  const a = String(left || "");
+  const b = String(right || "");
+  if (a.length !== b.length) return false;
+  let difference = 0;
+  for (let index = 0; index < a.length; index += 1) {
+    difference |= a.charCodeAt(index) ^ b.charCodeAt(index);
+  }
+  return difference === 0;
+}
+
+async function auditIntegrationAction({
+  platformStore,
+  businessId,
+  actorUserId,
+  provider,
+  action,
+  metadata = {},
+  now,
+}) {
+  if (!platformStore?.run || !businessId) return;
+  try {
+    await platformStore.run(
+      `INSERT INTO audit_log (id, actor_user_id, business_id, action, target_type, target_id, metadata_json, created_at)
+       VALUES (?, ?, ?, ?, 'integration', ?, ?, ?)`,
+      crypto.randomUUID(),
+      actorUserId || null,
+      businessId,
+      action,
+      provider,
+      JSON.stringify(metadata),
+      now,
+    );
+  } catch {
+    /* Audit failure must not expose or delete a credential. */
+  }
+}
+
+function oauthFlowConfig(entry, input) {
+  if (!entry.id.startsWith("google_sheets_")) return {};
+  const testSpreadsheetId = String(input?.testSpreadsheetId || "").trim();
+  const testRange = String(input?.testRange || "A1:B2").trim();
+  if (!SHEET_TEST_ID.test(testSpreadsheetId)) {
+    throw new IntegrationError(
+      "SHEETS_TEST_SHEET_REQUIRED",
+      "Add the id of a test spreadsheet before connecting Google Sheets.",
+      400,
+    );
+  }
+  if (!SHEET_TEST_RANGE.test(testRange)) {
+    throw new IntegrationError("SHEETS_TEST_RANGE_INVALID", "Use a valid test range such as A1:B2.", 400);
+  }
+  return { testSpreadsheetId, testRange };
+}
+
 async function pkcePair() {
   const verifier = base64url(crypto.getRandomValues(new Uint8Array(48)));
   const digest = new Uint8Array(
@@ -356,6 +462,7 @@ export async function beginOAuth({
   businessId,
   userId,
   provider,
+  config = {},
   now = new Date().toISOString(),
 }) {
   const entry = catalogEntry(provider);
@@ -399,7 +506,9 @@ export async function beginOAuth({
       503,
     );
   }
+  const flowConfig = oauthFlowConfig(entry, config);
   const stateId = base64url(crypto.getRandomValues(new Uint8Array(32)));
+  const binding = base64url(crypto.getRandomValues(new Uint8Array(32)));
   const { verifier, challenge } = await pkcePair();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
   await platformStore.createOAuthState({
@@ -408,6 +517,8 @@ export async function beginOAuth({
     provider,
     userId,
     verifierEnc: await sealJson(env, { verifier }),
+    bindingHash: await sha256Hex(binding),
+    configJson: JSON.stringify(flowConfig),
     redirectUri,
     now,
     expiresAt,
@@ -423,7 +534,12 @@ export async function beginOAuth({
   for (const [key, value] of Object.entries(app.extraAuthParams || {})) {
     url.searchParams.set(key, value);
   }
-  return { authorizationUrl: url.toString(), state: stateId, redirectUri };
+  return {
+    authorizationUrl: url.toString(),
+    state: stateId,
+    redirectUri,
+    bindingCookie: oauthStateCookie(stateId, binding),
+  };
 }
 
 async function tokenRequest(url, body) {
@@ -472,9 +588,59 @@ export async function completeOAuth({
   env,
   stateId,
   code,
+  binding,
+  userId,
+  businessId,
   now = new Date().toISOString(),
 }) {
   if (!code) throw new IntegrationError("OAUTH_CODE_MISSING", "The provider returned no code.", 400);
+  if (!binding) {
+    throw new IntegrationError(
+      "OAUTH_STATE_UNBOUND",
+      "This OAuth callback is not bound to the browser that started it.",
+      400,
+    );
+  }
+  /* Read the state before consuming it. A mismatched browser must not be able
+     to burn the legitimate user's single-use state. */
+  const pending = await platformStore.getOAuthState(stateId, now);
+  if (!pending) {
+    throw new IntegrationError(
+      "OAUTH_STATE_INVALID",
+      "This OAuth state is unknown, expired or already used.",
+      400,
+    );
+  }
+  const expectedBinding = await sha256Hex(binding);
+  if (!pending.binding_hash || !constantTimeEqual(pending.binding_hash, expectedBinding)) {
+    throw new IntegrationError(
+      "OAUTH_STATE_UNBOUND",
+      "This OAuth callback is not bound to the browser that started it.",
+      400,
+    );
+  }
+  if (!userId || String(pending.user_id) !== String(userId)) {
+    throw new IntegrationError(
+      "OAUTH_STATE_USER_MISMATCH",
+      "This OAuth state belongs to another user.",
+      403,
+    );
+  }
+  if (!businessId || String(pending.business_id) !== String(businessId)) {
+    throw new IntegrationError(
+      "OAUTH_STATE_BUSINESS_MISMATCH",
+      "This OAuth state belongs to another workspace.",
+      403,
+    );
+  }
+  const membership = await platformStore.getActiveMembership(pending.user_id, pending.business_id);
+  if (!membership || membership.role !== "owner") {
+    throw new IntegrationError(
+      "OAUTH_MEMBERSHIP_INVALID",
+      "The user or workspace is no longer active. Start the connection again.",
+      403,
+    );
+  }
   const state = await platformStore.consumeOAuthState(stateId, now);
   if (!state) {
     throw new IntegrationError(
@@ -513,12 +679,13 @@ export async function completeOAuth({
     scope: tokens.scope || entry.scopes.join(" "),
     expiresAt: expiresIn ? new Date(Date.now() + expiresIn * 1000).toISOString() : null,
   };
+  const config = safeJson(state.config_json, {});
   await platformStore.upsertIntegration({
     id: crypto.randomUUID(),
     businessId: state.business_id,
     provider: state.provider,
     status: "connected",
-    config: {},
+    config,
     credentialsEnc: await sealJson(env, stored),
     scopes: String(stored.scope).split(/\s+/).filter(Boolean),
     connectedBy: state.user_id,
@@ -563,6 +730,15 @@ export async function completeOAuth({
       .catch(() => null);
     checked = { status: "error", health };
   }
+  await auditIntegrationAction({
+    platformStore,
+    businessId: state.business_id,
+    actorUserId: state.user_id,
+    provider: state.provider,
+    action: checked.status === "connected" ? "oauth.connected" : "oauth.connected_unverified",
+    metadata: { status: checked.status },
+    now,
+  });
   return {
     businessId: state.business_id,
     provider: state.provider,
@@ -827,22 +1003,99 @@ export async function getAccessToken({ platformStore, env, businessId, provider,
     return stored.accessToken;
   }
   if (stored.refreshToken) {
-    const refreshed = await refreshOAuth({
-      platformStore,
-      env,
-      businessId,
-      provider,
-      stored,
-      now,
-    });
-    return refreshed.accessToken;
+    try {
+      const refreshed = await refreshOAuth({
+        platformStore,
+        env,
+        businessId,
+        provider,
+        stored,
+        now,
+      });
+      return refreshed.accessToken;
+    } catch (error) {
+      const providerError = error?.detail?.providerError || null;
+      const reauth =
+        error?.code === "INTEGRATION_REAUTH_REQUIRED" ||
+        (error?.code === "OAUTH_TOKEN_REJECTED" && providerError === "invalid_grant");
+      await auditIntegrationAction({
+        platformStore,
+        businessId,
+        actorUserId: row.connected_by || null,
+        provider,
+        action: reauth ? "integration.reauth_required" : "integration.refresh_failed",
+        metadata: { code: error?.code || "REFRESH_FAILED", providerError },
+        now,
+      });
+      if (reauth) {
+        throw new IntegrationError(
+          "INTEGRATION_REAUTH_REQUIRED",
+          "Google revoked or expired this connection. Reconnect it.",
+          409,
+        );
+      }
+      throw error;
+    }
   }
-  if (stored.accessToken) return stored.accessToken;
+  await auditIntegrationAction({
+    platformStore,
+    businessId,
+    actorUserId: row.connected_by || null,
+    provider,
+    action: "integration.reauth_required",
+    metadata: { reason: stored.accessToken ? "expired_without_refresh" : "missing_token" },
+    now,
+  });
   throw new IntegrationError(
     "INTEGRATION_REAUTH_REQUIRED",
-    "This connection needs to be authorized again.",
+    "This connection expired and has no refresh token. Reconnect it.",
     409,
   );
+}
+
+async function checkSheetsHealth({ token, config, now }) {
+  const testSpreadsheetId = String(config?.testSpreadsheetId || "").trim();
+  const testRange = String(config?.testRange || "A1:B2").trim();
+  if (!SHEET_TEST_ID.test(testSpreadsheetId)) {
+    return {
+      verified: false,
+      checkedAt: now,
+      code: "SHEETS_TEST_SHEET_REQUIRED",
+      note: "Add a test spreadsheet id before the Sheets connection can be verified.",
+    };
+  }
+  if (!SHEET_TEST_RANGE.test(testRange)) {
+    return {
+      verified: false,
+      checkedAt: now,
+      code: "SHEETS_TEST_RANGE_INVALID",
+      note: "The test range is invalid. Use a range such as A1:B2.",
+    };
+  }
+  const result = await fetchJson(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      testSpreadsheetId,
+    )}/values/${encodeURIComponent(testRange)}?majorDimension=ROWS`,
+    { headers: { authorization: `Bearer ${token}` } },
+  );
+  if (!result.ok) {
+    return {
+      verified: false,
+      checkedAt: now,
+      status: result.status,
+      code: result.status === 403 ? "GOOGLE_SCOPE_REQUIRED" : "SHEETS_HEALTH_FAILED",
+      note:
+        result.status === 403
+          ? "Google rejected the test read. The Sheets scope is missing or the account cannot open the test sheet."
+          : `Google Sheets returned HTTP ${result.status}.`,
+    };
+  }
+  return {
+    verified: true,
+    checkedAt: now,
+    status: result.status,
+    note: "Google Sheets test read succeeded.",
+  };
 }
 
 export async function checkIntegrationHealth({
@@ -862,6 +1115,25 @@ export async function checkIntegrationHealth({
     };
   }
   const stored = await openJson(env, row.credentials_enc);
+  const grantedScopes = safeJson(row.scopes_json, []);
+  const missingScopes = (entry.scopes || []).filter((scope) => !grantedScopes.includes(scope));
+  if (entry.auth === "oauth2" && missingScopes.length) {
+    const health = {
+      verified: false,
+      checkedAt: now,
+      code: "GOOGLE_SCOPE_REQUIRED",
+      note: `Google did not grant the required scope: ${missingScopes.join(", ")}. Reconnect and approve it.`,
+    };
+    await platformStore.updateIntegration({
+      businessId,
+      provider,
+      status: "error",
+      health,
+      lastCheckedAt: now,
+      now,
+    });
+    return { provider, status: "error", health };
+  }
   let health;
   if (entry.auth === "oauth2") {
     try {
@@ -898,22 +1170,12 @@ export async function checkIntegrationHealth({
           status: result.status,
           note: result.ok ? "Calendar API answered." : `Google returned HTTP ${result.status}.`,
         };
-      } else if (provider === "google_sheets") {
-        const result = await fetchJson("https://www.googleapis.com/oauth2/v3/userinfo", {
-          headers: { authorization: `Bearer ${token}` },
+      } else if (provider === "google_sheets_read" || provider === "google_sheets_write") {
+        health = await checkSheetsHealth({
+          token,
+          config: safeJson(row.config_json, {}),
+          now,
         });
-        const scopes = safeJson(row.scopes_json, []);
-        const hasScope = scopes.includes("https://www.googleapis.com/auth/spreadsheets");
-        health = {
-          verified: result.ok && hasScope,
-          checkedAt: now,
-          status: result.status,
-          note: !result.ok
-            ? `Google returned HTTP ${result.status}.`
-            : hasScope
-              ? "Google token is valid and the Sheets scope is granted. Read a sheet to test data access."
-              : "Google token is valid, but the Sheets scope is missing. Reconnect and approve Sheets.",
-        };
       } else if (provider === "hubspot") {
         const result = await fetchJson("https://api.hubapi.com/crm/v3/objects/contacts?limit=1", {
           headers: { authorization: `Bearer ${token}` },
@@ -933,6 +1195,7 @@ export async function checkIntegrationHealth({
         checkedAt: now,
         note: String(error?.message || "Health check failed.").slice(0, 200),
         code: error?.code || "HEALTH_CHECK_FAILED",
+        reauthRequired: error?.code === "INTEGRATION_REAUTH_REQUIRED",
       };
     }
   } else {
@@ -966,10 +1229,14 @@ export async function disconnectIntegration({
      Revocation is best-effort but its real result is stored and returned, so a
      connection is never described as revoked when Google did not confirm it. */
   const revocation = { attempted: false, revoked: false, error: null };
-  if (String(provider).startsWith("google_") && env) {
+  let decryptFailed = false;
+  if (String(provider).startsWith("google_")) {
     const row = await platformStore.getIntegration(businessId, provider).catch(() => null);
     let token = null;
-    if (row?.credentials_enc) {
+    if (row?.credentials_enc && !env) {
+      decryptFailed = true;
+    }
+    if (row?.credentials_enc && env) {
       try {
         const credentials = await openJson(env, row.credentials_enc);
         token =
@@ -979,8 +1246,44 @@ export async function disconnectIntegration({
           credentials.access_token ||
           null;
       } catch {
+        /* A credential we cannot read is still a credential. Never delete it. */
+        decryptFailed = true;
         token = null;
       }
+    }
+    if (decryptFailed) {
+      const health = {
+        verified: false,
+        checkedAt: now,
+        code: "INTEGRATION_CREDENTIALS_BLOCKED",
+        blocked: true,
+        note: "Stored Google credentials could not be decrypted. The connection is blocked and needs operator intervention before it can be removed.",
+      };
+      await platformStore.updateIntegration({
+        businessId,
+        provider,
+        status: "error",
+        health,
+        lastCheckedAt: now,
+        now,
+      });
+      await platformStore.addIntegrationEvent({
+        businessId,
+        provider,
+        kind: "credentials_blocked",
+        detail: health.note,
+        now,
+      });
+      await auditIntegrationAction({
+        platformStore,
+        businessId,
+        actorUserId: userId,
+        provider,
+        action: "integration.disconnect_blocked",
+        metadata: { reason: "credentials_undecryptable" },
+        now,
+      });
+      return { provider, status: "blocked", blocked: true, revocation };
     }
     if (token) {
       revocation.attempted = true;
@@ -1008,10 +1311,12 @@ export async function disconnectIntegration({
     await platformStore.updateIntegration({
       businessId,
       provider,
-      status: "error",
+      status: "revocation_pending",
       health: {
         verified: false,
         checkedAt: now,
+        code: "REVOCATION_PENDING",
+        revocationPending: true,
         note: revocation.error || "Google did not confirm the token revocation.",
       },
       lastCheckedAt: now,

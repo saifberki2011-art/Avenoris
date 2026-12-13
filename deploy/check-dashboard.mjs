@@ -72,13 +72,36 @@ try {
   );
   const productCss = await fetch(`${origin}/os/app.css`).then((response) => response.text());
   assert(
-    productCss.includes('.google-rail') && productCss.includes('.google-callback'),
+    productCss.includes('.google-rail') &&
+      productCss.includes('.google-callback') &&
+      productCss.includes('.google-connect-row'),
     "the Google connection page styles are served",
   );
   assert(
     !productScript.includes('data-google-secret') &&
       !productScript.includes('clientSecret: \'${'),
     "the Google connection client does not embed a stored client secret",
+  );
+  assert(
+    productScript.includes("Real Google OAuth is implemented") &&
+      productScript.includes("implemented · not live-tested"),
+    "the Google page states that real OAuth is implemented but not live-tested",
+  );
+  assert(
+    productScript.includes("google_sheets_read") &&
+      productScript.includes("google_sheets_write") &&
+      productScript.includes("google-connect-row"),
+    "the Google page separates Sheets read and write connections",
+  );
+  assert(
+    productScript.includes("google_sheets_read/read") &&
+      productScript.includes("google_sheets_write/request") &&
+      productScript.includes("google_sheets_write/approve"),
+    "the client uses the split Sheets read and approval endpoints",
+  );
+  assert(
+    productScript.includes("location.pathname}${location.search}#google-connection"),
+    "the OAuth result returns to the Google connection screen",
   );
 
   const script = html.match(/<script>([\s\S]*)<\/script>/i)?.[1];

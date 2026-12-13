@@ -31,6 +31,9 @@ const migrations = [
   "0011_agent_daily_usage.sql",
   "0021_ai_budget.sql", "0022_ai_minute_budget.sql",
   "0025_tenant_oauth_apps.sql",
+  "0026_oauth_state_binding.sql",
+  "0027_sheet_write_requests.sql",
+  "0028_integration_revocation_status.sql",
 ];
 const d1 = new LocalD1();
 for (const file of migrations) {

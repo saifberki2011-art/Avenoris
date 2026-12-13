@@ -375,22 +375,34 @@ export class PlatformStore {
     provider,
     userId,
     verifierEnc,
+    bindingHash,
+    configJson,
     redirectUri,
     now,
     expiresAt,
   }) {
     await this.run(
       `INSERT INTO oauth_states
-         (id, business_id, provider, user_id, verifier_enc, redirect_uri, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, business_id, provider, user_id, verifier_enc, binding_hash, config_json, redirect_uri, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       businessId,
       provider,
       userId,
       verifierEnc ?? null,
+      bindingHash ?? null,
+      configJson ?? "{}",
       redirectUri,
       now,
       expiresAt,
+    );
+  }
+
+  async getOAuthState(id, now) {
+    return this.first(
+      "SELECT * FROM oauth_states WHERE id = ? AND used_at IS NULL AND expires_at > ? LIMIT 1",
+      id,
+      now,
     );
   }
 
@@ -418,6 +430,19 @@ export class PlatformStore {
 
   /* The app credentials belong to one tenant. Every lookup takes the
      business_id from the verified session, never from the request body. */
+  async getActiveMembership(userId, businessId) {
+    return this.first(
+      `SELECT m.*, b.status AS business_status
+         FROM business_memberships m
+         JOIN businesses b ON b.id = m.business_id
+        WHERE m.user_id = ? AND m.business_id = ?
+          AND m.status = 'active' AND b.status = 'active'
+        LIMIT 1`,
+      userId,
+      businessId,
+    );
+  }
+
   async getTenantOAuthApp(businessId, app) {
     return this.first(
       "SELECT * FROM tenant_oauth_apps WHERE business_id = ? AND app = ? LIMIT 1",
@@ -486,6 +511,64 @@ export class PlatformStore {
       "DELETE FROM tenant_oauth_apps WHERE business_id = ? AND app = ?",
       businessId,
       app,
+    );
+  }
+
+  async createSheetWriteRequest({
+    id,
+    businessId,
+    provider,
+    userId,
+    payloadHash,
+    expiresAt,
+    now,
+  }) {
+    await this.run(
+      `INSERT INTO sheet_write_requests
+         (id, business_id, provider, requested_by, payload_hash, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      id,
+      businessId,
+      provider,
+      userId ?? null,
+      payloadHash,
+      expiresAt,
+      now,
+    );
+    return this.getSheetWriteRequest(id, businessId);
+  }
+
+  async getSheetWriteRequest(id, businessId) {
+    return this.first(
+      "SELECT * FROM sheet_write_requests WHERE id = ? AND business_id = ? LIMIT 1",
+      id,
+      businessId,
+    );
+  }
+
+  async approveSheetWriteRequest({ id, businessId, userId, now }) {
+    const result = await this.run(
+      `UPDATE sheet_write_requests
+          SET status = 'approved', approved_by = ?, approved_at = ?
+        WHERE id = ? AND business_id = ? AND status = 'pending' AND expires_at > ?`,
+      userId ?? null,
+      now,
+      id,
+      businessId,
+      now,
+    );
+    if (Number(result?.meta?.changes || 0) !== 1) return null;
+    return this.getSheetWriteRequest(id, businessId);
+  }
+
+  async markSheetWriteExecuted({ id, businessId, now }) {
+    await this.run(
+      `UPDATE sheet_write_requests
+          SET status = 'executed', executed_at = ?
+        WHERE id = ? AND business_id = ? AND status = 'approved'`,
+      now,
+      id,
+      businessId,
     );
   }
 
@@ -1299,6 +1382,7 @@ export class PlatformStore {
       "document_chunks",
       "integrations",
       "tenant_oauth_apps",
+      "sheet_write_requests",
       "n8n_connections",
       "n8n_workflows",
       "n8n_executions",
@@ -1374,6 +1458,7 @@ export class PlatformStore {
       "DELETE FROM documents WHERE business_id = ?",
       "DELETE FROM oauth_states WHERE business_id = ?",
       "DELETE FROM tenant_oauth_apps WHERE business_id = ?",
+      "DELETE FROM sheet_write_requests WHERE business_id = ?",
       "DELETE FROM integrations WHERE business_id = ?",
       "DELETE FROM agent_configs WHERE business_id = ?",
       "DELETE FROM agent_platform_pauses WHERE business_id = ?",

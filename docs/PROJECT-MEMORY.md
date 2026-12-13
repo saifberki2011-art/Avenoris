@@ -1146,3 +1146,34 @@ is calendar-based.
 - `bun run check` exited 0 with 2,077 counted assertions across the remaining
   suites, including 287 platform checks and 29 dashboard checks. No external
   account, provider API, deployment or publication was used.
+
+## 2026-12-13 — Google OAuth readiness fixes
+
+- Branch `fix/google-oauth-readiness`, based on cleanup commit `083ab95`. The
+  prototype checkpoint `1077e5e`, its tag and backup branch are untouched.
+- OAuth states are now browser-bound: each state has its own short-lived,
+  HttpOnly, Secure, SameSite=Lax cookie and a stored SHA-256 binding hash. The
+  callback requires the session, the same user, the same workspace and an active
+  owner membership. PKCE S256, single-use state and expiry remain enforced.
+- Gmail and Calendar read connections request only their read scopes. Sheets is
+  split into `google_sheets_read` (`spreadsheets.readonly`) and
+  `google_sheets_write` (`spreadsheets`, labeled write access). The health check
+  performs a real Sheets values read against the configured test spreadsheet;
+  the OAuth userinfo endpoint is no longer used for Sheets.
+- Sheets writes use a hash-only request plus explicit owner approval. Changed
+  values fail the hash check; a request is not written until approval.
+- Expired tokens without a refresh token return `INTEGRATION_REAUTH_REQUIRED`.
+  Google `invalid_grant` maps to the same reconnect state, refresh rotation is
+  stored, and a stale token is never returned as usable.
+- OAuth start, success, failure, refresh failure and reauthentication are audited
+  without tokens, codes, PKCE verifiers or client secrets. Unreadable
+  credentials block disconnect instead of deleting the row. Failed revocations
+  stay `revocation_pending` and can retry. Tenant app removal is refused while a
+  Google integration still has stored credentials.
+- Local checks: `bun run check` exit 0 with 2,145 assertions, including 328
+  platform checks, 203 automation checks and 33 dashboard checks. All Google
+  calls were mocked. No live Google account, consent screen, payment,
+  deployment or push was used.
+- Limitation: the real OAuth redirect and Sheets calls were not live-tested. The
+  Google connection page says so and does not treat the mock app test as a real
+  Google connection.

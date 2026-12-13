@@ -42,6 +42,8 @@ once in the n8n interface. Avenoris reports that as a step, not as a success.
 | --- | --- | --- | --- |
 | `google_calendar` | OAuth 2.0 + PKCE | calendar read/create | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` |
 | `google_gmail` | OAuth 2.0 + PKCE | email send/read | same Google app |
+| `google_sheets_read` | OAuth 2.0 + PKCE | Sheets read only | same Google app |
+| `google_sheets_write` | OAuth 2.0 + PKCE | Sheets append, approval-gated | same Google app |
 | `email_resend` | API key | email send | none; tenant key |
 | `whatsapp_cloud` | API key | WhatsApp template send | none; tenant token + phone number id |
 | `hubspot` | API key / OAuth | CRM read/upsert | `HUBSPOT_CLIENT_ID`, `HUBSPOT_CLIENT_SECRET` for OAuth; private token otherwise |
@@ -59,6 +61,20 @@ Register that URL in the provider's OAuth application. The callback validates a
 single-use state stored in `oauth_states` (10-minute expiry) and a PKCE
 `S256` verifier, then exchanges the code server-side. The browser never sees a
 client secret or a refresh token.
+
+Each state is also bound to the browser that started it. The start response sets
+`__Secure-avenoris_oauth_&lt;state&gt;` with `Path=/api/integrations/callback`,
+`Max-Age=600`, `HttpOnly`, `Secure` and `SameSite=Lax`. Only a SHA-256 hash of the
+binding is stored. The callback runs only with a signed-in session and requires
+the same cookie, user, active workspace and owner membership. A missing,
+expired, replayed, forged or cross-user state is refused before the code is
+exchanged. The callback returns to `#google-connection` and clears the cookie.
+
+The scope set is fixed per catalogue entry. Gmail read and Calendar read ask only
+for their read scopes. Sheets read asks for `spreadsheets.readonly`; Sheets write
+is a separate connection with `spreadsheets`. `include_granted_scopes` is not
+requested, and a connection whose granted scopes do not include every scope its
+operations need is not marked healthy.
 
 A missing OAuth app returns `503 OAUTH_NOT_CONFIGURED` with the exact missing
 environment variables and the callback URL. It does not redirect anywhere.
@@ -90,8 +106,14 @@ Open that URL in a browser. On return, the connection is stored and the UI shows
 
 `POST /api/business/integrations/:provider/health` performs a real provider
 read. OAuth access tokens within 60 seconds of expiry are refreshed with the
-stored refresh token before the check. A failed check marks the row `error` and
-stores a sanitized note.
+stored refresh token before the check. A rotated refresh token replaces the
+stored one. A failed check marks the row `error` and stores a sanitized note.
+
+An expired access token with no refresh token returns
+`INTEGRATION_REAUTH_REQUIRED`; a stale token is never returned as usable. A
+Google `invalid_grant` refresh failure maps to the same reconnect-required
+state. The old credential is kept so the owner can disconnect it, but the
+connection is not described as working.
 
 ### Disconnect
 
@@ -340,27 +362,53 @@ success is claimed.
 
 ## Google Sheets data
 
-`google_sheets` is a separate connection with the `spreadsheets` scope. It uses
-the same Google OAuth app as Gmail and Calendar. The catalogue entry explains
-that the owner must enable the Google Sheets API and add the scope to the
-consent screen.
+Sheets read and write are separate connections with separate scopes:
 
-After the connection succeeds, an owner can use two fixed actions:
+| Connection | Scope | Capability |
+| --- | --- | --- |
+| `google_sheets_read` | `spreadsheets.readonly` | Read values |
+| `google_sheets_write` | `spreadsheets` | Append values after approval |
 
-- `POST /api/business/integrations/google_sheets/read` with `spreadsheetId` and
-  an optional `range` returns rows.
-- `POST /api/business/integrations/google_sheets/append` with `spreadsheetId`, a
-  range and `values` appends rows.
+Both use the same Google OAuth app as Gmail and Calendar. The owner must enable
+the Google Sheets API and add the scope for the connection they choose. A read
+connection never upgrades to write. The connection start asks for a test
+spreadsheet id and range; the health check performs a real Sheets values read
+against that spreadsheet. It does not use the OAuth userinfo endpoint.
 
-The health check calls Google's user info endpoint and requires the stored
-`spreadsheets` scope. A stored token alone is never shown as connected.
+After the read connection succeeds, an owner can call:
 
-Both actions are owner-only and CSRF protected. They accept a spreadsheet id
-and a range, never a URL. Values are limited to 100 rows and 26 columns; a cell
-above 1000 characters is refused, never truncated. A failed call returns
-`SHEETS_*` or `GOOGLE_*`; it never returns an empty sheet as success. The OAuth
-token stays on the server. The Integrations page shows the read and append form
-only while the Google Sheets connection is healthy.
+- `POST /api/business/integrations/google_sheets_read/read` with
+  `spreadsheetId` and an optional `range`.
+
+A write is two explicit steps:
+
+1. `POST /api/business/integrations/google_sheets_write/request` with
+   `spreadsheetId`, a range and `values` stores only a SHA-256 hash of the
+   payload and returns `requestId`. It does not call Google.
+2. `POST /api/business/integrations/google_sheets_write/approve` (or `execute`
+   for an already approved request) with the same payload calls Google only if
+   the hash matches and the request is approved, unexpired and unused.
+
+All actions are owner-only and CSRF protected. They accept a spreadsheet id and
+a range, never a URL. Values are limited to 100 rows and 26 columns; a cell above
+1000 characters is refused, never truncated. A failed call returns `SHEETS_*`
+or `GOOGLE_*`; it never returns an empty sheet as success. The OAuth token stays
+on the server. The Integrations page shows separate read and write forms only
+while each connection is healthy.
+
+## OAuth failure and disconnect behavior
+
+OAuth start, success, failure, refresh failure and reauthentication-required
+events are audited with the user and workspace when available. Audit records
+never store access tokens, refresh tokens, authorization codes, PKCE verifiers
+or client secrets.
+
+A failed Google revocation keeps the local credential with status
+`revocation_pending`, and the owner can retry. If stored credentials cannot be
+decrypted, the integration is kept and marked blocked with
+`INTEGRATION_CREDENTIALS_BLOCKED`; it is not deleted. Removing a tenant Google
+app is refused with `GOOGLE_APP_IN_USE` while any Google integration still has
+stored credentials.
 
 ## n8n credentials: the safe setup
 
