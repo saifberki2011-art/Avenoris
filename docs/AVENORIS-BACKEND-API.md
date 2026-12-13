@@ -4,7 +4,7 @@
 **Audience:** Avenoris client and backend maintainers  
 **Base URL:** `APP_ORIGIN` (for example `https://app.avenoris.example`)  
 **API style:** JSON over HTTPS, same-origin session authentication  
-**Last updated:** 12 December 2026
+**Last updated:** 13 December 2026
 
 This document is the contract for the Avenoris OS client in `deploy/os`. The
 client is deployed as same-origin static assets beside the Worker. It must
@@ -1508,37 +1508,6 @@ response includes `orchestration: { id, status }`.
 
 ---
 
-## 13d. Composio app integrations
-
-Composio is the external app layer for Gmail, Google Calendar, Google Sheets,
-Outlook, Microsoft Calendar, Slack, Notion and HubSpot. It does not replace the
-seven agents or the AI provider. The full setup and restrictions are in
-[`COMPOSIO.md`](./COMPOSIO.md).
-
-| Area | Endpoint | Auth |
-| --- | --- | --- |
-| Owner overview | `GET /api/owner/composio` | platform owner session |
-| Owner usage refresh | `POST /api/owner/composio/usage` | platform owner + CSRF |
-| Customer link | `POST/DELETE /api/owner/composio/businesses/:id/link` | platform owner + CSRF |
-| Customer limits | `PUT /api/owner/composio/businesses/:id/limits` | platform owner + CSRF |
-| n8n token | `POST/DELETE /api/owner/composio/businesses/:id/service-token` | platform owner + CSRF |
-| Owner app control | `POST /api/owner/composio/businesses/:id/connections/:app/(check\|disconnect)` | platform owner + CSRF |
-| Business view | `GET /api/business/integrations/composio` | business member |
-| Business app control | `POST /api/business/integrations/composio/connections/:app/(check\|disconnect)` | business owner + CSRF |
-| Public page | `GET /api/public/composio` | `x-avenoris-apps` link token |
-| Public connect | `POST /api/public/composio/connections/:app/connect` | link token |
-| Public check/disconnect | `POST /api/public/composio/connections/:app/(check\|disconnect)` | link token |
-| Callback | `GET /api/public/composio/callback?state=…` | single-use hashed state |
-| n8n execute | `POST /api/public/composio/execute/:businessId` | `x-avenoris-composio-token` |
-
-Only allowlisted read tools run. `idempotencyKey` is required for execute and is
-unique per tenant. A repeated key returns the stored result without a second
-provider call. The API key stays server-side; customer links and service tokens
-are stored only as hashes. The seven agents can use fixed read tools through the
-existing `TOOL_CATALOG`; their AI provider is unchanged.
-
----
-
 ## 14. Data structures and D1 ownership
 
 The D1 migration is `deploy/db/migrations/0001_multitenant.sql`. Every
@@ -1561,7 +1530,6 @@ tenant-owned table carries `business_id`:
 | `workflow_run_steps` | per-step agent, task, status, output, error | yes |
 | `business_memory` | tenant knowledge entries | yes |
 | `integrations` | legacy generic integration rows (schema only) | yes |
-| `composio_*` | auth configs, connections, link states/tokens, service tokens, limits, usage, executions, cache and events | yes |
 | `ai_usage` | provider request metadata/tokens/latency, optionally linked to `orchestrator_run_id` | yes |
 | `audit_log` | security and admin events | optional business |
 
@@ -1587,10 +1555,6 @@ Server-only variables:
 | `AI_PROVIDER` | optional | defaults to `cloudflare-workers-ai` |
 | `AI_MODEL` | optional | must remain allowlisted |
 | `AI_DISABLED_AGENTS` | optional | comma-separated agent keys |
-| `COMPOSIO_API_KEY` | for apps | server-side Composio project key; never in the browser |
-| `COMPOSIO_BASE_URL` | optional | defaults to the v3.1 API |
-| `COMPOSIO_PROJECT_MONTHLY_TOOL_LIMIT` | optional | local project guard, default 5000 |
-| `COMPOSIO_PLAN` | optional | displayed plan label, default `free` |
 | `AVENORIS_AI_TOKEN` | legacy only | operator bearer gate |
 | `AVENORIS_LEGACY_AI_ENABLED` | legacy only | must be exactly `true` to enable tenant-less execution |
 

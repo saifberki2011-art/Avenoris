@@ -42,11 +42,6 @@ import {
   handlePublicCustomerRequest,
 } from "./customer-foundation.js";
 import {
-  handleBusinessComposioRequest,
-  handleOwnerComposioRequest,
-  handlePublicComposioRequest,
-} from "./composio-routes.js";
-import {
   N8N_TEMPLATES,
   connectionView,
   disconnectN8n,
@@ -488,14 +483,6 @@ export async function handlePlatformTenantRequest(request, env, { store, context
           { allow: "GET, POST, DELETE" },
         );
       }
-      const composioResponse = await handleOwnerComposioRequest({
-        request,
-        env,
-        platformStore,
-        context,
-        now: nowIso(),
-      });
-      if (composioResponse) return composioResponse;
       const customerResponse = await handleOwnerCustomerRequest({
         request,
         env,
@@ -603,15 +590,6 @@ export async function handlePlatformTenantRequest(request, env, { store, context
 
     const membership = await membershipFor(store, context);
     const businessId = membership.business_id;
-
-    const composioResponse = await handleBusinessComposioRequest({
-      request,
-      env,
-      platformStore,
-      context,
-      membership,
-    });
-    if (composioResponse) return composioResponse;
 
     /* ------------------------------------------------------- integrations */
 
@@ -1409,16 +1387,6 @@ export async function handlePlatformTenantRequest(request, env, { store, context
 export async function handlePlatformPublicRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
-
-  /* Composio callback and the private customer app page. The callback is
-     authenticated by a single-use hashed state, the page by a hashed link. */
-  if (path.startsWith("/api/public/composio")) {
-    try {
-      return await handlePublicComposioRequest(request, env);
-    } catch (error) {
-      return errorJson(error);
-    }
-  }
 
   /* The customer connection page. It has no session and no CSRF cookie: the
      random link token is sent in a header and resolved to one business id. */

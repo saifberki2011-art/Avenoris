@@ -1058,6 +1058,10 @@ is calendar-based.
 
 ### 2026-12-12 — Composio app integration layer
 
+> **Superseded 2026-12-13.** The code, routes, UI, tests and migration were
+> removed on `cleanup/remove-nango-composio`. Existing D1 tables are retained
+> to avoid data loss. The history below is kept for the record.
+
 - Branch `mission/composio-integration` starts at `9aa303f`, which preserves the
   unfinished customer-onboarding work. The previous mission is not continued.
   Existing agents, Groq Free, n8n, auth, tenant isolation and customer pages
@@ -1116,3 +1120,29 @@ is calendar-based.
 - `check-dashboard` originally failed because the dev harness mapped the test's
   `__Host-` session cookie twice. The dev harness now maps only the browser
   cookie name and keeps the test header; `check-dashboard` passes 26 checks.
+
+## 2026-12-13 — Google prototype checkpoint; Nango and Composio removed
+
+- Phase 1 checkpoint: commit `1077e5e` on `prototype/customer-owned-google`.
+  Backup branch `backup/google-prototype-1077e5e` and tag
+  `prototype-google-checkpoint-2026-12-13` point to it. The unrelated working
+  tree changes stayed uncommitted.
+- Phase 2 branch: `cleanup/remove-nango-composio`, created from `1077e5e` in a
+  separate worktree. The customer-owned Google prototype remains in this branch.
+- Removed the Composio service, routes, browser page, assets, agent tools, test
+  suite, live probe, migration source and documentation. Removed the
+  `COMPOSIO_*` environment example and package script. No runtime route or UI
+  navigation for Composio remains.
+- Nango had no tracked source, route, configuration, dependency or test in this
+  repository. The ignored local files `secrets/NANDO_SECRET_KEY` and
+  `secrets/COMPOSIO_API_KEY` were removed without printing their values.
+- The `0024_composio` migration is no longer part of the generated migration
+  bundle. Existing databases keep the tables that migration already created;
+  no destructive drop migration was added. New databases do not create them.
+- `tenant_oauth_apps`, the OAuth broker, encryption helpers, Google mock test,
+  personal-Gmail fallback information, seven Groq Free agents, AI budgets and
+  n8n remain. The local browser check opened the Google page, saved a mock app,
+  and reached `Connection test passed (mock)`.
+- `bun run check` exited 0 with 2,077 counted assertions across the remaining
+  suites, including 287 platform checks and 29 dashboard checks. No external
+  account, provider API, deployment or publication was used.

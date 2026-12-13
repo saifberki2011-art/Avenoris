@@ -2031,10 +2031,6 @@ async function handleSurfaceRequest(request, env) {
   if (path === "/connect" || path === "/connect/") {
     return surfaceRedirect("/os/connect.html");
   }
-  /* Customer app connections. The private token stays in the fragment. */
-  if (path === "/apps" || path === "/apps/") {
-    return surfaceRedirect("/os/apps.html");
-  }
   return null;
 }
 

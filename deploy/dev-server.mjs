@@ -29,9 +29,6 @@ const osDir = fileURLToPath(new URL("./os/", import.meta.url));
 const osAssets = new Map([
   ["/os/app.css", "app.css"],
   ["/os/app.js", "app.js"],
-  ["/os/apps.css", "apps.css"],
-  ["/os/apps.js", "apps.js"],
-  ["/os/apps.html", "apps.html"],
   ["/os/city3d.js", "city3d.js"],
   ["/os/sw.js", "sw.js"],
   ["/os/manifest.webmanifest", "manifest.webmanifest"],
@@ -221,10 +218,6 @@ const server = Bun.serve({
           "cache-control": "no-store",
         },
       });
-    }
-
-    if (request.method === "GET" && (url.pathname === "/apps" || url.pathname === "/apps/")) {
-      return Response.redirect(`${origin}/os/apps.html`, 302);
     }
 
     if (request.method === "GET" && osAssets.has(url.pathname)) {
