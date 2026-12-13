@@ -1200,6 +1200,19 @@ is calendar-based.
   acceptance simulation passed 227/227. The deploy bundle built at
   `build/deploy/worker.js` and `bun run check:deploy` passed. A real browser at
   390x844 showed no page overflow on overview, team, settings or notifications.
+- Deployed the approved bundle to the existing production environment
+  `https://avenoris-nxmlh0.freebuff.site` at 20:51 UTC, then deployed the
+  registration-hardening commit `679e40c` at 20:56 UTC. Code commit
+  `9247486` contains the audit fixes; `679e40c` closes open registration.
+- Production verification: `/api/health` reports the same D1 binding, schema
+  `applied: 7`, `pending: []`, Groq ready, n8n connected and the same login
+  page. `/api/ai/status` now matches health. `/os/`, the manifest, service
+  worker and all four icons return 200. Public registration returns
+  `REGISTRATION_CLOSED`; login and `/api/auth/me` keep their auth boundaries.
+- A synthetic registration probe (`probe-two@example.test`, user id
+  `8df2b3da-6e73-4184-ac1e-e9d69a499389`) was created during verification
+  before registration closed. It has no membership or tenant access. Delete it
+  with `DELETE FROM users WHERE id = '8df2b3da-6e73-4184-ac1e-e9d69a499389';`
+  from the production D1 console.
 - Not proven: a real phone receiving a push, live Google OAuth/Calendar, live
-  Resend delivery and live Pipedrive. Push transport tests remain mocked. No
-  production deploy was performed in this audit entry.
+  Resend delivery and live Pipedrive. Push transport tests remain mocked.

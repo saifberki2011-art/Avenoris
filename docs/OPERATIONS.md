@@ -38,6 +38,7 @@ performed.
 | `HUBSPOT_CLIENT_ID` / `HUBSPOT_CLIENT_SECRET` | for HubSpot OAuth | same callback |
 | `CUA_BRIDGE_URL` | for computer use | HTTPS loopback bridge origin; absent means computer tools fail closed |
 | `CUA_BRIDGE_SECRET` | for computer use | ≥16-character bridge secret shared only with the local bridge |
+| `ALLOW_ACCOUNT_ONLY_REGISTRATION` | local harness only | Never set in production. Accounts are created by a single-use invitation or the private owner setup. The local development harness opts in explicitly. |
 | `AVENORIS_AI_TOKEN` | legacy route only | server-to-server bearer gate |
 | `AVENORIS_LEGACY_AI_ENABLED` | legacy route only | must be exactly `true` |
 
