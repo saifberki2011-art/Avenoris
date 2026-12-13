@@ -142,6 +142,47 @@ function missingTemplateFields(value) {
   return [];
 }
 
+/* One execution fence for every entry point. A suspended business may never
+   execute an automation. A triggered or approval-resumed run also requires the
+   workflow to still be active; a manual test may run on a paused workflow but
+   its write approvals remain blocked until the workflow is active. */
+export async function workflowExecutionState(
+  store,
+  businessId,
+  workflowId,
+  { requireWorkflowActive = true } = {},
+) {
+  const [business, workflow] = await Promise.all([
+    store.getBusiness(businessId).catch(() => null),
+    store.getBusinessWorkflow(businessId, workflowId).catch(() => null),
+  ]);
+  if (!business || business.status !== "active") {
+    return {
+      ok: false,
+      status: 409,
+      code: "BUSINESS_INACTIVE",
+      message: "This workspace is not active.",
+    };
+  }
+  if (!workflow) {
+    return {
+      ok: false,
+      status: 404,
+      code: "WORKFLOW_NOT_FOUND",
+      message: "The workflow no longer exists.",
+    };
+  }
+  if (requireWorkflowActive && workflow.status !== "active") {
+    return {
+      ok: false,
+      status: 409,
+      code: "WORKFLOW_INACTIVE",
+      message: "The workflow is paused. Activate it before this action can run.",
+    };
+  }
+  return { ok: true, business, workflow };
+}
+
 export function workflowPlan(workflow, inputText = "") {
   const data = readInputData(inputText);
   const steps = (workflow.steps || []).map((step, index) => {
@@ -863,25 +904,22 @@ export async function startQueuedWorkflow({
     );
     return { status: "failed", started: false, reason: "membership_missing" };
   }
-  const workflow = await store.getBusinessWorkflow(businessId, run.workflow_id);
-  if (!workflow) {
+  const gate = await workflowExecutionState(store, businessId, run.workflow_id, {
+    requireWorkflowActive: Boolean(run.trigger_event_id),
+  });
+  if (!gate.ok) {
     await store.finishWorkflowRun({
       id: run.id,
       businessId,
       status: "failed",
       output: run.output_text || null,
-      error: "The workflow definition no longer exists.",
+      error: gate.message,
       now,
     });
-    await markTriggeredEventFailed(
-      store,
-      businessId,
-      run,
-      "The workflow definition no longer exists.",
-      now,
-    );
-    return { status: "failed", started: false, reason: "workflow_missing" };
+    await markTriggeredEventFailed(store, businessId, run, gate.message, now);
+    return { status: "failed", started: false, reason: gate.code };
   }
+  const workflow = gate.workflow;
   try {
     const result = await startWorkflow({
       store,
@@ -924,6 +962,12 @@ export async function startWorkflow({
       503,
       "AI_NOT_CONFIGURED",
     );
+  }
+  const gate = await workflowExecutionState(store, membership.business_id, workflow.id, {
+    requireWorkflowActive: Boolean(triggerEventId),
+  });
+  if (!gate.ok) {
+    throw new WorkflowValidationError(gate.message, gate.status, gate.code);
   }
   const now = new Date().toISOString();
   let run;
@@ -1044,18 +1088,22 @@ export async function recoverWorkflow({
     });
     return { status: "failed", recovered: false, reason: "membership_missing" };
   }
-  const workflow = await store.getBusinessWorkflow(businessId, run.workflow_id);
-  if (!workflow) {
+  const gate = await workflowExecutionState(store, businessId, run.workflow_id, {
+    requireWorkflowActive: Boolean(run.trigger_event_id),
+  });
+  if (!gate.ok) {
     await store.finishWorkflowRun({
       id: run.id,
       businessId,
       status: "failed",
       output: run.output_text || null,
-      error: "The workflow definition no longer exists.",
+      error: gate.message,
       now,
     });
-    return { status: "failed", recovered: false, reason: "workflow_missing" };
+    await markTriggeredEventFailed(store, businessId, run, gate.message, now);
+    return { status: "failed", recovered: false, reason: gate.code };
   }
+  const workflow = gate.workflow;
   const steps = await store.listWorkflowRunSteps(businessId, run.id);
   const incomplete = steps.find((step) => !["completed", "skipped"].includes(step.status));
   if (incomplete) {

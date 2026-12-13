@@ -1213,6 +1213,30 @@ async function main() {
   check(Boolean(implemented.payload?.secret), "the owner receives the trigger secret exactly once");
   const triggerId = implemented.payload?.trigger?.id;
   const triggerKey = implemented.payload?.secret;
+  const prematureActivation = await request(`/api/owner/proposals/${proposalId}/activate`, {
+    method: "POST",
+    session: owner,
+    body: {},
+  });
+  check(
+    prematureActivation.status === 409 &&
+      prematureActivation.payload?.error?.code === "PROPOSAL_NOT_TESTED",
+    "an untested implementation cannot be activated",
+  );
+  const testedProposal = await request(`/api/owner/proposals/${proposalId}/test`, {
+    method: "POST",
+    session: owner,
+    body: {},
+  });
+  check(
+    testedProposal.status === 200 &&
+      testedProposal.payload?.proposal?.status === "tested" &&
+      testedProposal.payload?.workflow?.status === "paused" &&
+      testedProposal.payload?.trigger?.status === "paused" &&
+      testedProposal.payload?.checks?.every((row) => row.ok),
+    "the owner validates configuration and connected integrations before activation",
+    JSON.stringify(testedProposal.payload).slice(0, 1200),
+  );
   const customerOwnerAttempt = await request(`/api/owner/proposals/${proposalId}/review`, {
     method: "POST",
     session: customer.session,
@@ -1243,6 +1267,25 @@ async function main() {
       activated.payload?.workflow?.status === "active" &&
       activated.payload?.trigger?.status === "active",
     "only the explicit activation decision makes the workflow and trigger live",
+  );
+  const ownerAutomation = await request(`/api/owner/proposals/${proposalId}/automation`, {
+    session: owner,
+  });
+  check(
+    ownerAutomation.status === 200 &&
+      ownerAutomation.payload?.workflow?.status === "active" &&
+      ownerAutomation.payload?.trigger?.status === "active" &&
+      !JSON.stringify(ownerAutomation.payload).includes(triggerKey),
+    "the platform owner can inspect the delivery without receiving its trigger secret",
+  );
+  const activeReview = await request(`/api/owner/proposals/${proposalId}/review`, {
+    method: "POST",
+    session: owner,
+    body: { decision: "reject" },
+  });
+  check(
+    activeReview.status === 409 && activeReview.payload?.error?.code === "PROPOSAL_FINALIZED",
+    "an active proposal cannot be silently rejected while its workflow keeps running",
   );
   const unauthorizedTrigger = await request(triggerPath, {
     method: "POST",
@@ -1406,6 +1449,66 @@ async function main() {
   );
   mock.emailFailure = false;
 
+  step("Pausing blocks a parked write");
+  const beforePausedApprovalEvents = mock.createdEvents;
+  const pausedApprovalTrigger = await request(triggerPath, {
+    method: "POST",
+    headers: { ...triggerHeaders, "idempotency-key": "noordside-trigger-paused-approval" },
+    body: {
+      customerName: "Noord de Vries",
+      email: "client@example.test",
+      start: "2026-12-18T12:00:00+01:00",
+      end: "2026-12-18T12:30:00+01:00",
+      service: "Skin fade",
+    },
+  });
+  const pausedApprovalRun = pausedApprovalTrigger.payload?.run;
+  const pausedApprovalTask = pausedApprovalRun?.steps?.find(
+    (row) => row.tool?.name === "calendar.create_event" && row.status === "needs_approval",
+  )?.tool?.approvalTaskId;
+  check(Boolean(pausedApprovalTask), "a third booking pauses with a calendar approval");
+  const ownerPaused = await request(`/api/owner/proposals/${proposalId}/pause`, {
+    method: "POST",
+    session: owner,
+    body: {},
+  });
+  check(
+    ownerPaused.status === 200 &&
+      ownerPaused.payload?.proposal?.status === "paused" &&
+      ownerPaused.payload?.workflow?.status === "paused",
+    "the platform owner can pause a customer automation from the Agency Center",
+  );
+  const blockedApproval = await decide(customer, pausedApprovalTask, "approve");
+  check(
+    blockedApproval.status === 409 &&
+      blockedApproval.payload?.error?.code === "WORKFLOW_INACTIVE" &&
+      mock.createdEvents === beforePausedApprovalEvents,
+    "a paused workflow cannot execute a parked calendar write",
+  );
+  const resumedAfterPause = await request(`/api/owner/proposals/${proposalId}/activate`, {
+    method: "POST",
+    session: owner,
+    body: {},
+  });
+  check(
+    resumedAfterPause.status === 200 && resumedAfterPause.payload?.workflow?.status === "active",
+    "the owner can explicitly resume the paused automation",
+  );
+  const resumedApproval = await decide(customer, pausedApprovalTask, "approve");
+  check(
+    resumedApproval.status === 200 && mock.createdEvents === beforePausedApprovalEvents + 1,
+    "the same parked approval runs after explicit resume",
+  );
+  const pausedApprovalAfterCalendar = await request("/api/business/workflows", { session: customer.session });
+  const pausedRunAfterCalendar = pausedApprovalAfterCalendar.payload?.runs?.find(
+    (row) => row.id === pausedApprovalRun?.id,
+  );
+  const pausedApprovalEmailTask = pausedRunAfterCalendar?.steps?.find(
+    (row) => row.tool?.name === "email.send" && row.status === "needs_approval",
+  )?.tool?.approvalTaskId;
+  const pausedApprovalEmail = await decide(customer, pausedApprovalEmailTask, "approve");
+  check(pausedApprovalEmail.status === 200, "the resumed workflow can finish its confirmation");
+
   step("Workflow versioning, pause and secret rotation");
   const workflowId = implemented.payload?.workflow?.id;
   const versions = await request(`/api/business/workflows/${workflowId}/versions`, {
@@ -1434,6 +1537,15 @@ async function main() {
   check(
     rollbackActivation.status === 200 && rollbackActivation.payload.workflow.status === "active",
     "the rolled-back workflow requires a new explicit owner activation",
+  );
+  const versionsAfterActivation = await request(`/api/business/workflows/${workflowId}/versions`, {
+    session: customer.session,
+  });
+  check(
+    versionsAfterActivation.status === 200 &&
+      versionsAfterActivation.payload.versions.filter((row) => row.status === "active").length === 1 &&
+      versionsAfterActivation.payload.versions.find((row) => row.status === "active")?.version === 2,
+    "only the current workflow version is marked active",
   );
   const pausedWorkflow = await request(`/api/business/workflows/${workflowId}/pause`, {
     method: "POST",
@@ -1563,6 +1675,26 @@ async function main() {
     session: customer.session,
   });
   check(customerOwner.status === 403, "Noordside cannot access platform-owner tenant controls");
+  const beforeSuspendedEvents = mock.createdEvents;
+  await store.setBusinessStatus(customer.businessId, "inactive", new Date().toISOString());
+  const suspendedTrigger = await request(triggerPath, {
+    method: "POST",
+    headers: { "x-avenoris-trigger-key": newTriggerKey, "idempotency-key": "noordside-trigger-suspended" },
+    body: {
+      customerName: "Noord de Vries",
+      email: "client@example.test",
+      start: "2026-12-18T13:00:00+01:00",
+      end: "2026-12-18T13:30:00+01:00",
+      service: "Beard trim",
+    },
+  });
+  check(
+    suspendedTrigger.status === 409 &&
+      suspendedTrigger.payload?.error?.code === "BUSINESS_INACTIVE" &&
+      mock.createdEvents === beforeSuspendedEvents,
+    "a suspended workspace cannot execute an inbound automation",
+  );
+  await store.setBusinessStatus(customer.businessId, "active", new Date().toISOString());
 
   const auditRows = await d1
     .prepare("SELECT action FROM audit_log WHERE business_id = ? ORDER BY created_at")

@@ -15,7 +15,12 @@ import {
   sha256,
   TenantError,
 } from "./auth.js";
-import { validateWorkflowSteps, WorkflowValidationError } from "./workflow-runner.js";
+import { PlatformStore } from "./platform-store.js";
+import {
+  validateWorkflowSteps,
+  workflowRunView,
+  WorkflowValidationError,
+} from "./workflow-runner.js";
 
 const BOOKING_FIELDS = Object.freeze({
   required: ["customerName", "email", "start", "end", "service"],
@@ -54,6 +59,7 @@ function proposalView(row) {
     approvals: parseJson(row.approvals_json, []),
     limitations: row.limitations || "",
     status: row.status,
+    version: Number(row.version || 1),
     reviewNote: row.review_note || null,
     reviewedBy: row.reviewed_by || null,
     reviewedAt: row.reviewed_at || null,
@@ -61,6 +67,83 @@ function proposalView(row) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+async function validateAutomationDelivery(store, proposal) {
+  const workflow = await store.getWorkflowBySourceProposal(proposal.business_id, proposal.id);
+  if (!workflow) {
+    return {
+      ok: false,
+      workflow: null,
+      trigger: null,
+      checks: [{ key: "workflow", label: "Workflow implementation", ok: false, detail: "No workflow is linked to this proposal." }],
+    };
+  }
+  const trigger = await store.getAutomationTriggerByWorkflow(proposal.business_id, workflow.id);
+  const checks = [];
+  let validSteps = [];
+  try {
+    const agents = await store.listBusinessAgents(proposal.business_id);
+    validSteps = validateWorkflowSteps(
+      workflow.steps || [],
+      agents.map((agent) => agent.agent_key),
+    );
+    checks.push({
+      key: "steps",
+      label: "Workflow steps",
+      ok: true,
+      detail: `${validSteps.length} configured steps with valid agents and tools.`,
+    });
+  } catch (error) {
+    checks.push({
+      key: "steps",
+      label: "Workflow steps",
+      ok: false,
+      detail: error.message || "The workflow steps are invalid.",
+    });
+  }
+  checks.push({
+    key: "trigger",
+    label: "Incoming trigger",
+    ok: Boolean(trigger),
+    detail: trigger ? "A tenant-scoped trigger exists and stays paused until activation." : "Create the incoming trigger first.",
+  });
+  const toolNames = new Set(validSteps.map((step) => step.tool?.name).filter(Boolean));
+  const platformStore = new PlatformStore(store.db);
+  const connections = await platformStore.listIntegrations(proposal.business_id).catch(() => []);
+  const connected = new Set(
+    connections.filter((row) => row.status === "connected").map((row) => row.provider),
+  );
+  const requirements = [];
+  if ([...toolNames].some((name) => name.startsWith("calendar."))) {
+    requirements.push({ label: "Google Calendar", providers: ["google_calendar"] });
+  }
+  if (toolNames.has("email.send")) {
+    requirements.push({ label: "Email delivery", providers: ["email_resend", "google_gmail"] });
+  }
+  for (const requirement of requirements) {
+    const ok = requirement.providers.some((provider) => connected.has(provider));
+    checks.push({
+      key: `integration:${requirement.label}`,
+      label: requirement.label,
+      ok,
+      detail: ok
+        ? "A connected provider is available."
+        : `Connect one of: ${requirement.providers.join(", ")} before activation.`,
+    });
+  }
+  return {
+    ok: checks.every((check) => check.ok),
+    workflow,
+    trigger,
+    checks,
+    requirements,
+  };
+}
+
+function failedCheckMessage(checks) {
+  const failed = checks.filter((check) => !check.ok).map((check) => `${check.label}: ${check.detail}`);
+  return failed.length ? failed.join(" ") : "The automation did not pass validation.";
 }
 
 async function activeMembership(context, store) {
@@ -354,6 +437,61 @@ async function handleCustomerProposalDetail(request, store, context, proposalId)
   return json({ ok: true, proposal: proposalView(updated) });
 }
 
+async function handleOwnerProposalAutomation(request, store, context, proposalId) {
+  assertPlatformOwner(context.user);
+  if (request.method !== "GET") return null;
+  const proposal = await store.getAutomationProposalAny(proposalId);
+  if (!proposal) throw new TenantError("PROPOSAL_NOT_FOUND", "Proposal not found.", 404);
+  const workflow = await store.getWorkflowBySourceProposal(proposal.business_id, proposal.id);
+  if (!workflow) {
+    return json({ ok: true, proposal: proposalView(proposal), workflow: null, trigger: null, versions: [], runs: [] });
+  }
+  const [trigger, versions, runs] = await Promise.all([
+    store.getAutomationTriggerByWorkflow(proposal.business_id, workflow.id),
+    store.listWorkflowVersions(proposal.business_id, workflow.id),
+    store.listWorkflowRuns(proposal.business_id, workflow.id, 20),
+  ]);
+  const steps = await store.listWorkflowRunStepsForRuns(
+    proposal.business_id,
+    runs.map((run) => run.id),
+  );
+  const stepsByRun = new Map();
+  for (const step of steps) {
+    const group = stepsByRun.get(step.run_id) || [];
+    group.push(step);
+    stepsByRun.set(step.run_id, group);
+  }
+  return json({
+    ok: true,
+    proposal: proposalView(proposal),
+    workflow: {
+      id: workflow.id,
+      name: workflow.name,
+      status: workflow.status,
+      version: workflow.version,
+      sourceProposalId: workflow.sourceProposalId,
+      steps: workflow.steps,
+      inputSchema: workflow.inputSchema,
+    },
+    trigger: trigger
+      ? {
+          id: trigger.id,
+          name: trigger.name,
+          status: trigger.status,
+          secretHint: trigger.secret_hint,
+          workflowVersion: trigger.workflow_version,
+          lastReceivedAt: trigger.last_received_at,
+          lastSuccessAt: trigger.last_success_at,
+          lastError: trigger.last_error,
+        }
+      : null,
+    versions,
+    runs: runs.map((run) =>
+      workflowRunView(run, stepsByRun.get(run.id) || [], workflow.name, workflow.steps),
+    ),
+  });
+}
+
 async function handleOwnerProposals(request, store, context) {
   assertPlatformOwner(context.user);
   if (request.method !== "GET") return null;
@@ -370,6 +508,13 @@ async function handleOwnerProposalAction(request, store, context, proposalId, ac
   const now = new Date().toISOString();
 
   if (action === "review") {
+    if (!["draft", "in_review"].includes(proposal.status)) {
+      throw new TenantError(
+        "PROPOSAL_FINALIZED",
+        "This proposal is already decided. Pause the live automation instead of changing its closed proposal.",
+        409,
+      );
+    }
     const body = await readJson(request, 32 * 1024);
     const decision = body.decision;
     if (decision !== "approve" && decision !== "reject") {
@@ -510,19 +655,106 @@ async function handleOwnerProposalAction(request, store, context, proposalId, ac
     );
   }
 
+  if (action === "test") {
+    if (!["configured", "tested", "paused"].includes(proposal.status)) {
+      throw new TenantError("PROPOSAL_NOT_TESTABLE", "Implement the workflow before testing it.", 409);
+    }
+    const validation = await validateAutomationDelivery(store, proposal);
+    if (!validation.ok) {
+      throw new TenantError("WORKFLOW_TEST_FAILED", failedCheckMessage(validation.checks), 409);
+    }
+    const testedWorkflow = validation.workflow;
+    const tested = await store.updateAutomationProposal({
+      id: proposal.id,
+      businessId: proposal.business_id,
+      status: "tested",
+      now,
+    });
+    await store.audit({
+      actorUserId: context.user.id,
+      businessId: proposal.business_id,
+      action: "proposal.tested",
+      targetType: "automation_proposal",
+      targetId: proposal.id,
+      metadata: { workflowId: testedWorkflow.id, checks: validation.checks.length },
+      now,
+    });
+    return json({
+      ok: true,
+      proposal: proposalView(tested),
+      workflow: testedWorkflow,
+      trigger: validation.trigger
+        ? { id: validation.trigger.id, status: validation.trigger.status }
+        : null,
+      checks: validation.checks,
+    });
+  }
+
+  if (action === "pause") {
+    if (!["active", "tested", "paused"].includes(proposal.status)) {
+      throw new TenantError("PROPOSAL_NOT_ACTIVE", "There is no active automation to pause.", 409);
+    }
+    const workflow = await store.getWorkflowBySourceProposal(proposal.business_id, proposal.id);
+    if (!workflow) throw new TenantError("WORKFLOW_NOT_FOUND", "Workflow not found.", 404);
+    const trigger = await store.getAutomationTriggerByWorkflow(proposal.business_id, workflow.id);
+    const pausedWorkflow = await store.setBusinessWorkflowStatus({
+      id: workflow.id,
+      businessId: proposal.business_id,
+      status: "paused",
+      userId: context.user.id,
+      now,
+    });
+    const pausedTrigger = trigger
+      ? await store.setAutomationTriggerStatus({
+          id: trigger.id,
+          businessId: proposal.business_id,
+          status: "paused",
+          now,
+        })
+      : null;
+    const paused = await store.updateAutomationProposal({
+      id: proposal.id,
+      businessId: proposal.business_id,
+      status: "paused",
+      now,
+    });
+    await store.audit({
+      actorUserId: context.user.id,
+      businessId: proposal.business_id,
+      action: "proposal.paused",
+      targetType: "automation_proposal",
+      targetId: proposal.id,
+      metadata: { workflowId: workflow.id },
+      now,
+    });
+    return json({
+      ok: true,
+      proposal: proposalView(paused),
+      workflow: pausedWorkflow,
+      trigger: pausedTrigger,
+    });
+  }
+
   if (action === "activate") {
-    if (!["approved", "configured", "tested", "active", "paused"].includes(proposal.status)) {
-      throw new TenantError("PROPOSAL_NOT_IMPLEMENTED", "Implement the workflow first.", 409);
+    if (!["tested", "paused"].includes(proposal.status)) {
+      throw new TenantError(
+        "PROPOSAL_NOT_TESTED",
+        "Test and validate this implementation before activation.",
+        409,
+      );
     }
     const body = await readJson(request, 4 * 1024);
     const workflowId = String(body.workflowId || "").trim();
-    const workflow = workflowId
-      ? await store.getBusinessWorkflow(proposal.business_id, workflowId)
-      : (await store.listBusinessWorkflows(proposal.business_id)).find(
-          (row) => row.sourceProposalId === proposal.id,
-        );
+    const validation = await validateAutomationDelivery(store, proposal);
+    const workflow = validation.workflow;
     if (!workflow) throw new TenantError("WORKFLOW_NOT_FOUND", "Workflow not found.", 404);
-    const trigger = await store.getAutomationTriggerByWorkflow(proposal.business_id, workflow.id);
+    if (workflowId && workflowId !== workflow.id) {
+      throw new TenantError("WORKFLOW_NOT_OWNED", "That workflow does not belong to this proposal.", 409);
+    }
+    if (!validation.ok) {
+      throw new TenantError("WORKFLOW_TEST_FAILED", failedCheckMessage(validation.checks), 409);
+    }
+    const trigger = validation.trigger;
     if (!trigger) throw new TenantError("TRIGGER_NOT_FOUND", "Create the trigger first.", 409);
     await store.setBusinessWorkflowStatus({
       id: workflow.id,
@@ -535,6 +767,12 @@ async function handleOwnerProposalAction(request, store, context, proposalId, ac
       id: trigger.id,
       businessId: proposal.business_id,
       status: "active",
+      now,
+    });
+    await store.setAutomationTriggerWorkflowVersion({
+      id: trigger.id,
+      businessId: proposal.business_id,
+      workflowVersion: workflow.version,
       now,
     });
     const activated = await store.updateAutomationProposal({
@@ -576,8 +814,13 @@ export async function handleProposalRequest(request, env, { store, context, opti
   if (path === "/api/owner/proposals") {
     return handleOwnerProposals(request, store, context);
   }
+  const ownerAutomationMatch =
+    /^\/api\/owner\/proposals\/([A-Za-z0-9-]{1,64})\/automation$/.exec(path);
+  if (ownerAutomationMatch) {
+    return handleOwnerProposalAutomation(request, store, context, ownerAutomationMatch[1]);
+  }
   const ownerMatch =
-    /^\/api\/owner\/proposals\/([A-Za-z0-9-]{1,64})\/(review|implement|activate)$/.exec(path);
+    /^\/api\/owner\/proposals\/([A-Za-z0-9-]{1,64})\/(review|implement|activate|test|pause)$/.exec(path);
   if (ownerMatch) {
     return handleOwnerProposalAction(request, store, context, ownerMatch[1], ownerMatch[2]);
   }

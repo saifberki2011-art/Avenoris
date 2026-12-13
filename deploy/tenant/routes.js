@@ -41,6 +41,7 @@ import {
   startWorkflow,
   templateById,
   validateWorkflowSteps,
+  workflowExecutionState,
 } from "./workflow-runner.js";
 import { PlatformStore } from "./platform-store.js";
 import { handleOAuthCallback, handlePlatformTenantRequest } from "./platform-routes.js";
@@ -1268,6 +1269,16 @@ async function handleBusinessWorkflowDelivery(request, store, context, options, 
     if (!Array.isArray(workflow.steps) || workflow.steps.length === 0) {
       throw new TenantError("WORKFLOW_EMPTY", "Add at least one configured step before activation.", 400);
     }
+    if (workflow.sourceProposalId) {
+      const source = await store.getAutomationProposal(membership.business_id, workflow.sourceProposalId);
+      if (!source || !["tested", "paused"].includes(source.status)) {
+        throw new TenantError(
+          "PROPOSAL_NOT_TESTED",
+          "Test and validate this proposal implementation before activation.",
+          409,
+        );
+      }
+    }
     const activatedWorkflow = await store.setBusinessWorkflowStatus({
       id: workflow.id,
       businessId: membership.business_id,
@@ -1281,6 +1292,20 @@ async function handleBusinessWorkflowDelivery(request, store, context, options, 
       status: "active",
       now,
     });
+    await store.setAutomationTriggerWorkflowVersion({
+      id: trigger.id,
+      businessId: membership.business_id,
+      workflowVersion: workflow.version,
+      now,
+    });
+    if (workflow.sourceProposalId) {
+      await store.updateAutomationProposal({
+        id: workflow.sourceProposalId,
+        businessId: membership.business_id,
+        status: "active",
+        now,
+      });
+    }
     await store.addActivity({
       businessId: membership.business_id,
       actorUserId: context.user.id,
@@ -1454,11 +1479,14 @@ async function handlePublicAutomationTrigger(request, env, store, options, trigg
       400,
     );
   }
-  const workflow = await store.getBusinessWorkflow(trigger.business_id, trigger.workflow_id);
-  if (!workflow) throw new TenantError("WORKFLOW_NOT_FOUND", "The linked workflow no longer exists.", 409);
-  if (workflow.status !== "active") {
-    throw new TenantError("WORKFLOW_INACTIVE", "The linked workflow is paused.", 409);
-  }
+  const gate = await workflowExecutionState(
+    store,
+    trigger.business_id,
+    trigger.workflow_id,
+    { requireWorkflowActive: true },
+  );
+  if (!gate.ok) throw new TenantError(gate.code, gate.message, gate.status);
+  const workflow = gate.workflow;
   const now = nowIso();
   const event = await store.recordTriggerEvent({
     id: crypto.randomUUID(),
@@ -1828,6 +1856,22 @@ async function decideTask({ request, store, env, context, membership, task, opti
   const body = await readJson(request);
   const decision = body.decision === "approve" || body.decision === "reject" ? body.decision : "";
   if (!decision) throw new TenantError("INVALID_DECISION", "Choose approve or reject.", 400);
+  // Pausing or suspending an automation must stop a parked write as well as a
+  // new request. Check the fence before the task is claimed so a blocked
+  // decision leaves the approval pending and recoverable.
+  const guardedWorkflowStep = await store.getWorkflowStepByTask(membership.business_id, task.id);
+  const guardedWorkflowRun = guardedWorkflowStep
+    ? await store.getWorkflowRun(membership.business_id, guardedWorkflowStep.run_id)
+    : null;
+  if (guardedWorkflowRun) {
+    const gate = await workflowExecutionState(
+      store,
+      membership.business_id,
+      guardedWorkflowRun.workflow_id,
+      { requireWorkflowActive: Boolean(guardedWorkflowRun.trigger_event_id) },
+    );
+    if (!gate.ok) throw new TenantError(gate.code, gate.message, gate.status);
+  }
   const now = nowIso();
   const status = decision === "approve" ? "completed" : "failed";
   const approval = {
@@ -1875,10 +1919,8 @@ async function decideTask({ request, store, env, context, membership, task, opti
   // A workflow step approval resumes the durable run at the next step. A
   // rejection closes the run; it never leaves it silently waiting.
   let workflowRun = null;
-  const workflowStep = await store.getWorkflowStepByTask(membership.business_id, task.id);
-  const workflowRunRow = workflowStep
-    ? await store.getWorkflowRun(membership.business_id, workflowStep.run_id)
-    : null;
+  const workflowStep = guardedWorkflowStep;
+  const workflowRunRow = guardedWorkflowRun;
   const workflowIsOrchestrated = Boolean(workflowRunRow?.orchestration_id);
   if (workflowStep && !workflowIsOrchestrated) {
     try {

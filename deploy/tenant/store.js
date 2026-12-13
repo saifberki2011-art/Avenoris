@@ -578,6 +578,15 @@ export class TenantStore {
     return rows.map((row) => ({ ...this.workflowView(row), runs: Number(row.runs ?? 0) }));
   }
 
+  async getWorkflowBySourceProposal(businessId, proposalId) {
+    const row = await this.first(
+      "SELECT * FROM workflows WHERE business_id = ? AND source_proposal_id = ? ORDER BY created_at DESC LIMIT 1",
+      businessId,
+      proposalId,
+    );
+    return row ? this.workflowView(row) : null;
+  }
+
   async getBusinessWorkflow(businessId, workflowId) {
     const row = await this.first(
       "SELECT * FROM workflows WHERE business_id = ? AND id = ? LIMIT 1",
@@ -682,8 +691,11 @@ export class TenantStore {
       ),
       this.stmt(
         `UPDATE workflow_versions
-            SET status = CASE WHEN ? = 'active' AND version = ? THEN 'active'
-                              WHEN ? = 'paused' AND version = ? THEN 'tested'
+            SET status = CASE
+                              WHEN ? = 'active' AND version != ? AND status = 'active' THEN 'retired'
+                              WHEN ? = 'active' AND version = ? THEN 'active'
+                              WHEN ? = 'tested' AND version = ? THEN 'tested'
+                              WHEN ? = 'paused' AND status = 'active' THEN 'tested'
                               ELSE status END,
                 activated_at = CASE WHEN ? = 'active' AND version = ? THEN COALESCE(activated_at, ?)
                                     ELSE activated_at END
@@ -692,6 +704,9 @@ export class TenantStore {
         workflow.version,
         status,
         workflow.version,
+        status,
+        workflow.version,
+        status,
         status,
         workflow.version,
         now,
@@ -1146,6 +1161,18 @@ export class TenantStore {
     );
   }
 
+  async setAutomationTriggerWorkflowVersion({ id, businessId, workflowVersion, now }) {
+    await this.run(
+      `UPDATE automation_triggers SET workflow_version = ?, updated_at = ?
+        WHERE id = ? AND business_id = ?`,
+      workflowVersion,
+      now,
+      id,
+      businessId,
+    );
+    return this.getAutomationTrigger(businessId, id);
+  }
+
   async setAutomationTriggerStatus({ id, businessId, status, error = null, now }) {
     await this.run(
       `UPDATE automation_triggers
@@ -1351,6 +1378,7 @@ export class TenantStore {
               integrations_json = COALESCE(?, integrations_json),
               outputs_json = COALESCE(?, outputs_json), approvals_json = COALESCE(?, approvals_json),
               limitations = COALESCE(?, limitations), status = COALESCE(?, status),
+              version = version + 1,
               review_note = COALESCE(?, review_note), reviewed_by = COALESCE(?, reviewed_by),
               reviewed_at = CASE WHEN ? IS NOT NULL THEN ? ELSE reviewed_at END,
               submitted_at = CASE WHEN ? = 'in_review' THEN COALESCE(submitted_at, ?) ELSE submitted_at END,

@@ -350,6 +350,7 @@ const STATUS = {
   active: { label: 'Active', tone: 'live', pulse: false },
   inactive: { label: 'Inactive', tone: 'paused', pulse: false },
   configured: { label: 'Configured', tone: 'live', pulse: false },
+  tested: { label: 'Validated', tone: 'idle', pulse: false },
   available: { label: 'Not connected', tone: 'idle', pulse: false },
   unverified: { label: 'Unverified', tone: 'paused', pulse: false },
   pending: { label: 'Pending review', tone: 'attention', pulse: false },
@@ -2230,13 +2231,23 @@ function workflowCard(workflow, canManage, trigger) {
   const steps = workflow.steps || [];
   const secret = state.triggerSecret?.workflowId === workflow.id ? state.triggerSecret : null;
   const tools = steps.filter((step) => step.tool?.name);
+  const requiredFields = Array.isArray(workflow.inputSchema?.required) ? workflow.inputSchema.required : [];
+  const examplePayload = Object.fromEntries(requiredFields.map((key) => [
+    key,
+    key === 'email' ? 'customer@example.com'
+      : key === 'start' ? '2026-12-18T10:00:00+01:00'
+        : key === 'end' ? '2026-12-18T11:00:00+01:00'
+        : key === 'customerName' ? 'Customer name'
+          : key === 'service' ? 'Service'
+            : 'value'
+  ]));
   return `<article class="workflow-card">
     <div class="workflow-card-head"><div><h3>${esc(workflow.name)}</h3><span class="workflow-meta">v${number(workflow.version || 1)} · ${plural(steps.length, 'step')} · ${plural(workflow.runs || 0, 'run')} · ${plural(tools.length, 'tool binding')}</span></div>${statePill(workflow.status === 'active' ? 'configured' : 'paused', workflow.status)}</div>
     ${workflow.description ? `<p class="workflow-meta">${esc(workflow.description)}</p>` : ''}
     <ol class="workflow-step-list">${steps.map((step) => `<li><span>${esc(step.title)}</span><b>${esc(step.agentKey)}${step.tool?.name ? ` · ${esc(step.tool.name)} · ${esc(step.tool.risk || 'write')} risk` : ''}</b></li>`).join('')}</ol>
     <div class="workflow-trigger-box">
       <div class="workflow-card-head"><div><strong>Incoming trigger</strong><span class="workflow-meta">${trigger ? `${esc(trigger.status)} · secret ${esc(trigger.secretHint)}… · ${plural(trigger.events?.length || 0, 'event')}` : 'not created'}</span></div>${trigger ? statePill(trigger.status) : ''}</div>
-      ${trigger ? `<code class="workflow-url">${esc(trigger.url)}</code><span class="workflow-meta">Send POST JSON with the <code>x-avenoris-trigger-key</code> and <code>Idempotency-Key</code> headers.</span>${trigger.lastError ? `<p class="workflow-error">${esc(trigger.lastError)}</p>` : ''}` : '<span class="workflow-meta">Create a paused trigger, give its one-time secret to the customer, then activate explicitly.</span>'}
+      ${trigger ? `<code class="workflow-url">${esc(trigger.url)}</code><span class="workflow-meta">Send POST JSON with the <code>x-avenoris-trigger-key</code> and <code>Idempotency-Key</code> headers.</span>${requiredFields.length ? `<span class="workflow-meta">Required fields: ${requiredFields.map((key) => `<code>${esc(key)}</code>`).join(', ')}</span><pre class="code-block">${esc(JSON.stringify(examplePayload, null, 2))}</pre>` : ''}${trigger.lastError ? `<p class="workflow-error">${esc(trigger.lastError)}</p>` : ''}` : '<span class="workflow-meta">Create a paused trigger, give its one-time secret to the customer, then activate explicitly.</span>'}
       ${secret ? `<div class="notice warning"><strong>Copy this secret now</strong><p>It is shown once and cannot be read again.</p><code class="workflow-url">${esc(secret.secret)}</code><button class="button small ghost" type="button" data-copy-trigger-secret>Copy secret</button></div>` : ''}
       ${canManage ? `<div class="workflow-actions">
         ${trigger ? `<button class="button small ghost" type="button" data-workflow-rotate="${esc(workflow.id)}">Rotate secret</button>` : `<button class="button small secondary" type="button" data-workflow-trigger="${esc(workflow.id)}">Create trigger</button>`}
@@ -2317,7 +2328,7 @@ function renderWorkflowsPage() {
         </div>
       </section>
       <div class="stack">
-        ${panel('Incoming events', `${events.length} newest`, events.length ? `<div class="panel-body tight">${events.map((event) => `<div class="workflow-run"><div class="workflow-run-head"><span class="state ${esc(statusMeta(event.status).tone)}">${statusDot(event.status)}${esc(statusMeta(event.status).label)}</span><span class="workflow-meta">${esc(relative(event.receivedAt))}</span></div><span class="workflow-meta">key ${esc(short(event.idempotencyKey, 24))}${event.error ? ` · ${esc(short(event.error, 100))}` : ''}</span></div>`).join('')}</div>` : '<div class="panel-body"><p class="section-note" style="margin:0">No incoming event yet. A valid request is stored before any workflow starts.</p></div>')}
+        ${panel('Incoming events', `${events.length} newest`, events.length ? `<div class="panel-body tight">${events.map((event) => `<div class="workflow-run"><div class="workflow-run-head"><span class="state ${esc(statusMeta(event.status).tone)}">${statusDot(event.status)}${esc(statusMeta(event.status).label)}</span><span class="workflow-meta">${esc(relative(event.receivedAt))}</span></div><span class="workflow-meta">key ${esc(short(event.idempotencyKey, 24))}${event.error ? ` · ${esc(short(event.error, 100))}` : ''}</span>${event.status === 'needs_information' ? '<span class="workflow-meta">Correct the fields and resend with a new Idempotency-Key.</span>' : ''}</div>`).join('')}</div>` : '<div class="panel-body"><p class="section-note" style="margin:0">No incoming event yet. A valid request is stored before any workflow starts.</p></div>')}
         ${canManage && templates.length ? `<section class="panel"><div class="panel-head"><h2>Templates</h2><span class="panel-meta">owner only</span></div><div class="panel-body"><div class="template-list">${templates.map((template) => `<div class="template-row"><div><strong>${esc(template.name)}</strong><p>${esc(template.description)}</p></div><button class="button small ghost" type="button" data-workflow-template="${esc(template.id)}">Install</button></div>`).join('')}</div></div></section>` : ''}
         ${panel('Recent runs', 'durable history', `<div class="panel-body">${runs.length ? `<div class="workflow-runs">${runs.slice(0, 8).map(workflowRunRow).join('')}</div>` : '<p class="section-note" style="margin:0">No workflow has run yet. Starting one creates a durable run, tasks and step records.</p>'}</div>`)}
         ${panel('Execution boundary', 'real, not simulated', `<div class="panel-body"><p class="section-note" style="margin:0">A triggered workflow is executed by the Orchestrator. Every tool call is server-validated. Calendar and email writes pause for an action approval and resume the same run; a rejected action closes it. The trigger secret is stored only as a one-way hash.</p></div>`)}
@@ -5142,7 +5153,10 @@ function renderPlatformPage() {
           <td class="actions"><div class="row-actions">
             ${proposal.status === 'in_review' ? `<button class="button small primary" type="button" data-proposal-review="approve" data-proposal="${esc(proposal.id)}">Approve</button><button class="button small secondary" type="button" data-proposal-edit="${esc(proposal.id)}">Edit + approve</button><button class="button small ghost" type="button" data-proposal-review="reject" data-proposal="${esc(proposal.id)}">Reject</button>` : ''}
             ${proposal.status === 'approved' ? `<button class="button small primary" type="button" data-proposal-implement="${esc(proposal.id)}">Implement</button>` : ''}
-            ${['configured', 'tested', 'paused'].includes(proposal.status) ? `<button class="button small primary" type="button" data-proposal-activate="${esc(proposal.id)}">Activate</button>` : ''}
+            ${['configured', 'paused'].includes(proposal.status) ? `<button class="button small secondary" type="button" data-proposal-test="${esc(proposal.id)}">Test &amp; validate</button>` : ''}
+            ${['tested', 'paused'].includes(proposal.status) ? `<button class="button small primary" type="button" data-proposal-activate="${esc(proposal.id)}">Activate</button>` : ''}
+            ${proposal.status === 'active' ? `<button class="button small ghost" type="button" data-proposal-pause="${esc(proposal.id)}">Pause</button>` : ''}
+            ${['configured', 'tested', 'active', 'paused'].includes(proposal.status) ? `<button class="button small ghost" type="button" data-proposal-inspect="${esc(proposal.id)}">Inspect</button>` : ''}
             ${['active', 'rejected'].includes(proposal.status) ? `<span class="task-sub">${esc(proposal.status === 'active' ? 'Operating' : 'Closed')}</span>` : ''}
           </div></td>
         </tr>`).join('')}</tbody>
@@ -6099,6 +6113,61 @@ async function editAutomationProposal(id) {
     });
     toast('Proposal updated and approved. Implement it when the configuration is ready.');
     await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function testAutomationProposal(id) {
+  try {
+    const result = await api(`/api/owner/proposals/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({})
+    });
+    toast(`Configuration validated: ${(result.checks || []).length} checks passed. The automation is still paused.`);
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function pauseAutomationProposal(id) {
+  try {
+    await api(`/api/owner/proposals/${encodeURIComponent(id)}/pause`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': state.me.csrfToken },
+      body: JSON.stringify({})
+    });
+    toast('Automation and trigger paused. Pending writes are blocked.');
+    await loadWorkspace();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function inspectAutomationProposal(id) {
+  try {
+    const data = await api(`/api/owner/proposals/${encodeURIComponent(id)}/automation`);
+    if (!data.workflow) {
+      openInspector(`<p class="detail-kicker">Agency / Automation</p><h2>${esc(data.proposal?.title || 'Proposal')}</h2>${notice('No workflow has been implemented for this proposal.', 'warning')}`);
+      return;
+    }
+    const trigger = data.trigger;
+    const runs = data.runs || [];
+    openInspector(`
+      <p class="detail-kicker">Agency / Automation</p>
+      <h2>${esc(data.workflow.name)}</h2>
+      <p class="detail-copy">Private owner view. Trigger secrets and integration credentials are never returned.</p>
+      <section class="detail-section"><h3>Configuration</h3><div class="detail-grid">
+        <div class="detail-field"><span>Workflow</span><strong>${statusDot(data.workflow.status)}${esc(data.workflow.status)} · v${number(data.workflow.version)}</strong></div>
+        <div class="detail-field"><span>Trigger</span><strong>${trigger ? `${statusDot(trigger.status)}${esc(trigger.status)} · secret ${esc(trigger.secretHint)}…` : 'not created'}</strong></div>
+        <div class="detail-field"><span>Versions</span><strong>${number((data.versions || []).length)} stored</strong></div>
+        <div class="detail-field"><span>Recent runs</span><strong>${number(runs.length)}</strong></div>
+      </div>${trigger?.lastError ? `<p class="detail-copy">Last trigger error: ${esc(trigger.lastError)}</p>` : ''}</section>
+      <section class="detail-section"><h3>Executions</h3>
+        ${runs.length ? runs.map((run) => `<div class="detail-list-row"><span>${statusDot(run.status)}${esc(statusMeta(run.status).label)}<small>${esc(run.startedAt || run.createdAt)} · ${plural((run.steps || []).length, 'step')}</small></span><b>${esc(short(run.error || run.output || 'No error', 90))}</b></div>`).join('') : `<p class="detail-copy">No execution has run for this automation yet.</p>`}
+      </section>`);
   } catch (error) {
     toast(error.message);
   }
@@ -7655,6 +7724,12 @@ function init() {
     if (proposalImplement) { event.preventDefault(); implementAutomationProposal(proposalImplement.dataset.proposalImplement); return; }
     const proposalActivate = target.closest('[data-proposal-activate]');
     if (proposalActivate) { event.preventDefault(); activateAutomationProposal(proposalActivate.dataset.proposalActivate); return; }
+    const proposalTest = target.closest('[data-proposal-test]');
+    if (proposalTest) { event.preventDefault(); testAutomationProposal(proposalTest.dataset.proposalTest); return; }
+    const proposalPause = target.closest('[data-proposal-pause]');
+    if (proposalPause) { event.preventDefault(); pauseAutomationProposal(proposalPause.dataset.proposalPause); return; }
+    const proposalInspect = target.closest('[data-proposal-inspect]');
+    if (proposalInspect) { event.preventDefault(); inspectAutomationProposal(proposalInspect.dataset.proposalInspect); return; }
     const copyInvite = target.closest('[data-copy-invite]');
     if (copyInvite) { event.preventDefault(); copyInvitation(copyInvite.dataset.copyInvite); return; }
     const businessOpen = target.closest('[data-business-open]');
